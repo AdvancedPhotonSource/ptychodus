@@ -8,12 +8,6 @@ the agent loop that drives it, and no provider.
 from __future__ import annotations
 
 from pydantic_ai.models import Model
-from pydantic_ai.models.anthropic import AnthropicModel
-from pydantic_ai.models.google import GoogleModel
-from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
-from pydantic_ai.providers.anthropic import AnthropicProvider
-from pydantic_ai.providers.google import GoogleProvider
-from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 
 from ptychodus.api.language_model import (
@@ -71,26 +65,41 @@ def create_chat_model(endpoint: LanguageModelEndpoint) -> Model:
     An endpoint without a key gets a placeholder rather than none: given none, each
     vendor client falls back to its own environment variable, which would send that
     vendor's key to whatever server the endpoint names.
+
+    Each vendor's client is imported in its own branch: together they take seconds to
+    import, and an endpoint speaks one protocol.
     """
     api_key = endpoint.api_key or 'api-key-not-set'
 
     match endpoint.protocol:
         case WireProtocol.ANTHROPIC_MESSAGES:
+            from pydantic_ai.models.anthropic import AnthropicModel
+            from pydantic_ai.providers.anthropic import AnthropicProvider
+
             return AnthropicModel(
                 endpoint.model_id,
                 provider=AnthropicProvider(base_url=endpoint.base_url, api_key=api_key),
             )
         case WireProtocol.OPENAI_RESPONSES:
+            from pydantic_ai.models.openai import OpenAIResponsesModel
+            from pydantic_ai.providers.openai import OpenAIProvider
+
             return OpenAIResponsesModel(
                 endpoint.model_id,
                 provider=OpenAIProvider(base_url=endpoint.base_url, api_key=api_key),
             )
         case WireProtocol.OPENAI_CHAT_COMPLETIONS:
+            from pydantic_ai.models.openai import OpenAIChatModel
+            from pydantic_ai.providers.openai import OpenAIProvider
+
             return OpenAIChatModel(
                 endpoint.model_id,
                 provider=OpenAIProvider(base_url=endpoint.base_url, api_key=api_key),
             )
         case WireProtocol.GOOGLE_GEMINI:
+            from pydantic_ai.models.google import GoogleModel
+            from pydantic_ai.providers.google import GoogleProvider
+
             return GoogleModel(
                 endpoint.model_id,
                 provider=GoogleProvider(base_url=endpoint.base_url, api_key=api_key),

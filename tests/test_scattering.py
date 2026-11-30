@@ -364,6 +364,7 @@ def test_a_surface_feature_lands_where_the_exit_beam_projects_it(
     surface_point = s1_m * trace + s2_m * y_axis
     expected = (float(column_axis @ surface_point), float(row_axis @ surface_point))
 
+    # The resampled bump's centroid lands within 0.008 px of the mapped surface point.
     numpy.testing.assert_allclose(centroid, expected, atol=0.02 * pixel_m)
 
 

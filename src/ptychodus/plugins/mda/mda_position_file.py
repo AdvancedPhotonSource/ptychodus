@@ -9,17 +9,13 @@ import sys
 import typing
 import yaml
 
-try:
-    # xdrlib removed from the standard library in Python 3.13
-    import xdrlib  # type: ignore[import-not-found]
-except ModuleNotFoundError:
-    # Full module path, not `from . import _xdrlib`, so this file stays usable as
-    # an entry point. On 3.13 this reaches back into the package that is still
-    # executing our own import; it resolves because the import machinery falls
-    # through to the submodule when the attribute is not bound yet. Only 3.13
-    # takes this branch, so tests/test_mda_position_file.py pins it in a
-    # subprocess with the stdlib module blocked.
-    from ptychodus.plugins.mda import _xdrlib as xdrlib  # type: ignore[no-redef]
+# The vendored copy on every version: the standard library's is deprecated on 3.11 and
+# 3.12 and gone from 3.13. Full module path, not `from . import _xdrlib`, so this file
+# stays usable as an entry point. This reaches back into the package that is still
+# executing our own import; it resolves because the import machinery falls through to
+# the submodule when the attribute is not bound yet, which
+# tests/test_mda_position_file.py pins in a cold interpreter.
+from ptychodus.plugins.mda import _xdrlib as xdrlib
 
 import numpy
 

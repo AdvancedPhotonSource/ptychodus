@@ -210,14 +210,22 @@ class TestGrfOutputShapeAndDtype:
 
 
 class TestGrfScale:
-    @pytest.mark.parametrize('size_px', [64, 512])
-    def test_parts_have_unit_variance_whatever_the_canvas_size(self, size_px: int) -> None:
+    @pytest.mark.parametrize(('size_px', 'rel'), [(64, 0.15), (512, 0.02)])
+    def test_parts_have_unit_variance_whatever_the_canvas_size(
+        self, size_px: int, rel: float
+    ) -> None:
+        """Each bound is about four standard errors of one seed's sample deviation.
+
+        Over N pixels correlated by the unit-mean spectrum P, that standard error is
+        sqrt(mean(P**2) / (2 N)): 0.039 at 64 px and 0.0049 at 512 px for a 2 px correlation
+        length, matching the spread over hundreds of seeds.
+        """
         obj = generate_gaussian_random_field_object(
             _rng(), _make_geometry(size_px, size_px), correlation_length_px=2.0
         )
         array = obj.get_array()
-        assert numpy.std(array.real) == pytest.approx(1.0, rel=0.15)
-        assert numpy.std(array.imag) == pytest.approx(1.0, rel=0.15)
+        assert numpy.std(array.real) == pytest.approx(1.0, rel=rel)
+        assert numpy.std(array.imag) == pytest.approx(1.0, rel=rel)
 
 
 class TestGrfReproducibility:
@@ -1271,7 +1279,8 @@ class TestSiemensStarAntialiasing:
             _rng(3), _make_geometry(64, 32, pixel_width_m=1e-9, pixel_height_m=2e-9), **kwargs
         ).get_array()[0]
 
-        assert _star_spoke_fraction(tall) == pytest.approx(_star_spoke_fraction(square), abs=0.01)
+        # The two grids sample one star, and their spoke fractions differ by 1.2e-4.
+        assert _star_spoke_fraction(tall) == pytest.approx(_star_spoke_fraction(square), abs=5e-4)
         # The disk spans half as many rows as columns when rows are twice as tall.
         rows = numpy.flatnonzero((tall.real < 0.999).any(axis=1))
         columns = numpy.flatnonzero((tall.real < 0.999).any(axis=0))

@@ -19,6 +19,13 @@ import pytest
 # developers with a real display can pre-set the env var to override.
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
+# One BLAS thread per process, set before anything loads numpy and inherited by every child a
+# test spawns. The suite's arrays are small, and under xdist every worker would otherwise run a
+# full-width thread pool, whose first LAPACK call waits seconds for its threads on a busy
+# machine. Developers can pre-set either variable to override.
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+os.environ.setdefault('OMP_NUM_THREADS', '1')
+
 # tests/webapp/ needs the "webapp" extra plus pytest-asyncio. Its own conftest
 # imports sqlalchemy eagerly, so the directory has to be dropped before pytest descends
 # into it -- pytest.importorskip in a conftest is reported as an error, not a skip.

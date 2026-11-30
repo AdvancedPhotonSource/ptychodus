@@ -79,10 +79,11 @@ def test_a_gaussian_beam_follows_the_second_moment_law() -> None:
             defocus_distance_m=defocus_m,
         )
 
-        assert extent.beam_sigma_x_m == pytest.approx(true_x_m, rel=0.01)
-        assert extent.beam_sigma_y_m == pytest.approx(true_y_m, rel=0.01)
+        # Deterministic, and within 9.5e-4 of the beam's own moments at every defocus.
+        assert extent.beam_sigma_x_m == pytest.approx(true_x_m, rel=2e-3)
+        assert extent.beam_sigma_y_m == pytest.approx(true_y_m, rel=2e-3)
         assert extent.gaussian_fwhm_m == pytest.approx(
-            2.0 * math.sqrt(2.0 * math.log(2.0)) * true_x_m, rel=0.01
+            2.0 * math.sqrt(2.0 * math.log(2.0)) * true_x_m, rel=2e-3
         )
 
 
@@ -101,7 +102,8 @@ def test_a_defocused_disk_recovers_its_diameter(defocus_m: float) -> None:
     )
 
     geometric_diameter_m = 2.0 * _WAVELENGTH_M * abs(defocus_m) * edge_q
-    assert extent.disk_diameter_m == pytest.approx(geometric_diameter_m, rel=0.02)
+    # Deterministic, and 0.14 % from the geometric shadow.
+    assert extent.disk_diameter_m == pytest.approx(geometric_diameter_m, rel=5e-3)
     # The beam's own second moment also carries the diffraction tails around the shadow.
     true_x_m, _ = _true_sigmas_m(probe)
     assert extent.disk_diameter_m / 4.0 < true_x_m
@@ -126,6 +128,8 @@ def test_a_defocused_rectangle_recovers_its_sides() -> None:
     assert extent.rectangle_width_m == pytest.approx(
         _WAVELENGTH_M * defocus_m * (2.0 * half_width_q + _DQ), rel=0.01
     )
+    # The shorter side's edges are sampled at one frequency pixel in 25, and it lands 0.37 %
+    # long.
     assert extent.rectangle_height_m == pytest.approx(
         _WAVELENGTH_M * defocus_m * (2.0 * half_height_q + _DQ), rel=0.01
     )
@@ -145,7 +149,8 @@ def test_a_pedestal_and_a_masked_hot_pixel_do_not_change_the_extent() -> None:
 
     extent = estimate_probe_extent(corrupted, _GEOMETRY, bad_pixels=bad_pixels, **kwargs)
 
-    assert extent.disk_diameter_m == pytest.approx(reference.disk_diameter_m, rel=0.01)
+    # Exact: the pedestal is removed with the background and the masked pixel is never read.
+    assert extent.disk_diameter_m == pytest.approx(reference.disk_diameter_m)
 
 
 def test_zero_defocus_warns_that_only_the_waist_is_left(

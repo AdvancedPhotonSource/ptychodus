@@ -69,8 +69,11 @@ class TestEstimateProbeSize:
         # 2D Gaussian encircled-energy radius at fraction f: r = sigma * sqrt(-2 ln(1 - f))
         expected_encircled = 2.0 * sigma_px * numpy.sqrt(-2.0 * numpy.log(0.2)) * PIXEL_M
 
-        numpy.testing.assert_allclose(metrics.rms_major_axis_length_m, expected_2sigma, rtol=0.02)
-        numpy.testing.assert_allclose(metrics.rms_minor_axis_length_m, expected_2sigma, rtol=0.02)
+        # The second moments are good to 7e-5.
+        numpy.testing.assert_allclose(metrics.rms_major_axis_length_m, expected_2sigma, rtol=2e-4)
+        numpy.testing.assert_allclose(metrics.rms_minor_axis_length_m, expected_2sigma, rtol=2e-4)
+        # The FWHM and the encircled diameter are read off the sampled profile, 0.6 % and 0.5 %
+        # long at a 10 px sigma: twice that.
         numpy.testing.assert_allclose(metrics.fwhm_major_axis_length_m, expected_fwhm, rtol=0.02)
         numpy.testing.assert_allclose(metrics.fwhm_minor_axis_length_m, expected_fwhm, rtol=0.02)
         numpy.testing.assert_allclose(
@@ -85,7 +88,8 @@ class TestEstimateProbeSize:
         metrics = estimate_probe_size(intensity, PIXEL_GEOMETRY)
 
         ratio = metrics.fwhm_major_axis_length_m / metrics.rms_major_axis_length_m
-        numpy.testing.assert_allclose(ratio, numpy.sqrt(2.0 * numpy.log(2.0)), rtol=0.03)
+        # Carries the FWHM's 0.6 % sampling error.
+        numpy.testing.assert_allclose(ratio, numpy.sqrt(2.0 * numpy.log(2.0)), rtol=0.02)
 
     def test_anisotropic_tilted_gaussian_round_trip(self) -> None:
         """Major/minor axis lengths, ordering, and tilt should all round-trip."""
@@ -99,11 +103,13 @@ class TestEstimateProbeSize:
         assert metrics.rms_major_axis_length_m > metrics.rms_minor_axis_length_m
         assert metrics.fwhm_major_axis_length_m > metrics.fwhm_minor_axis_length_m
 
+        # The 6 px minor axis is sampled more coarsely than the 12 px major one: 7e-4 against
+        # 5e-5 from the continuous Gaussian.
         numpy.testing.assert_allclose(
-            metrics.rms_major_axis_length_m, 2.0 * sigma_major_px * PIXEL_M, rtol=0.02
+            metrics.rms_major_axis_length_m, 2.0 * sigma_major_px * PIXEL_M, rtol=2e-4
         )
         numpy.testing.assert_allclose(
-            metrics.rms_minor_axis_length_m, 2.0 * sigma_minor_px * PIXEL_M, rtol=0.02
+            metrics.rms_minor_axis_length_m, 2.0 * sigma_minor_px * PIXEL_M, rtol=2e-3
         )
 
         numpy.testing.assert_allclose(metrics.major_axis_tilt_rad, tilt, atol=1.0e-4)
@@ -128,12 +134,14 @@ class TestEstimateProbeSize:
         expected_fwhm = radius_px * numpy.sqrt(3.0) * PIXEL_M
         expected_encircled = 2.0 * radius_px * numpy.sqrt(0.8) * PIXEL_M
 
+        # A pixelated disk of 20 px radius: its second moments are 0.29 % and its FWHM and
+        # encircled diameter 0.25 % from the continuous disk's.
         numpy.testing.assert_allclose(metrics.rms_major_axis_length_m, expected_2sigma, rtol=0.01)
         numpy.testing.assert_allclose(metrics.rms_minor_axis_length_m, expected_2sigma, rtol=0.01)
-        numpy.testing.assert_allclose(metrics.fwhm_major_axis_length_m, expected_fwhm, rtol=0.01)
-        numpy.testing.assert_allclose(metrics.fwhm_minor_axis_length_m, expected_fwhm, rtol=0.01)
+        numpy.testing.assert_allclose(metrics.fwhm_major_axis_length_m, expected_fwhm, rtol=5e-3)
+        numpy.testing.assert_allclose(metrics.fwhm_minor_axis_length_m, expected_fwhm, rtol=5e-3)
         numpy.testing.assert_allclose(
-            metrics.encircled_energy_diameter_m, expected_encircled, rtol=0.01
+            metrics.encircled_energy_diameter_m, expected_encircled, rtol=5e-3
         )
 
     def test_uniform_disk_rms_to_fwhm_ratio(self) -> None:
@@ -168,7 +176,8 @@ class TestEstimateProbeSize:
         metrics = estimate_probe_size(ellipse, PIXEL_GEOMETRY)
 
         assert metrics.rms_major_axis_length_m > metrics.rms_minor_axis_length_m
-        numpy.testing.assert_allclose(metrics.rms_major_axis_length_m, a_px * PIXEL_M, rtol=0.01)
+        # Pixelated: 0.17 % and 0.26 % from the continuous ellipse's.
+        numpy.testing.assert_allclose(metrics.rms_major_axis_length_m, a_px * PIXEL_M, rtol=5e-3)
         numpy.testing.assert_allclose(metrics.rms_minor_axis_length_m, b_px * PIXEL_M, rtol=0.01)
         # An axis-aligned ellipse is symmetric, so its tilt is zero up to roundoff.
         numpy.testing.assert_allclose(metrics.major_axis_tilt_rad, 0.0, atol=1.0e-9)
@@ -178,19 +187,29 @@ class TestEstimateProbeSize:
         """Pixels above the noise floor keep their full height above the background, so
         the half maximum is that of the measured profile at any signal level, and the
         second moments lose only the wings that sink into the noise.
+
+        One Poisson draw at a peak of 300 spreads the FWHM by 1.2 %, comparable to the 4.9 %
+        a pedestal left in would add, so the widths are averaged over eight draws: the mean
+        spreads 0.3 % about a 0.3 % low bias, and 2 % separates the two.
         """
         sigma_px = 10.0
         expected = _gaussian_2d(128, 128, sigma_px, sigma_px, tilt_rad=0.0)
-        rng = numpy.random.default_rng(0)
-        intensity = rng.poisson(peak * expected + 20.0).astype(numpy.float64)
+        fwhm_m: list[float] = []
+        rms_minor_m: list[float] = []
+        rms_major_m: list[float] = []
 
-        metrics = estimate_probe_size(intensity, PIXEL_GEOMETRY)
+        for seed in range(8):
+            rng = numpy.random.default_rng(seed)
+            intensity = rng.poisson(peak * expected + 20.0).astype(numpy.float64)
+            metrics = estimate_probe_size(intensity, PIXEL_GEOMETRY)
+            fwhm_m += [metrics.fwhm_major_axis_length_m, metrics.fwhm_minor_axis_length_m]
+            rms_minor_m.append(metrics.rms_minor_axis_length_m)
+            rms_major_m.append(metrics.rms_major_axis_length_m)
 
         expected_fwhm = 2.0 * numpy.sqrt(2.0 * numpy.log(2.0)) * sigma_px * PIXEL_M
-        numpy.testing.assert_allclose(metrics.fwhm_major_axis_length_m, expected_fwhm, rtol=0.03)
-        numpy.testing.assert_allclose(metrics.fwhm_minor_axis_length_m, expected_fwhm, rtol=0.03)
-        assert 0.93 * 2.0 * sigma_px * PIXEL_M < metrics.rms_minor_axis_length_m
-        assert metrics.rms_major_axis_length_m < 1.01 * 2.0 * sigma_px * PIXEL_M
+        assert numpy.mean(fwhm_m) == pytest.approx(expected_fwhm, rel=0.02)
+        assert 0.93 * 2.0 * sigma_px * PIXEL_M < numpy.mean(rms_minor_m)
+        assert numpy.mean(rms_major_m) < 1.01 * 2.0 * sigma_px * PIXEL_M
 
     def test_zero_signal_returns_all_zeros(self) -> None:
         """When the cleaned image has no power, all metrics fall through to 0.0."""
@@ -629,7 +648,9 @@ class TestComputePhaseDeviation:
         rng = numpy.random.default_rng(5)
         wavefield = numpy.exp(1j * rng.normal(0.0, sigma, size=1 << 16))
 
-        numpy.testing.assert_allclose(compute_phase_deviation_rad(wavefield), sigma, rtol=0.02)
+        # The resultant of 65536 draws has standard error 2.4e-4, so the estimate's relative
+        # standard error is 2.4e-4 / (sigma**2 R) = 2.8e-3: the bound is about four of them.
+        numpy.testing.assert_allclose(compute_phase_deviation_rad(wavefield), sigma, rtol=0.011)
 
     def test_is_insensitive_to_the_branch_cut(self) -> None:
         """Phase tightly clustered about pi straddles the +/-pi wrap. The circular

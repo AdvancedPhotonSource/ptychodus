@@ -230,10 +230,11 @@ class TestTwoPointStatistic:
     exponent = 3.0
 
     @pytest.fixture(scope='class')
-    def square_fields(self) -> list[ComplexArrayType]:
+    @classmethod
+    def square_fields(cls) -> list[ComplexArrayType]:
         geometry = _geometry(32, 32)
         return [
-            _generate(seed, geometry, radius_lower_px=self.lower, radius_upper_px=self.upper)
+            _generate(seed, geometry, radius_lower_px=cls.lower, radius_upper_px=cls.upper)
             for seed in range(120)
         ]
 

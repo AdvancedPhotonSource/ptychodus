@@ -347,7 +347,9 @@ def test_inpainted_bad_pixels_preserve_the_phase(phase_scan: _Scan) -> None:
 
     assert _phase_error_rad(phase, reference) < 0.005
     attenuation = numpy.std(phase[_INTERIOR]) / numpy.std(reference[_INTERIOR])
-    assert attenuation == pytest.approx(1.0, abs=0.02)
+    # Over draws of the dead pixels, inpainting attenuates the phase 0.62 % +- 0.14 %: the
+    # bound is that bias and four of its spread.
+    assert attenuation == pytest.approx(1.0, abs=0.012)
 
 
 def test_a_carried_background_does_not_move_the_centroids(phase_scan: _Scan) -> None:

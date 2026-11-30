@@ -53,6 +53,7 @@ def test_recovers_the_defocus_from_a_wrong_initial_one(
 
     assert not result.kept_initial
     assert not result.on_edge
+    # Room for the 3.2 % bias on the far side of focus; a start kept misses by 40 % or more.
     assert result.defocus_distance_m == pytest.approx(true_defocus_m, rel=0.05)
     assert result.num_patterns == len(make_positions())
     # Seven candidates and the two that refine the best of them.
@@ -65,7 +66,8 @@ def test_the_pattern_cap_keeps_a_central_block() -> None:
     result = _autofocus(TRUE_DEFOCUS_M, 0.6 * TRUE_DEFOCUS_M, min_defocus_dof=1.0, max_patterns=200)
 
     assert 100 < result.num_patterns <= 200
-    assert result.defocus_distance_m == pytest.approx(TRUE_DEFOCUS_M, rel=0.05)
+    # Deterministic, and 0.6 % short of the truth.
+    assert result.defocus_distance_m == pytest.approx(TRUE_DEFOCUS_M, rel=0.02)
 
 
 def test_an_initial_defocus_within_the_depth_of_focus_is_kept_unevaluated() -> None:

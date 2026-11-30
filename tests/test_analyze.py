@@ -162,7 +162,8 @@ class TestProbeComparisonReport:
 
         assert report.scalars.normalized_fidelity == pytest.approx(1.0, abs=1e-9)
         assert report.scalars.normalized_rms_error == pytest.approx(0.0, abs=1e-4)
-        assert report.scalars.probe_shift_x_px == pytest.approx(0.0, abs=0.02)
+        # Identical images register at exactly zero shift.
+        assert report.scalars.probe_shift_x_px == pytest.approx(0.0, abs=1e-9)
         assert report.scalars.amplitude.root_mean_square_error == pytest.approx(0.0, abs=1e-9)
         assert report.scalars.phase.root_mean_square_error == pytest.approx(0.0, abs=1e-9)
         assert report.scalars.test_object_resampled_from is None
@@ -272,9 +273,12 @@ class TestObjectComparisonReport:
 
         report = compute_object_comparison_report(reference, test)
 
+        # Registration is upsampled 100 times, so a shift lands on a 0.01 px grid: two
+        # steps of it. This shift sits on the grid, and lands exactly.
         assert report.scalars.shift_x_px == pytest.approx(-0.4, abs=0.02)
         assert report.scalars.shift_y_px == pytest.approx(0.3, abs=0.02)
-        assert report.scalars.ambiguities.phase_offset_rad == pytest.approx(0.5, abs=0.02)
+        # Deterministic, and 3e-5 rad from the applied offset.
+        assert report.scalars.ambiguities.phase_offset_rad == pytest.approx(0.5, abs=1e-4)
 
     def test_resolution_uses_the_requested_threshold(self) -> None:
         reference = _make_product()

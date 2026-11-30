@@ -87,6 +87,7 @@ def test_the_user_header_must_be_named(monkeypatch: pytest.MonkeyPatch) -> None:
     'url', ['http://127.0.0.1:8000/mcp/', 'http://localhost:8000/mcp/', 'https://x.org/mcp/']
 )
 def test_the_mcp_token_goes_to_https_or_loopback(url: str) -> None:
+    """Building does not raise; the clear-text refusal below proves the guard can."""
     build_agent(TestModel(), _settings(mcp_url=url, mcp_token='secret'))
 
 

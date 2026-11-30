@@ -625,7 +625,9 @@ class TestComputeProbeOverlap:
         )
         m = compute_probe_overlap(product)
         interior = m.redundancy[70:90, 70:90]
-        assert float(numpy.nanmean(interior)) == pytest.approx(num_probe_px / step_px**2, rel=0.01)
+        # Exact: the 20 px window spans whole 4 px cells of the lattice, over each of which the
+        # shifted footprints sum to the footprint once.
+        assert float(numpy.nanmean(interior)) == pytest.approx(num_probe_px / step_px**2)
 
     def test_denser_raster_gives_larger_equivalent_overlap(self) -> None:
         probe = _disc_probe(32, 32, radius_px=8.0)

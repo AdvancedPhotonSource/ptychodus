@@ -1,11 +1,8 @@
 from __future__ import annotations
 
+import importlib
+
 import pytest
-from anthropic import AsyncAnthropic
-from openai import AsyncOpenAI
-from pydantic_ai.models.anthropic import AnthropicModel
-from pydantic_ai.models.google import GoogleModel
-from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 
 from ptychodus.agent.config import ThinkingLevel
 from ptychodus.agent.endpoint import create_chat_model, create_model_settings
@@ -13,20 +10,41 @@ from ptychodus.api.language_model import LanguageModelEndpoint, WireProtocol
 
 
 @pytest.mark.parametrize(
-    ('protocol', 'base_url', 'model_type'),
+    ('protocol', 'base_url', 'model_module', 'model_name'),
     [
-        (WireProtocol.ANTHROPIC_MESSAGES, 'https://api.anthropic.com', AnthropicModel),
-        (WireProtocol.OPENAI_RESPONSES, 'https://api.openai.com/v1', OpenAIResponsesModel),
-        (WireProtocol.OPENAI_CHAT_COMPLETIONS, 'http://localhost:11434/v1', OpenAIChatModel),
-        (WireProtocol.GOOGLE_GEMINI, 'https://generativelanguage.googleapis.com', GoogleModel),
+        (
+            WireProtocol.ANTHROPIC_MESSAGES,
+            'https://api.anthropic.com',
+            'pydantic_ai.models.anthropic',
+            'AnthropicModel',
+        ),
+        (
+            WireProtocol.OPENAI_RESPONSES,
+            'https://api.openai.com/v1',
+            'pydantic_ai.models.openai',
+            'OpenAIResponsesModel',
+        ),
+        (
+            WireProtocol.OPENAI_CHAT_COMPLETIONS,
+            'http://localhost:11434/v1',
+            'pydantic_ai.models.openai',
+            'OpenAIChatModel',
+        ),
+        (
+            WireProtocol.GOOGLE_GEMINI,
+            'https://generativelanguage.googleapis.com',
+            'pydantic_ai.models.google',
+            'GoogleModel',
+        ),
     ],
 )
 def test_chat_model_speaks_endpoint_protocol(
-    protocol: WireProtocol, base_url: str, model_type: type
+    protocol: WireProtocol, base_url: str, model_module: str, model_name: str
 ) -> None:
+    """Named by module, as the vendor clients take seconds to import at collection."""
     model = create_chat_model(LanguageModelEndpoint(protocol, base_url, 'some-model', 'key'))
 
-    assert isinstance(model, model_type)
+    assert isinstance(model, getattr(importlib.import_module(model_module), model_name))
     assert model.model_name == 'some-model'
     # Clients disagree on whether a base URL keeps a trailing slash.
     assert (model.base_url or '').rstrip('/') == base_url
@@ -47,6 +65,12 @@ def test_chat_model_without_key_ignores_vendor_environment(
     endpoint = LanguageModelEndpoint(protocol, 'http://localhost:8080/v1', 'some-model')
 
     model = create_chat_model(endpoint)
+
+    from anthropic import AsyncAnthropic
+    from openai import AsyncOpenAI
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.models.openai import OpenAIChatModel
 
     if isinstance(model, GoogleModel):
         # google-genai keeps the key on its inner API client.

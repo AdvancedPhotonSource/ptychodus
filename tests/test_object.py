@@ -500,6 +500,9 @@ def test_estimate_shift_on_particles_on_vacuum(quantity: RegistrationQuantity) -
 
     estimated = estimate_object_alignment_shift(reference, moving, registration_quantity=quantity)
 
+    # Both quantities land 0.28-0.31 px short along y and 0.18-0.19 px along x. An estimate
+    # held at zero misses by 1.7 px or more, so the bound separates the two with room for
+    # the blob draw, not with room for a defect.
     numpy.testing.assert_allclose(estimated, (-shift_yx[0], -shift_yx[1]), atol=0.4)
 
 

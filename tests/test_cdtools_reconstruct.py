@@ -257,6 +257,8 @@ def test_an_empty_schedule_is_refused() -> None:
 
 
 def test_a_spawned_run_streams_through_the_library() -> None:
+    """Slow because it spawns: only a child that imports torch cold proves the
+    reconstructor pickles and yields across the process boundary the GUI uses."""
     (reconstructor,) = list(CDToolsReconstructorLibrary())
     options = _short_options()
     work = partial(reconstructor.reconstruct, make_input(), options=options)

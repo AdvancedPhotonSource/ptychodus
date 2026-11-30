@@ -350,7 +350,8 @@ def test_stxm_dpc_generates_a_structured_object_at_the_measured_transmission() -
     array = _generate(rs.InitialObject.STXM_DPC)
 
     assert numpy.std(numpy.angle(array)) > 0.05
-    assert numpy.mean(numpy.abs(array)) == pytest.approx(_TRANSMISSION, rel=0.1)
+    # The scanned object is phase-only at one transmission, so every pixel carries it exactly.
+    assert numpy.mean(numpy.abs(array)) == pytest.approx(_TRANSMISSION)
 
 
 @pytest.mark.parametrize(

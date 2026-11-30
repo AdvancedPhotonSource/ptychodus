@@ -54,8 +54,9 @@ def test_a_uniform_disk_has_variance_a_quarter_of_its_squared_radius() -> None:
 
     assert float(moments.centroid_x_px) == pytest.approx(0.0, abs=1e-9)
     assert float(moments.centroid_y_px) == pytest.approx(0.0, abs=1e-9)
-    assert float(moments.covariance_xx_px2) == pytest.approx(radius_px**2 / 4, rel=0.02)
-    assert float(moments.covariance_yy_px2) == pytest.approx(radius_px**2 / 4, rel=0.02)
+    # The pixelated disk's variance is 3e-4 from the continuous disk's at a 40 px radius.
+    assert float(moments.covariance_xx_px2) == pytest.approx(radius_px**2 / 4, rel=1e-3)
+    assert float(moments.covariance_yy_px2) == pytest.approx(radius_px**2 / 4, rel=1e-3)
     assert float(moments.covariance_xy_px2) == pytest.approx(0.0, abs=1e-9)
 
 

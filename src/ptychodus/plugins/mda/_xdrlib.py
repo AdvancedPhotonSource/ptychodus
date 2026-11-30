@@ -1,13 +1,19 @@
+# SPDX-License-Identifier: PSF-2.0
+# Copyright (c) 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010, 2011, 2012,
+# 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023 Python Software
+# Foundation; All Rights Reserved
+#
 # Vendored verbatim from CPython 3.12's Lib/xdrlib.py, which PEP 594 removed from
 # the standard library in Python 3.13. MDA files are XDR encoded, so the reader in
-# mda_position_file.py falls back to this copy when the stdlib module is gone.
+# mda_position_file.py imports this copy on every Python version.
 #
 # Licensed under the PSF License Agreement; see xdrlib-PSF-LICENSE.txt beside this
 # file. Two deliberate deltas from upstream: the module-level
 # ``warnings._deprecated(__name__, remove=(3, 13))`` call is dropped, and the file
-# is ruff-formatted to house style. Both are cosmetic -- the parse tree is
-# otherwise identical to upstream. Re-verify with ``ast.dump`` if this is ever
-# refreshed, rather than diffing text.
+# is ruff-formatted to house style, which also strips the padding inside one
+# docstring. Both are cosmetic -- the parse tree is otherwise identical to upstream,
+# last checked against CPython 3.12.12, the final line to ship the module. Re-verify
+# with ``ast.dump`` if this is ever refreshed, rather than diffing text.
 """Implements (a subset of) Sun XDR -- eXternal Data Representation.
 
 See: RFC 1014

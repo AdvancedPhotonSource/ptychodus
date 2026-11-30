@@ -1,12 +1,12 @@
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import MagicMock
 import math
 
 import numpy
 import pytest
 
-from ptychodus.api.affine import estimate_affine_transform
+from ptychodus.api.affine import estimate_affine_transform, transform_probe_positions
 from ptychodus.api.affine import AffineTransform, AffineTransformComponents
 from ptychodus.api.object import Object, ObjectGeometry, compute_object_geometry
 from ptychodus.api.probe import ProbeGeometry, ProbeEnsemble
@@ -16,6 +16,8 @@ from ptychodus.api.product import Product, ProductMetadata, transform_product
 from ptychodus.model.analysis.affine import AffineTransformEstimator
 from ptychodus.model.analysis.settings import AffineTransformEstimatorSettings
 from ptychodus.model.product import ProbePositionsRepository
+from ptychodus.model.product.repository import ProductRepository
+from ptychodus.model.settings import SettingsRegistry
 from ptychodus.api.constants import TWO_PI
 
 
@@ -377,43 +379,98 @@ def test_affine_transform_probe_position_overload_preserves_index() -> None:
 
 
 # ---------------------------------------------------------------------------
+# transform_probe_positions: the affine map over a scan, optionally jittered
+# ---------------------------------------------------------------------------
+
+_SCAN = [
+    ProbePosition(index=3, x_m=4.0, y_m=6.0, i0=120.0),
+    ProbePosition(index=8, x_m=-1.0, y_m=2.0),
+]
+
+
+def test_transforming_a_scan_maps_each_position_and_keeps_its_index_and_i0() -> None:
+    transform = AffineTransform(2.0, 0.5, 1.0, -0.5, 3.0, -2.0)
+
+    transformed = list(transform_probe_positions(_SCAN, transform))
+
+    assert transformed == [
+        ProbePosition(index=3, x_m=12.0, y_m=14.0, i0=120.0),
+        ProbePosition(index=8, x_m=0.0, y_m=4.5),
+    ]
+
+
+def test_jitter_stays_within_its_radius_and_moves_every_position() -> None:
+    identity = AffineTransform(1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    scan = [ProbePosition(index=index, x_m=0.0, y_m=0.0, i0=1.0) for index in range(200)]
+
+    jittered = list(
+        transform_probe_positions(
+            scan, identity, rng=numpy.random.default_rng(3), jitter_radius_m=0.25
+        )
+    )
+    radius_m = numpy.hypot([p.x_m for p in jittered], [p.y_m for p in jittered])
+
+    assert [p.index for p in jittered] == list(range(200))
+    assert all(p.i0 == 1.0 for p in jittered)
+    assert numpy.all(radius_m <= 0.25)
+    assert numpy.all(radius_m > 0.0)
+    # Uniform over the disk, the median radius is R / sqrt(2) with standard error
+    # R / (2 sqrt(2 N)) = 0.0063 for N = 200, so the bound is about five of them.
+    assert numpy.median(radius_m) == pytest.approx(0.25 / numpy.sqrt(2.0), abs=0.03)
+
+
+def test_zero_jitter_is_the_plain_transform() -> None:
+    transform = AffineTransform(2.0, 0.5, 1.0, -0.5, 3.0, -2.0)
+
+    jittered = list(
+        transform_probe_positions(
+            _SCAN, transform, rng=numpy.random.default_rng(4), jitter_radius_m=0.0
+        )
+    )
+
+    assert jittered == list(transform_probe_positions(_SCAN, transform))
+
+
+# ---------------------------------------------------------------------------
 # AffineTransformEstimator: model-layer wrapper validation + delegation
 # ---------------------------------------------------------------------------
 
 
-def _make_repo(items: dict[int, ProbePositionSequence]) -> ProbePositionsRepository:
-    """Stub repository where repository[idx].get_probe_positions() returns the mapped sequence."""
-    repo = MagicMock()
+def _make_repo(*positions: ProbePositionSequence) -> ProbePositionsRepository:
+    """The real repository over stand-in products, product `i` holding `positions[i]`.
 
-    def get_item(idx: int) -> MagicMock:
-        item = MagicMock()
-        item.get_probe_positions.return_value = items[idx]
-        return item
+    Given none, every read raises, so a test proves the estimator refused before reading.
+    """
+    products = ProductRepository()
 
-    repo.__getitem__.side_effect = get_item
-    return cast(ProbePositionsRepository, repo)
+    for sequence in positions:
+        product = MagicMock()
+        product.get_probe_positions_item.return_value.get_probe_positions.return_value = sequence
+        products.insert_product(product)
+
+    return ProbePositionsRepository(products)
 
 
 def _make_settings(
     num_iterations: int, threshold: float, min_inliers: int
 ) -> AffineTransformEstimatorSettings:
-    settings = MagicMock()
-    settings.num_iterations.get_value.return_value = num_iterations
-    settings.inlier_threshold_m.get_value.return_value = threshold
-    settings.min_inliers.get_value.return_value = min_inliers
-    return cast(AffineTransformEstimatorSettings, settings)
+    settings = AffineTransformEstimatorSettings(SettingsRegistry())
+    settings.num_iterations.set_value(num_iterations)
+    settings.inlier_threshold_m.set_value(threshold)
+    settings.min_inliers.set_value(min_inliers)
+    return settings
 
 
 def test_estimator_delegates_to_api() -> None:
     """The wrapper resolves product indexes via the repository and delegates to the api function."""
     rng = numpy.random.default_rng(0)
-    truth = AffineTransform(1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    # Not the identity, which reading one product as both would also recover; no
+    # translation, which the shared linear transform does not carry.
+    truth = AffineTransform(1.1, 0.2, 0.0, -0.1, 0.9, 0.0)
     measured = rng.uniform(-1.0, 1.0, size=(30, 2))
     corrected = _transform_xy(truth, measured)
 
-    repo = _make_repo(
-        {0: _sequence_from_xy(measured), 1: _sequence_from_xy(corrected)},
-    )
+    repo = _make_repo(_sequence_from_xy(measured), _sequence_from_xy(corrected))
     settings = _make_settings(num_iterations=50, threshold=0.01, min_inliers=10)
     estimator = AffineTransformEstimator(
         rng=numpy.random.default_rng(1),
@@ -431,7 +488,7 @@ def test_estimator_rejects_mismatched_index_counts() -> None:
     estimator = AffineTransformEstimator(
         rng=numpy.random.default_rng(0),
         settings=_make_settings(num_iterations=10, threshold=0.1, min_inliers=3),
-        repository=_make_repo({}),
+        repository=_make_repo(),
     )
 
     with pytest.raises(ValueError, match='at the same offset'):
@@ -442,7 +499,7 @@ def test_estimator_rejects_duplicate_indexes() -> None:
     estimator = AffineTransformEstimator(
         rng=numpy.random.default_rng(0),
         settings=_make_settings(num_iterations=10, threshold=0.1, min_inliers=3),
-        repository=_make_repo({}),
+        repository=_make_repo(),
     )
 
     with pytest.raises(ValueError, match='duplicated measured'):
@@ -456,7 +513,7 @@ def test_estimator_rejects_overlapping_index_sets() -> None:
     estimator = AffineTransformEstimator(
         rng=numpy.random.default_rng(0),
         settings=_make_settings(num_iterations=10, threshold=0.1, min_inliers=3),
-        repository=_make_repo({}),
+        repository=_make_repo(),
     )
 
     with pytest.raises(ValueError, match='appears in corrected and measured'):

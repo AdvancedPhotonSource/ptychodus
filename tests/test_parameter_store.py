@@ -156,12 +156,6 @@ class TestLookup:
         with pytest.raises(KeyError, match='lib_missing'):
             store.get_options('lib', 'missing')
 
-    def test_membership_reports_what_is_registered(self, registry: SettingsRegistry) -> None:
-        store = ProcessingParameterStore(registry)
-        store.register('lib', FakeReconstructor('algo', _EmptyOptions()), [])
-        assert store.is_registered('lib', 'algo')
-        assert not store.is_registered('lib', 'other')
-
 
 class TestOneGroupFromSeveralSections:
     """pty-chi's per-algorithm groups draw keys from four branches of one declaration."""

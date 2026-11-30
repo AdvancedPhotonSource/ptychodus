@@ -197,8 +197,16 @@ class _Harness:
 
 
 def test_default_settings_build_valid_options() -> None:
-    """Every reconstructor's default options must satisfy pty-chi's validators."""
-    _Harness().all_task_options(_make_reconstruct_input().product)
+    """Every reconstructor's default options must satisfy pty-chi's validators.
+
+    Building them is what runs the validators; the type check proves each algorithm built
+    its own task options rather than a shared default.
+    """
+    harness = _Harness()
+    options = harness.all_task_options(_make_reconstruct_input().product)
+
+    classes = task_options_classes()
+    assert [type(task) for task in options] == [classes[name] for name in harness.names]
 
 
 def test_boundary_values_build_valid_options() -> None:

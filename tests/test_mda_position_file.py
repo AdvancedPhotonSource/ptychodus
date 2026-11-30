@@ -6,9 +6,8 @@ lower scan holds x for :class:`MDAPositionFileReader`, and scans whose axes are 
 channels for :class:`MDADetectorChannelPositionFileReader`.
 
 ``xdrlib`` was removed from the standard library in Python 3.13, so the plugin
-falls back to a vendored copy. On 3.11 and 3.12 that fallback never runs, which
-would leave the code production depends on untested here; ``test_vendored_xdrlib_*``
-forces it on every interpreter.
+imports a vendored copy on every interpreter. Where the standard library still has
+one, ``test_vendored_xdrlib_parses_as_the_stdlib_did`` holds the copy to it.
 """
 
 from __future__ import annotations
@@ -269,20 +268,23 @@ def test_aborted_scan_is_reported(tmp_path: Path) -> None:
     assert MDAFile.read(mda).is_aborted
 
 
-def test_vendored_xdrlib_is_importable() -> None:
-    """The fallback must ship; load_plugins() would otherwise skip MDA in silence."""
+def test_the_reader_uses_the_vendored_xdrlib() -> None:
+    """The copy must ship; load_plugins() would otherwise skip MDA in silence."""
+    assert mda_position_file.xdrlib is _xdrlib
     assert hasattr(_xdrlib, 'Packer')
     assert hasattr(_xdrlib, 'Unpacker')
 
 
-def test_vendored_xdrlib_parses_identically(
+@pytest.mark.filterwarnings("ignore:'xdrlib' is deprecated:DeprecationWarning")
+def test_vendored_xdrlib_parses_as_the_stdlib_did(
     isn_mda: Path, nested_mda: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Force the Python 3.13 code path on whatever interpreter is running.
+    """The standard library's module, where there still is one, is the reference.
 
     ``xdrlib`` is a module global in mda_position_file, so swapping the attribute
     redirects every unpacker in the file without touching sys.modules.
     """
+    stdlib_xdrlib = pytest.importorskip('xdrlib', reason='gone from the standard library')
     reader = _isn_reader()
     nested_reader = _mda_reader(scale_to_meters=MICROMETER_M)
 
@@ -292,27 +294,16 @@ def test_vendored_xdrlib_parses_identically(
             for point in (*reader.read(isn_mda), *nested_reader.read(nested_mda))
         ]
 
-    with_ambient = coordinates()
-    monkeypatch.setattr(mda_position_file, 'xdrlib', _xdrlib)
+    with_vendored = coordinates()
+    monkeypatch.setattr(mda_position_file, 'xdrlib', stdlib_xdrlib)
 
-    assert coordinates() == with_ambient
-    assert mda_position_file.xdrlib is _xdrlib
+    assert coordinates() == with_vendored
+    assert mda_position_file.xdrlib is stdlib_xdrlib
 
 
 _COLD_IMPORT_CHILD = """
 import json
 import sys
-
-
-class BlockXdrlib:
-    def find_spec(self, name, path=None, target=None):
-        if name == 'xdrlib':
-            raise ModuleNotFoundError("No module named 'xdrlib'", name=name)
-
-        return None
-
-
-sys.meta_path.insert(0, BlockXdrlib())
 
 import ptychodus.plugins.mda as package
 from ptychodus.api.plugins import PluginRegistry
@@ -332,14 +323,14 @@ json.dump(
 """
 
 
-def test_fallback_survives_the_partially_initialized_package() -> None:
-    """Reproduce the real Python 3.13 import order in a cold interpreter.
+def test_the_vendored_import_survives_the_partially_initialized_package() -> None:
+    """Reproduce load_plugins()'s import order in a cold interpreter.
 
     load_plugins() imports the package, whose ``__init__`` imports
-    mda_position_file, which -- with no stdlib xdrlib -- imports ``_xdrlib`` back
-    out of that same, still-executing package. It resolves because CPython falls
-    back to importing the submodule when the attribute is not yet bound, but the
-    cycle is real and is invisible on any interpreter that still ships xdrlib.
+    mda_position_file, which imports ``_xdrlib`` back out of that same,
+    still-executing package. It resolves because CPython falls back to importing the
+    submodule when the attribute is not yet bound, but the cycle is real and is
+    invisible to a test process that already imported the package.
     """
     completed = subprocess.run(
         [sys.executable, '-c', _COLD_IMPORT_CHILD],

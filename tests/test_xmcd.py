@@ -502,12 +502,14 @@ def test_estimate_xmcd_is_invariant_to_lcp_shift_and_phase_offset(
             atol=1e-3,
         )
 
-    # Against the ground truth, up to the scale and phase ramp standardization absorbs.
-    numpy.testing.assert_allclose(
-        numpy.abs(actual.structural_product.object_.get_array()[0])[support],
-        numpy.abs(o_struct)[support],
-        rtol=5e-2,
+    # Against the ground truth, up to the scale and phase ramp standardization absorbs: the
+    # amplitude is one global scale (3.4 % here) from the truth, to roundoff, so dividing
+    # that scale out leaves nothing a structural error could hide in.
+    ratio = (
+        numpy.abs(actual.structural_product.object_.get_array()[0])[support]
+        / numpy.abs(o_struct)[support]
     )
+    numpy.testing.assert_allclose(ratio, numpy.mean(ratio), rtol=1e-9)
 
 
 def test_estimate_xmcd_fits_the_ambiguities_on_the_projection() -> None:
@@ -547,10 +549,13 @@ def test_estimate_xmcd_fits_the_ambiguities_on_the_projection() -> None:
 
 
 def test_estimate_xmcd_warns_on_multi_layer_objects(caplog: pytest.LogCaptureFixture) -> None:
+    # Textured, since the registration has nothing to correlate in a uniform object.
+    rng = numpy.random.default_rng(11)
+    layers = numpy.exp(0.3j * rng.standard_normal((2, 8, 8)))
     single_layer = numpy.ones((8, 8), dtype=numpy.complex128)
     product = replace(
         _product(single_layer, single_layer, name='rcp', polarization=Polarization.RIGHT_CIRCULAR),
-        object_=_make_object(numpy.ones((2, 8, 8)), layer_spacing_m=[1.0e-6]),
+        object_=_make_object(layers, layer_spacing_m=[1.0e-6]),
     )
 
     estimate_xmcd(product, product)

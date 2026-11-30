@@ -209,16 +209,10 @@ class AssembledDiffractionDataset(DiffractionDataset):
         validate_pixel_map(bad_pixels, extent.get_shape(), name='Bad pixels')
         self._bad_pixels = bad_pixels
 
-    def reset_bad_pixels(self) -> None:
-        self._bad_pixels = self._create_default_bad_pixels()
-
     def set_background(self, background: DetectorBackground) -> None:
         extent = self._dataset.get_metadata().detector_extent
         validate_pixel_map(background, extent.get_shape(), name='Background')
         self._background = background
-
-    def reset_background(self) -> None:
-        self._background = None
 
     def set_flat_field(self, flat_field: FlatField) -> None:
         extent = self._dataset.get_metadata().detector_extent

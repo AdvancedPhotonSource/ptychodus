@@ -60,7 +60,10 @@ def test_a_non_finite_value_is_refused_rather_than_written() -> None:
 
 
 def test_a_process_with_no_stream_emits_nothing() -> None:
-    # Secondary ranks run the same code; only one of them has a launcher reading.
+    """Emitting does not raise without a stream to write to, as writing to one would.
+
+    Secondary ranks run the same code; only one of them has a launcher reading.
+    """
     stream = EventStream(None)
 
     stream.emit('started')

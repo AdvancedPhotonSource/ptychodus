@@ -13,8 +13,9 @@ validates a response against its schema.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -26,9 +27,25 @@ from httpx import AsyncClient
 
 from ptychodus.api.processing import RunState, create_run_record
 from ptychodus.api.storage import StorageLayout
-from ptychodus.webapp.db.session import SessionProvider
+from ptychodus.webapp.db.session import SessionProvider, create_engine, create_schema
 from ptychodus.webapp.ingest.pipeline import ingest_manifest
+from ptychodus.webapp.mcp_server import create_mcp_server
+from ptychodus.webapp.rendering.offload import RenderRunner
 from ptychodus.webapp.rendering.schemas import PlotImageInfo, RenderedImageInfo
+from ptychodus.webapp.service.resources import ResourceService
+from webapp_storage_fixtures import (
+    campaign_seeder,
+    create_storage_root,
+    diffraction_seeder,
+    fluorescence_seeder,
+    open_app_client,
+    product_seeder,
+)
+
+# Every test here only reads, so one seeded storage root, metadata cache and pair of
+# transports serve the whole module, on the module's event loop. Building the MCP server
+# and seeding the resources once per test was most of the module's run time.
+pytestmark = pytest.mark.asyncio(loop_scope='module')
 
 
 _API = '/api/v1'
@@ -109,15 +126,52 @@ async def _ingest_all(
         await session.commit()
 
 
-@pytest_asyncio.fixture
+@pytest.fixture(scope='module')
+def tmp_storage_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return create_storage_root(tmp_path_factory.mktemp('parity'))
+
+
+@pytest.fixture(scope='module')
+def layout(tmp_storage_root: Path) -> StorageLayout:
+    return StorageLayout(tmp_storage_root)
+
+
+@pytest_asyncio.fixture(scope='module', loop_scope='module')
+async def session_provider() -> AsyncIterator[SessionProvider]:
+    engine = create_engine('sqlite+aiosqlite:///:memory:')
+    await create_schema(engine)
+    try:
+        yield SessionProvider(engine)
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture(scope='module')
+def service(session_provider: SessionProvider, layout: StorageLayout) -> ResourceService:
+    return ResourceService(session_provider, layout, RenderRunner(4))
+
+
+@pytest.fixture(scope='module')
+def bound_mcp(service: ResourceService) -> FastMCP:
+    return create_mcp_server(service)
+
+
+@pytest_asyncio.fixture(scope='module', loop_scope='module')
+async def app_client(
+    tmp_storage_root: Path, session_provider: SessionProvider, service: ResourceService
+) -> AsyncIterator[AsyncClient]:
+    async with open_app_client(tmp_storage_root, session_provider, service) as client:
+        yield client
+
+
+@pytest_asyncio.fixture(scope='module', loop_scope='module')
 async def resources(
-    session_provider: SessionProvider,
-    layout: StorageLayout,
-    seed_campaign: Callable[..., UUID],
-    seed_diffraction: Callable[..., UUID],
-    seed_product: Callable[..., UUID],
-    seed_fluorescence: Callable[..., UUID],
+    tmp_storage_root: Path, session_provider: SessionProvider, layout: StorageLayout
 ) -> _Resources:
+    seed_campaign = campaign_seeder(tmp_storage_root)
+    seed_diffraction = diffraction_seeder(tmp_storage_root)
+    seed_product = product_seeder(tmp_storage_root)
+    seed_fluorescence = fluorescence_seeder(tmp_storage_root)
     c1 = seed_campaign(sample_name='alpha', tags=['xmcd', '2026'])
     c2 = seed_campaign(sample_name='beta', tags=['other'])
     d1 = seed_diffraction(campaign_uuid=c1, polarization='left_circular')

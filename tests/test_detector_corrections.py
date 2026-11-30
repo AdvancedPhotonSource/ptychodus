@@ -401,6 +401,9 @@ def test_model_applies_the_corrections_its_settings_enable(tmp_path: Path) -> No
     numpy.testing.assert_allclose(assembled.get_patterns(), 4.0)
     assert assembled.get_background() is None
 
+    # Closes the scratch file, which the dataset holds open for as long as it lives.
+    dataset.clear()
+
 
 def test_model_carries_maps_its_settings_do_not_apply() -> None:
     patterns = numpy.full((1, 4, 4), 7, dtype=numpy.uint16)
@@ -425,10 +428,8 @@ def test_model_maps_follow_the_dataset_lifecycle() -> None:
     dataset.set_flat_field(numpy.ones((4, 4)))
     assert dataset.get_background() is not None
 
-    dataset.reset_background()
-    assert dataset.get_background() is None
-
     dataset.clear()
+    assert dataset.get_background() is None
     assert dataset.get_flat_field() is None
 
 

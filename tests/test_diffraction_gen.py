@@ -551,4 +551,6 @@ class TestDetectorMaps:
             ]
         )
 
-        numpy.testing.assert_allclose(draws.mean(axis=0).mean(), expected.mean(), rtol=0.02)
+        # Poisson: the grand mean of 200 patterns of 256 pixels at about 52 counts has relative
+        # standard error 1 / sqrt(52 * 200 * 256) = 6e-4, so the bound is about four of them.
+        numpy.testing.assert_allclose(draws.mean(axis=0).mean(), expected.mean(), rtol=2.5e-3)

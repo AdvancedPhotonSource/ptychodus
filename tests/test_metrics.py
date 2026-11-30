@@ -1071,6 +1071,7 @@ class TestObjectComparison:
 
         assert comparison.ambiguities.object_scale_factor == pytest.approx(1.0, abs=1e-10)
         assert comparison.ambiguities.phase_offset_rad == pytest.approx(0.0, abs=1e-10)
+        # rad/m: against the 1e8 rad/m ramps the other tests apply, 1e-2 is roundoff.
         assert comparison.ambiguities.phase_ramp_x_rad_per_m == pytest.approx(0.0, abs=1e-2)
         assert comparison.ambiguities.phase_ramp_y_rad_per_m == pytest.approx(0.0, abs=1e-2)
         numpy.testing.assert_allclose(
@@ -1301,6 +1302,7 @@ class TestIlluminationWeightedAmbiguities:
 
         estimate = compute_object_comparison(reference=reference, test=test).ambiguities
 
+        # The border pulls the scale 32 % low; the weighted estimate below recovers it to 1e-6.
         assert estimate.object_scale_factor != pytest.approx(applied.object_scale_factor, rel=1e-2)
 
     def test_illumination_weights_recover_the_ambiguities(self) -> None:
@@ -1373,6 +1375,29 @@ def _probe_product(modes: numpy.ndarray, *, opr_weights: numpy.ndarray | None = 
 
 
 class TestProbeComparison:
+    @pytest.mark.parametrize('blank_is_reference', [False, True])
+    def test_a_probe_with_no_power_is_refused_before_any_registration(
+        self, blank_is_reference: bool
+    ) -> None:
+        """A run that has written nothing leaves an empty probe and object; registering
+        either would warn that there is nothing to correlate before the refusal."""
+        structured = _probe_product(_structured_modes(2))
+        blank = replace(
+            _probe_product(numpy.zeros_like(_structured_modes(2))),
+            object_=Object(
+                array=numpy.zeros_like(structured.object_.get_array()),
+                pixel_geometry=structured.object_.get_pixel_geometry(),
+                center=structured.object_.get_center(),
+            ),
+        )
+        reference, test = (blank, structured) if blank_is_reference else (structured, blank)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+
+            with pytest.raises(ValueError, match='carries no power'):
+                compute_probe_comparison(reference, test)
+
     def test_identical_probes_agree(self) -> None:
         product = _probe_product(_structured_modes(3))
 
@@ -1446,10 +1471,12 @@ class TestProbeComparison:
 
         comparison = compute_probe_comparison(reference, test)
 
+        # Registration is upsampled 100 times, so a shift lands on a 0.01 px grid: one step.
         assert comparison.probe_shift_x_px == pytest.approx(0.7, abs=0.011)
         assert comparison.probe_shift_y_px == pytest.approx(-1.3, abs=0.011)
-        assert comparison.object_shift_x_px == pytest.approx(0.0, abs=0.02)
-        assert comparison.object_shift_y_px == pytest.approx(0.0, abs=0.02)
+        # Both products share one object, which registers at exactly zero shift.
+        assert comparison.object_shift_x_px == pytest.approx(0.0, abs=1e-9)
+        assert comparison.object_shift_y_px == pytest.approx(0.0, abs=1e-9)
         assert comparison.normalized_fidelity == pytest.approx(1.0, abs=1e-3)
 
     def test_the_coupled_scale_and_ramp_are_removed_first(self) -> None:

@@ -1853,7 +1853,9 @@ class TestGenerateKbMirrorProbe:
             / half_aperture_m
         )
 
-        assert measured == pytest.approx(expected, rel=0.02)
+        # A first-order figure error tilts the wavefront, which shifts the focus exactly; the
+        # interpolated peaks land 2e-8 apart from it, so the bound leaves FFT roundoff room.
+        assert measured == pytest.approx(expected, rel=1e-7)
 
 
 _EQUIVALENT_FRAME_DEFOCUS_M = 100e-6

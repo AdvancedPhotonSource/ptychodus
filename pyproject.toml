@@ -7,8 +7,13 @@ name = "ptychodus"
 description = "Ptychodus is a ptychography data pipeline application."
 readme = "README.md"
 requires-python = ">=3.11"
-license = "BSD-3-Clause"
-license-files = ["LICENSE"]
+# The vendored xdrlib is PSF-2.0, and the Font Awesome Free icons (SVG) are CC-BY-4.0.
+license = "BSD-3-Clause AND PSF-2.0 AND CC-BY-4.0"
+license-files = [
+    "LICENSE",
+    "src/ptychodus/plugins/mda/xdrlib-PSF-LICENSE.txt",
+    "src/ptychodus/webapp/ui/icons/Font-Awesome-LICENSE.txt",
+]
 dependencies = [
     # Older bundles trust emSign ECC Root CA - G3, whose intermediates' keys are compromised
     # (GHSA-6q48-6c7w-9gw2). httpx and requests verify TLS against this bundle, and a direct

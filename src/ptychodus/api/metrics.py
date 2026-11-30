@@ -496,6 +496,11 @@ def compute_probe_comparison(
             f' vs test {test_raw.get_pixel_geometry()}!'
         )
 
+    # Refused before either registration, which has nothing to correlate in an empty probe.
+    for probe in (reference_probe, test_raw):
+        if not numpy.any(probe.get_array()):
+            raise ValueError('Cannot compare probes: a probe carries no power.')
+
     object_comparison = compute_object_comparison(
         reference, test, upsample_factor=upsample_factor, weights=weights
     )

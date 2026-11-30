@@ -141,6 +141,7 @@ class TestTranslationOffsets:
 
 class TestVerifyProduct:
     def test_the_fixture_is_accepted(self) -> None:
+        """Does not raise; each refusal below changes one thing about this product."""
         verify_product(make_product())
 
     def test_near_field_is_refused(self) -> None:

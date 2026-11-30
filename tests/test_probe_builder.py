@@ -1209,8 +1209,10 @@ class TestSizeEstimateFromDiffraction:
         assert builder.parameters()['width_m'].get_value() == pytest.approx(
             17.0 * scale_m, rel=0.03
         )
+        # Each edge is sampled at one frequency pixel, half a pixel in nine being 5.5 %; the
+        # height lands 2.5 % short.
         assert builder.parameters()['height_m'].get_value() == pytest.approx(
-            9.0 * scale_m, rel=0.03
+            9.0 * scale_m, rel=0.05
         )
 
     def test_a_super_gaussian_takes_the_fwhm_of_a_gaussian_beam(self) -> None:
@@ -1222,8 +1224,9 @@ class TestSizeEstimateFromDiffraction:
         assert builder.estimate_size_from_diffraction(_defocused_provider_with(mean_pattern))
 
         sigma_m = math.hypot(1.0 / (4.0 * PI * sigma_q), 1.0e-10 * _ESTIMATE_DEFOCUS_M * sigma_q)
+        # Deterministic, and 0.34 % from the Gaussian beam's FWHM.
         assert builder.parameters()['full_width_at_half_maximum_m'].get_value() == pytest.approx(
-            2.0 * math.sqrt(2.0 * math.log(2.0)) * sigma_m, rel=0.03
+            2.0 * math.sqrt(2.0 * math.log(2.0)) * sigma_m, rel=1e-2
         )
 
     @pytest.mark.parametrize('name', _PARAMETRIC_BUILDER_NAMES)

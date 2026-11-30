@@ -330,7 +330,3 @@ class ProcessingParameterStore:
                     fields.append(DescribedField(_as_flat(description), parameter))
 
         return [DescribedGroup(name, fields) for name, fields in merged.items()]
-
-    def is_registered(self, library: str, algorithm: str) -> bool:
-        """Report whether this reconstructor's settings were generated."""
-        return _compose_key(library, algorithm) in self._entries
