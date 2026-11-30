@@ -1,11 +1,11 @@
 #!/usr/bin/env python
-"""Write training data for a learned reconstructor, measured or synthesized.
+"""Write training data for a trainable reconstructor, measured or synthesized.
 
 By default the command exports a measured scan: the patterns of a prepared directory, or of
 a storage-root product named by uuid, paired with the product's positions by scan index the
 way a reconstruction pairs them, written in a training-data format. With ``--synthetic``
 it reads only the product and keeps its probe, positions and metadata, but replaces the
-object with one drawn from an object model that needs no measured data -- ``dead_leaves``
+object with one drawn from an object generator that needs no measured data -- ``dead_leaves``
 gives natural-image statistics -- and simulates the patterns, with Poisson noise at the
 product's photon scale and an ideal detector. ``--count`` draws that many independent
 objects, and ``--position-jitter-m`` perturbs the positions of each, recording the
@@ -72,7 +72,7 @@ logger = logging.getLogger('generate_training_data')
 
 
 class _CanvasGeometryProvider(ObjectGeometryProvider):
-    """The geometry an object model samples a synthetic object on, with no measured data.
+    """The geometry an object generator samples a synthetic object on, with no measured data.
 
     The generated object is not scaled to a measured transmission, so the mean amplitude
     transmission is one.
@@ -206,28 +206,30 @@ def _link_exclusively(source: Path, target: Path) -> None:
             shutil.copyfileobj(reader, writer)
 
 
-def _find_synthetic_strategy(
+def _find_synthetic_generator(
     generators: PluginCatalog[ObjectGenerator], name: str
 ) -> Plugin[ObjectGenerator]:
-    """The object model `name` names, if it needs no measured data.
+    """The object generator `name` names, if it needs no measured data.
 
     Raises:
-        OptionsError: if no such model exists, or it reads diffraction data.
+        OptionsError: if no such generator exists, or it reads diffraction data.
     """
     plugin = generators.find_plugin(name)
 
     if plugin is None or plugin.strategy.reads_diffraction_data:
-        strategies = sorted(
+        generators_available = sorted(
             candidate.simple_name
             for candidate in generators
             if not candidate.strategy.reads_diffraction_data
         )
-        raise OptionsError(f'"{name}" is not a synthetic strategy; choose one of {strategies}.')
+        raise OptionsError(
+            f'"{name}" is not a synthetic generator; choose one of {generators_available}.'
+        )
 
     return plugin
 
 
-def _format_strategy_options(plugin: Plugin[ObjectGenerator]) -> str:
+def _format_generator_options(plugin: Plugin[ObjectGenerator]) -> str:
     return format_options_document(
         f'{plugin.display_name} object options',
         {'synthetic': plugin.simple_name},
@@ -236,7 +238,7 @@ def _format_strategy_options(plugin: Plugin[ObjectGenerator]) -> str:
 
 
 class _PrintOptionsAction(argparse.Action):
-    """Print one strategy's default options and exit, during parsing.
+    """Print one generator's default options and exit, during parsing.
 
     An action rather than a flag ``main`` checks, so that it works without the inputs a run
     needs, and prints before anything else the command would do.
@@ -261,13 +263,13 @@ class _PrintOptionsAction(argparse.Action):
         option_string: str | None = None,
     ) -> None:
         try:
-            plugin = _find_synthetic_strategy(self._generators, str(values))
+            plugin = _find_synthetic_generator(self._generators, str(values))
         except OptionsError as exc:
             parser.error(str(exc))
 
         # Explicitly stdout, so ``--print-options ... > options.yaml`` captures it;
         # ``parser.exit(message=...)`` would write to stderr.
-        parser._print_message(_format_strategy_options(plugin), sys.stdout)
+        parser._print_message(_format_generator_options(plugin), sys.stdout)
         parser.exit()
 
 
@@ -349,15 +351,15 @@ def _build_parser(registry: PluginRegistry) -> argparse.ArgumentParser:
     parser.add_argument(
         '--options',
         type=Path,
-        help='YAML naming the strategy and its options, as --print-options writes; "-" reads '
+        help='YAML naming the generator and its options, as --print-options writes; "-" reads '
         'stdin. Fields it omits keep their defaults.',
     )
     parser.add_argument(
         '--print-options',
         action=_PrintOptionsAction,
         generators=registry.object_generators,
-        metavar='STRATEGY',
-        help='Print the default options of a synthetic strategy as YAML and exit.',
+        metavar='GENERATOR',
+        help='Print the default options of a synthetic generator as YAML and exit.',
     )
     add_log_level_argument(parser)
     parser.add_argument(
@@ -369,13 +371,13 @@ def _build_parser(registry: PluginRegistry) -> argparse.ArgumentParser:
     return parser
 
 
-def _resolve_strategy_options(
-    plugin: Plugin[ObjectGenerator], options_file: Path | None, strategy_name: str
+def _resolve_generator_options(
+    plugin: Plugin[ObjectGenerator], options_file: Path | None, generator_name: str
 ) -> BaseModel:
-    """The strategy's options, from `options_file` when given.
+    """The generator's options, from `options_file` when given.
 
     Raises:
-        OptionsError: if the document names another strategy or holds unusable fields.
+        OptionsError: if the document names another generator or holds unusable fields.
         OSError: if `options_file` cannot be read.
     """
     defaults = plugin.strategy.get_default_options()
@@ -390,7 +392,7 @@ def _resolve_strategy_options(
         plugin.display_name.casefold(),
     ):
         raise OptionsError(
-            f'{options_file} configures "{selectors["synthetic"]}", not "{strategy_name}".'
+            f'{options_file} configures "{selectors["synthetic"]}", not "{generator_name}".'
         )
 
     return apply_options_document(defaults, fields, subject=plugin.display_name)
@@ -486,9 +488,9 @@ def main() -> ExitCode:
     parser = _build_parser(registry)
     args = parser.parse_args()
 
-    strategy_name: str | None = args.synthetic
+    generator_name: str | None = args.synthetic
 
-    if strategy_name is None:
+    if generator_name is None:
         misplaced = [
             flag
             for flag, value in (
@@ -533,7 +535,7 @@ def main() -> ExitCode:
     else:
         diffraction_file = StandardFileLayout.DIFFRACTION.path(input_directory)
         product_file = StandardFileLayout.PRODUCT.path(input_directory)
-        required_files = [product_file] if strategy_name else [diffraction_file, product_file]
+        required_files = [product_file] if generator_name else [diffraction_file, product_file]
 
         for required_file in required_files:
             if not required_file.is_file():
@@ -544,14 +546,14 @@ def main() -> ExitCode:
     if output_directory.resolve() == product_file.parent.resolve():
         parser.error('OUTPUT_DIR must differ from the input directory.')
 
-    # Before any data are read, so a strategy or options that cannot be used fail in seconds.
+    # Before any data are read, so a generator or options that cannot be used fail in seconds.
     plugin: Plugin[ObjectGenerator] | None = None
     options: BaseModel | None = None
 
-    if strategy_name is not None:
+    if generator_name is not None:
         try:
-            plugin = _find_synthetic_strategy(registry.object_generators, strategy_name)
-            options = _resolve_strategy_options(plugin, args.options, strategy_name)
+            plugin = _find_synthetic_generator(registry.object_generators, generator_name)
+            options = _resolve_generator_options(plugin, args.options, generator_name)
         except (OptionsError, OSError) as exc:
             parser.error(str(exc))
 

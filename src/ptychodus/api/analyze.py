@@ -185,6 +185,8 @@ class ProbeOverlapScalars:
 
 @dataclass(frozen=True)
 class ProbeMetricsScalars:
+    """The JSON-serializable figures of a probe metrics report."""
+
     profile: ProbeProfileScalars
     overlap: ProbeOverlapScalars | None
     """``None`` when the product has no probe positions."""
@@ -194,6 +196,8 @@ class ProbeMetricsScalars:
 
 @dataclass(frozen=True)
 class ProbeMetricsReport:
+    """What one product's probe is like: its profile and, with positions, its scan overlap."""
+
     scalars: ProbeMetricsScalars
     profile: ProbeProfile
     overlap: ProbeOverlapMetrics | None
@@ -327,6 +331,8 @@ def _pair_scoring_region(
 
 @dataclass(frozen=True)
 class ProbeComparisonScalars:
+    """The JSON-serializable figures of a probe comparison report."""
+
     normalized_fidelity: float
     normalized_rms_error: float
     probe_shift_x_px: float
@@ -345,6 +351,8 @@ class ProbeComparisonScalars:
 
 @dataclass(frozen=True)
 class ProbeComparisonReport:
+    """How a test probe differs from a reference probe."""
+
     scalars: ProbeComparisonScalars
     comparison: ProbeComparison
     reference: ProbeProfile
@@ -492,6 +500,8 @@ def _compute_layer_spectrum(
 
 @dataclass(frozen=True)
 class ObjectMetricsScalars:
+    """The JSON-serializable figures of an object metrics report."""
+
     ambiguities: ReconstructionAmbiguities
     """Fitted to the projection and applied to layer 0; the scale is fixed at one."""
     region_height_px: int
@@ -505,6 +515,8 @@ class ObjectMetricsScalars:
 
 @dataclass(frozen=True)
 class ObjectMetricsReport:
+    """What one product's object is like over the region its scan illuminated."""
+
     scalars: ObjectMetricsScalars
     scoring_region: ScoringRegion
     standardized_object: Object
@@ -562,6 +574,8 @@ def compute_object_metrics_report(
 
 @dataclass(frozen=True)
 class ObjectComparisonScalars:
+    """The JSON-serializable figures of an object comparison report."""
+
     resolution_m_at_snr: float
     """Finest resolution where the spectral signal-to-noise ratio stays above the threshold."""
     snr_threshold: float
@@ -580,6 +594,8 @@ class ObjectComparisonScalars:
 
 @dataclass(frozen=True)
 class ObjectComparisonReport:
+    """How a test object differs from a reference object over the reference's scoring region."""
+
     scalars: ObjectComparisonScalars
     comparison: ObjectComparison
     """The projected objects, center-cropped, with the test registered and standardized."""
@@ -693,6 +709,8 @@ def _index_gaps(unique_indexes: IntegerArrayType) -> IntegerArrayType:
 
 @dataclass(frozen=True)
 class ProbePositionsMetricsScalars:
+    """The JSON-serializable figures of a probe positions metrics report."""
+
     num_positions: int
     num_distinct_indexes: int
     index_minimum: int
@@ -724,6 +742,8 @@ class ProbePositionsMetricsScalars:
 
 @dataclass(frozen=True)
 class ProbePositionsMetricsReport:
+    """What one product's probe positions are like: indexes, extent, step sizes and I0."""
+
     scalars: ProbePositionsMetricsScalars
     positions: ProbePositionSequence
     anchor_indexes: IntegerArrayType
@@ -830,6 +850,8 @@ def compute_probe_positions_metrics_report(product: Product) -> ProbePositionsMe
 
 @dataclass(frozen=True)
 class ProbePositionsComparisonScalars:
+    """The JSON-serializable figures of a probe positions comparison report."""
+
     num_matched: int
     num_reference_only: int
     """Distinct reference indexes the test lacks."""
@@ -845,6 +867,8 @@ class ProbePositionsComparisonScalars:
 
 @dataclass(frozen=True)
 class ProbePositionsComparisonReport:
+    """How a test product's probe positions are displaced from a reference's at shared indexes."""
+
     scalars: ProbePositionsComparisonScalars
     indexes: IntegerArrayType
     """Scan indexes both products have, ascending."""

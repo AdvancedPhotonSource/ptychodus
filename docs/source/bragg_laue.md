@@ -4,16 +4,16 @@ Ptychodus reconstructs 2D Bragg (reflection) and Laue (transmission) ptychograph
 
 ## Scope
 
-The model is kinematic and thin-sample:
+The scattering model is kinematic and thin-sample:
 
 - far field only;
 - a single object slice;
 - a sample thin enough that the probe does not change across its depth, roughly `thickness × sin 2θ ≪ probe size`;
 - both beams crossing the sample surface at a finite angle.
 
-Dynamical diffraction in thick crystals (Pendellösung), full 3D Bragg ptychography over a rocking curve, multislice through a tilted crystal and near-field Bragg geometry are out of scope. Ptychodus warns when a product falls outside the model (see [Warnings](#warnings)).
+Dynamical diffraction in thick crystals (Pendellösung), full 3D Bragg ptychography over a rocking curve, multislice through a tilted crystal and near-field Bragg geometry are out of scope. Ptychodus warns when a product falls outside the scattering model (see [Warnings](#warnings)).
 
-The reconstructed phase is `-G · u`: the lattice displacement `u` projected onto the scattering vector `G`, not a refractive-index phase. See [Interpreting The Result](#interpreting-the-result).
+The reconstructed phase is `-G · u`: the lattice displacement `u` projected onto the scattering vector `G`, not a refractive-index phase. See [Interpreting The Reconstruction](#interpreting-the-reconstruction).
 
 ## Frames And Conventions
 
@@ -40,7 +40,7 @@ A mirrored instrument, whose arm swings toward −x, negates both `two_theta_deg
 The geometry is forward when both detector angles are zero, and `T` is then the identity whatever the incidence. Transmission, Bragg or Laue is derived, as the `regime` property, never stored, so it cannot contradict the angles:
 
 - **Transmission:** the exit beam is forward.
-- **Bragg:** off axis, with both beams on the same side of the surface. Every Bragg `T` has a negative determinant, because a reflection mirrors the scan; symmetric Bragg gives exactly `diag(-1, 1)`.
+- **Bragg:** off axis, with both beams on the same side of the surface. Every Bragg `T` has a negative determinant, because a reflection mirrors the probe positions; symmetric Bragg gives exactly `diag(-1, 1)`.
 - **Laue:** off axis, with the exit beam leaving through the far side. At normal incidence `T = diag(cos 2θ, 1)`.
 
 ```{note}
@@ -49,7 +49,7 @@ These angles are not `tomography_angle_deg` or `tilt_angle_deg`. Those orient a 
 
 ## A Product Lives In Its Exit Frame
 
-{py:attr}`ptychodus.api.product.ProductMetadata.scattering_geometry` defaults to forward. A product's positions, probe and object are all in the exit frame of its geometry. Lab-frame data is carried into that frame once, where it enters a product, and never again. Reconstructor output and products read from file are already in it.
+{py:attr}`ptychodus.api.product.ProductMetadata.scattering_geometry` defaults to forward. A product's positions, probe and object are all in the exit frame of its geometry. Lab-frame data is carried into that frame once, where it enters a product, and never again. Products a reconstructor yields and products read from file are already in it.
 
 One function decides where the transform applies: {py:func}`ptychodus.api.scattering.frame.resolve_exit_frame_transform`. It returns `T`, which {py:func}`ptychodus.api.scattering.frame.compute_exit_frame_transform` builds, for an off-axis far-field geometry with neither beam grazing the surface, and the identity, with a logged warning, everywhere else. Every place ptychodus builds a product calls it, so they all agree.
 
@@ -110,7 +110,7 @@ To simulate test data, {py:func}`ptychodus.api.simulate.diffraction.generate_sca
 
 ## Warnings
 
-{py:func}`ptychodus.api.scattering.geometry.find_scattering_issues` lists the ways a geometry falls outside the model. A forward geometry has none.
+{py:func}`ptychodus.api.scattering.geometry.find_scattering_issues` lists the ways a geometry falls outside the scattering model. A forward geometry has none.
 
 | Issue | What ptychodus does |
 | --- | --- |
@@ -120,7 +120,7 @@ To simulate test data, {py:func}`ptychodus.api.simulate.diffraction.generate_sca
 
 {py:func}`ptychodus.api.reconstruct.prepare_reconstruct_input` logs each issue as a warning, so every reconstruction path reports them. The run still proceeds.
 
-## Interpreting The Result
+## Interpreting The Reconstruction
 
 Positions come back in the exit frame. `transform.inverted()` takes them back to the scan's lab frame exactly.
 

@@ -17,7 +17,7 @@ Sections 1, 2, 3, 4a-c, 5a-c, 5.5, and 8 are pure inspection and share nothing. 
 
 ```sh
 d=$(mktemp -d)
-run() { local n=$1; shift; ( "$@" >"$d/$n.log" 2>&1; echo $? >"$d/$n.rc" ) & }
+run() { local n=${1}; shift; ( "$@" >"$d/$n.log" 2>&1; echo $? >"$d/$n.rc" ) & }
 ```
 
 Launch each section's command with `run <section-name> <command>`, then `wait`, then read the logs. This takes about 15s against roughly 60s sequential.
@@ -227,9 +227,9 @@ The character class admits digits and hyphens on purpose: with `[a-z,]+`, `ptych
 
 **Suggested fix**: either add the extra to `pyproject.toml` (rare — usually intentional) or remove/rename the extra reference in `README.md`.
 
-**4b. CLAUDE.md and the skill files — invoke the `curate-claude-md` skill.**
+**4b. The `CLAUDE.md` files and the skill files — invoke the `curate-claude-md` skill.**
 
-That skill owns every CLAUDE.md check: symbol and `Class.method` existence, dead packages, closed enumerations that lost a member, universal "each X exposes a Y" claims, embedded audit commands whose stated result has drifted, volatile phrasing, config scalars, local-artifact leakage, contradictions within and across `CLAUDE.md` and `.claude/skills/*/SKILL.md`, and the word budget.
+That skill owns every `CLAUDE.md` check, over the root file and each package's: symbol and `Class.method` existence, dead packages, closed enumerations that lost a member, universal "each X exposes a Y" claims, embedded audit commands whose stated result has drifted, volatile phrasing, config scalars, local-artifact leakage, contradictions within and across `CLAUDE.md` and `.claude/skills/*/SKILL.md`, and the word budget.
 
 It subsumes what used to be **4b** (every `[project.scripts]` name documented — now checked in both directions, so a command block naming a *deleted* script fails too) and **4c** (the `requires-python` claim).
 
@@ -436,7 +436,7 @@ import tomllib
 with open('pyproject.toml','rb') as f:
     print('\n'.join(tomllib.load(f)['project']['scripts']))
 " | xargs -P 8 -I{} sh -c '
-    s=$1
+    s=${1}
     if uv run "$s" --version >/dev/null 2>&1; then
         echo "PASS: $s"
     elif uv run "$s" --help >/dev/null 2>&1; then
@@ -470,9 +470,10 @@ wheel=$(unzip -Z1 "$out"/ptychodus-*.whl | grep -c 'ui/dist/.*\.js$')
 echo "ts=$ts sdist=$sdist wheel=$wheel"
 [ "$ts" = "$sdist" ] && [ "$ts" = "$wheel" ] && echo "PASS: UI in both artifacts" || echo "FAIL: compiled UI missing or incomplete"
 uvx twine check "$out"/* || echo "FAIL: twine check"
+unzip -Z1 "$out"/ptychodus-*.whl | grep CLAUDE.md && echo "FAIL: CLAUDE.md in the wheel" || echo "PASS: no CLAUDE.md in the wheel"
 ```
 
-`FAIL` on a count mismatch means the `sdist`/`build_py` hooks in `setup.py` did not compile the UI — check that `tsc` is on `PATH`. Report the temp directory path so the user can inspect the artifacts, and do not copy them into `./dist/`.
+`FAIL` on a count mismatch means the `sdist`/`build_py` hooks in `setup.py` did not compile the UI — check that `tsc` is on `PATH`. A `CLAUDE.md` in the wheel means `[tool.setuptools.exclude-package-data]` in `pyproject.toml` no longer excludes it, since setuptools-scm ships every tracked file inside a package. Report the temp directory path so the user can inspect the artifacts, and do not copy them into `./dist/`.
 
 ### Section 10 — Bare install
 

@@ -20,7 +20,7 @@ Create `src/ptychodus/plugins/<library>/` with:
 - `options.py` — the pydantic declaration plus a `default_options()` factory.
 - `reconstructor.py` — the `Reconstructor` / `TrainableReconstructor` class and the computation it runs. Imported only from `_build()`, never at module scope.
 
-Write no `settings.py`. The hand-written `*Settings` class is the retired idiom; a new library declares instead.
+Write no `settings.py`. The hand-written `*Settings` class is the subsystem idiom, not a library's; a new library declares instead.
 
 ### 2. Declare what the library accepts
 
@@ -67,7 +67,7 @@ Key rules:
 
 - **The constructor takes no arguments and does no work.** Registration happens in every process that loads plugins, including the many that never reconstruct.
 - **`requires` names every module the library cannot work without**, including transitive ones it imports directly. The base resolves them with `find_spec` — without importing, which keeps a GPU framework out of `sys.modules` as [tests/test_no_gpu_context.py](../../../tests/test_no_gpu_context.py) enforces.
-- **Write no availability logic.** The base calls `_build()` once on first iteration and announces either outcome through the library's own logger: the version on success, `<Library> not found.` when a required module is absent or when `_build()` raises `ImportError`.
+- **Write no availability logic.** The base calls `_build()` once on first iteration and announces either outcome through the library's own logger: the version on success, `<distribution> not found.` at INFO when a required module is absent, and a warning with traceback when the modules resolve but `_build()` raises `ImportError`.
 - **A library does not name itself.** It is named where it registers: `display_name` is what a person picks and what the section table and the parameter store are keyed on, `simple_name` is the form a settings file persists, and `distribution` is the PyPI package a version lives under — which is what the library's own log lines report.
 
 ### 4. Write the reconstructor

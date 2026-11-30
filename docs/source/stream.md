@@ -34,11 +34,11 @@ One structure with a field per configured axis, each axis
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `num_events` | `ulong` | Number of points in this batch |
+| `num_events` | `ulong` | Number of positions in this batch |
 | `event_ids` | `ulong[]` | Point indexes |
 | `positions` | `double[]` | Values, in the axis's unit |
 
-The fields are named by `x_axis.name`, `y_axis.name` and the optional `i0_name`. A batch may hold any number of points, and an axis may be left out of a batch.
+The fields are named by `x_axis.name`, `y_axis.name` and the optional `i0_name`. A batch may hold any number of positions, and an axis may be left out of a batch.
 
 #### `sgsocket`
 
@@ -125,13 +125,13 @@ reconstruction:
 trained_model_file: /path/to/model.zip
 ```
 
-Each finished scan is reconstructed from its estimate: the scan's prepared patterns, warm-started from the average-pattern probe and STXM-DPC object. Every output the algorithm yields is published on the `:reconstruction:*` channels — once for PtychoPINN, every `num_sync_epochs` for pty-chi — and nothing is written to the storage root; `ptychodus-reconstruct --product` reconstructs a stored scan there.
+Each finished scan is reconstructed from its estimate: the scan's prepared patterns, warm-started from the average-pattern probe and STXM-DPC object. Every product the algorithm yields is published on the `:reconstruction:*` channels — once for PtychoPINN, every `num_sync_epochs` for pty-chi — and nothing is written to the storage root; `ptychodus-reconstruct --product` reconstructs a stored scan there.
 
 - **One at a time.** A reconstruction runs to its end. One finished scan waits behind it; a newer scan replaces the waiting one, which is dropped and counted in `num_reconstructions_dropped`.
 - **In the stream's process**, on a thread of its own, so ingest and storage never wait for it. The library's own options choose its device among those the process sees (pty-chi's `task.reconstructor_options.default_device`, PtychoPINN's `training.accelerator`); set `CUDA_VISIBLE_DEVICES` before starting `ptychodus-stream` to limit them. An exception the library raises is logged and counted in `num_reconstruction_errors`, and the next scan is reconstructed as usual.
 - **Changed through `configure`**, without discarding the scan in progress. A library or algorithm left out is kept, and while both stay the same the options given merge at any depth onto the current ones; naming another algorithm starts from its defaults, and `null` turns reconstruction off. A scan reconstructs with the algorithm set when it finished.
 - **PtychoPINN's patterns** must be the size its trained model was trained on; choose the crop and any binning to match.
-- **On stop**, a reconstruction ends at its next output and a waiting one is dropped.
+- **On stop**, a reconstruction ends at the next product it yields and a waiting one is dropped.
 
 Retune pty-chi's epochs without touching the scan:
 
@@ -227,7 +227,7 @@ The scan appears under the `fly001 demo` campaign as a diffraction resource and 
 uv run ptychodus-reconstruct --storage-root /path/to/storage --product <product_uuid>
 ```
 
-`<product_uuid>` is the one `ptychodus:scan` reported; with `PTYCHODUS_WEBAPP_STORAGE_ROOT` set, `--storage-root` can be left out. The result is a new product resource derived from the scan's diffraction resource and that product, whose uuid the command prints as it starts. Its folder is the run's output directory — options document, log and checkpoints — and the webapp shows it `running`, rendering its newest checkpoint, until it ends `succeeded`, `cancelled` (on Ctrl-C or SIGTERM, keeping the result so far) or `failed` (keeping its last checkpoint).
+`<product_uuid>` is the one `ptychodus:scan` reported; with `PTYCHODUS_WEBAPP_STORAGE_ROOT` set, `--storage-root` can be left out. The reconstruction is published as a new product resource derived from the scan's diffraction resource and that product, whose uuid the command prints as it starts. Its folder is the run's output directory — options document, log and checkpoints — and the webapp shows it `running`, rendering its newest checkpoint, until it ends `succeeded`, `cancelled` (on Ctrl-C or SIGTERM, keeping the newest product as the final one) or `failed` (keeping its last checkpoint).
 
 ### Variations
 

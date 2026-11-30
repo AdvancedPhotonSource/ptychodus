@@ -134,7 +134,9 @@ The agent service is one such client:
 
 ```sh
 uv run ptychodus-webapp mint-token agent        # set it as PTYCHODUS_AGENT_MCP_TOKEN
-``` With no token file, the webapp refuses to start unless `PTYCHODUS_WEBAPP_MCP_ALLOW_UNAUTHENTICATED=true`, which serves MCP to every caller and logs a warning. Set it only for local development: binding `127.0.0.1` does not keep a caller out once a reverse proxy on the same host forwards to it.
+```
+
+With no token file, the webapp refuses to start unless `PTYCHODUS_WEBAPP_MCP_ALLOW_UNAUTHENTICATED=true`, which serves MCP to every caller and logs a warning. Set it only for local development: binding `127.0.0.1` does not keep a caller out once a reverse proxy on the same host forwards to it.
 
 ## Start
 

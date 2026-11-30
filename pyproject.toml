@@ -126,6 +126,10 @@ webapp = [
     "ui/icons/Font-Awesome-LICENSE.txt",
 ]
 
+# Package-scoped CLAUDE.md files guide development and stay out of the wheel.
+[tool.setuptools.exclude-package-data]
+"*" = ["CLAUDE.md"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
@@ -289,6 +293,7 @@ dev = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 # Browser tests drive the web UI in Chrome; a later `-m browser` on the command line opts in.
 addopts = "-m 'not browser'"
 markers = ["browser: drives the web UI in a real browser; run with -m browser"]

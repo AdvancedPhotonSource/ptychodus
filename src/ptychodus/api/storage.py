@@ -93,6 +93,8 @@ STORAGE_ROOT_ENVIRONMENT_VARIABLE: Final[str] = 'PTYCHODUS_WEBAPP_STORAGE_ROOT'
 
 
 class ResourceKind(StrEnum):
+    """The kind of a resource, which is also its folder under the storage root."""
+
     CAMPAIGN = 'campaign'
     DIFFRACTION = 'diffraction'
     PRODUCT = 'product'
@@ -197,6 +199,8 @@ class _ManifestBase(BaseModel):
 
 
 class CampaignManifest(_ManifestBase):
+    """The manifest of a campaign, which groups resources and describes their sample."""
+
     kind: Literal['campaign'] = 'campaign'
     label: str = ''
     comments: str = ''
@@ -206,6 +210,8 @@ class CampaignManifest(_ManifestBase):
 
 
 class DiffractionManifest(_ManifestBase):
+    """The manifest of a diffraction resource, with its acquisition metadata and lineage."""
+
     kind: Literal['diffraction'] = 'diffraction'
     label: str = ''
     comments: str = ''
@@ -229,12 +235,16 @@ class DiffractionManifest(_ManifestBase):
 
 
 class ProductManifest(_ManifestBase):
+    """The manifest of a product resource."""
+
     kind: Literal['product'] = 'product'
     derived_from: list[DerivedFromRef] = Field(default_factory=list)
     files: dict[str, str] = Field(default_factory=lambda: {'product': 'product.h5'})
 
 
 class FluorescenceManifest(_ManifestBase):
+    """The manifest of a fluorescence resource."""
+
     kind: Literal['fluorescence'] = 'fluorescence'
     label: str = ''
     comments: str = ''

@@ -17,7 +17,7 @@ Everything here is sub-3-second. Run all three at once and **stop the whole gate
 
 ```sh
 d=$(mktemp -d)
-run() { local n=$1; shift; ( "$@" >"$d/$n.log" 2>&1; echo $? >"$d/$n.rc" ) & }
+run() { local n=${1}; shift; ( "$@" >"$d/$n.log" 2>&1; echo $? >"$d/$n.rc" ) & }
 
 run ruff-check   uv run ruff check .
 run ruff-format  uv run ruff format --check .
@@ -68,7 +68,7 @@ A tier reports **every** check that failed, not just the first — that is the p
 - **`mypy` failure:** show the errors with file:line. Do not attempt fixes here — hand back to the user; typing changes often need real thought.
 - **`pytest` failure:** show the failing test name(s) and a compact traceback. Ask the user how to proceed before rerunning.
 - **`pytest` failure that only reproduces in parallel:** re-run serially with `uv run pytest -q` before believing it. A test that passes serially and fails under xdist is a genuine finding about shared state — report it as such rather than treating the parallel run as flaky.
-- **`pymarkdown` failure:** show the `file:line: MDxxx` findings and apply the rule each message names — the house Markdown style is codified in CLAUDE.md's Conventions section. Do not relax `[tool.pymarkdown]` in `pyproject.toml` to silence a finding; that config records deliberate carve-outs (`MD013` line length, `MD014` shell prompts) and widening it hides real drift.
+- **`pymarkdown` failure:** show the `file:line: MDxxx` findings and apply the rule each message names — the house Markdown style is codified in CLAUDE.md's Conventions section and the `pre-release` skill's house-style scan. Do not relax `[tool.pymarkdown]` in `pyproject.toml` to silence a finding; that config records deliberate carve-outs (`MD013` line length, `MD014` shell prompts) and widening it hides real drift.
 
 ## Scope shortcuts
 
@@ -88,7 +88,7 @@ Use this only when the user asks for a fast local check on WIP; the full sweep a
 - Ruff rules for this repo: `F, N, NPY, TID251`; single-quoted strings; 100-char lines; py311 target (see `pyproject.toml`).
 - `pytest-xdist` is in `[dependency-groups] dev`, so `uv sync` installs it. It is deliberately **not** in `[tool.pytest.ini_options] addopts`: CI installs with `pip install . pytest` and has no xdist, so a global `addopts` would break every CI run. Parallelism stays a command-line flag the skill passes.
 - `--warn-unused-ignores` is a local-only flag, not a `pyproject.toml` setting: whether a `# type: ignore` is needed depends on which optional extras are installed, so turning it on globally would fire differently for every environment. One module is exempted in `pyproject.toml` — `ptychodus.plugins.mda.mda_position_file`, whose xdrlib import pair always has one dead half (`[import-not-found]` on <=3.12, `[no-redef]` on 3.13).
-- The local `mypy` target is wider than CI's. Here it covers `src/ptychodus` (`webapp/` included), `scripts/` and `tests/`; CI's job runs only `mypy src/ptychodus scripts`, because its bare install has neither pytest nor the `webapp` extra. A type error in `tests/` therefore fails this gate and nothing else — do not skip the mypy tier on the assumption CI will catch it.
+- CI's mypy job runs the same targets (`src/ptychodus scripts tests`) with the `webapp` and `agent` extras. This gate adds `--warn-unused-ignores` and checks against whatever other extras the venv holds (`gui`, `ptychi`), so it can fail where CI passes — do not skip it on the assumption CI will catch it.
 - `pymarkdown` is a local-only gate; there is no Markdown job in CI. Scan via `git ls-files` so `.venv/`, `docs/build/`, and other untracked trees stay out of scope.
 - If pty-chi is installed editable from a sibling checkout, add `--no-sync` to every `uv run` above. `ptychi` is on PyPI, so a sync does not fail — it silently swaps the checkout for the published release, and the gate then tests a different pty-chi than the developer is working on.
 - Do not add `--no-verify` or skip hooks to work around a failure; investigate and fix instead.

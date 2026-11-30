@@ -109,7 +109,7 @@ Take the newest variant the driver allows, unless the GPU predates Turing — a 
 
 ## Podman
 
-The repository ships [scripts/podman/build](../../scripts/podman/build), a helper that builds every release variant in one shot. It reads the latest ptychodus release from PyPI, or takes `PTYCHODUS_VERSION`, and passes that version to each image, so the tag names exactly the release the image installs. The developer image, variant `dev`, is built only when named; it is tagged with the checkout's PEP 440 version (from `setuptools_scm`) and ignores `PTYCHODUS_VERSION`, so current code is never tagged as an old release. Tags follow the pytorch/pytorch shape: **`ptychodus:<version>-<variant>`**, where `<variant>` is `cpu`, `cuda12.6`, `cuda13.0`, `cuda13.2`, `rocm7.2.4`, `xpu`, or `dev`. OCI tags accept only `[A-Za-z0-9._-]`, so any character outside that set is replaced with `_` in the tag — a dev checkout's `1.5.2.dev14+g79157a2b2` tags as **`1.5.2.dev14_g79157a2b2`** while the image itself still reports the true PEP 440 version. The launcher applies the same substitution to `PTYCHODUS_VERSION`, so either spelling pins the same image.
+The repository ships [scripts/podman/build](../../scripts/podman/build), a helper that builds every release variant in one shot. It reads the latest ptychodus release from PyPI, or takes `PTYCHODUS_VERSION`, and passes that version to each image, so the tag names exactly the release the image installs. The developer image, variant `dev`, is built only when named; it is tagged with the checkout's PEP 440 version (from `setuptools_scm`) and ignores `PTYCHODUS_VERSION`, so current code is never tagged as an old release. Tags follow the pytorch/pytorch shape: `ptychodus:<version>-<variant>`, where `<variant>` is `cpu`, `cuda12.6`, `cuda13.0`, `cuda13.2`, `rocm7.2.4`, `xpu`, or `dev`. OCI tags accept only `[A-Za-z0-9._-]`, so any character outside that set is replaced with `_` in the tag — a dev checkout's `1.5.2.dev14+g79157a2b2` tags as `1.5.2.dev14_g79157a2b2` while the image itself still reports the true PEP 440 version. The launcher applies the same substitution to `PTYCHODUS_VERSION`, so either spelling pins the same image.
 
 ```sh
 $ scripts/podman/build                       # cpu + cuda12.6/13.0/13.2 + rocm7.2.4 + xpu
@@ -190,7 +190,7 @@ $ podman run --rm -v "$PWD:/work" -e APPTAINER_TMPDIR=/work/tmp -e APPTAINER_CAC
     apptainer build /work/ptychodus-1.8.0-cuda13.0.sif docker-archive:/work/ptychodus-1.8.0-cuda13.0.tar
 ```
 
-Converting an existing image needs neither `--fakeroot` nor a privileged container. Running the SIF on Polaris follows ALCF's [container instructions](https://docs.alcf.anl.gov/polaris/containers/containers/) — a compute node, `--fakeroot`, and `--nv` for the GPUs; **`scripts/genesis/README.md`** in the repository collects the Polaris specifics.
+Converting an existing image needs neither `--fakeroot` nor a privileged container. Running the SIF on Polaris follows ALCF's [container instructions](https://docs.alcf.anl.gov/polaris/containers/containers/) — a compute node, `--fakeroot`, and `--nv` for the GPUs; **scripts/genesis/README.md** in the repository collects the Polaris specifics.
 
 ## Wrapper Script (Beamline Workstations)
 
@@ -228,7 +228,7 @@ Sanity check:
 $ ptychodus --version
 ```
 
-stderr will show a one-line notice such as `ptychodus: using image localhost/ptychodus:1.8.0-cuda13.0 (detected: nvidia, driver CUDA 13.0)` — the wrapper reads the driver's CUDA ceiling from `nvidia-smi`, takes the `ptychodus:*-cuda<X.Y>` tags present in local podman storage that the ceiling allows as the candidates, and launches the newest ptychodus version among them in the newest CUDA variant built for it. stdout prints the version reported by the in-container `ptychodus`.
+`stderr` will show a one-line notice such as `ptychodus: using image localhost/ptychodus:1.8.0-cuda13.0 (detected: nvidia, driver CUDA 13.0)` — the wrapper reads the driver's CUDA ceiling from `nvidia-smi`, takes the `ptychodus:*-cuda<X.Y>` tags present in local podman storage that the ceiling allows as the candidates, and launches the newest ptychodus version among them in the newest CUDA variant built for it. `stdout` prints the version reported by the in-container `ptychodus`.
 
 ### Usage
 

@@ -1,6 +1,6 @@
 # Reconstruction Drivers
 
-Ptychodus ships a reconstruction command per beamline. Each one reads that instrument's raw diffraction and position files, builds a product, runs it through pty-chi, and writes the result as a standard-layout directory. They need no GUI and no settings file, so they suit a job scheduler, a data-management pipeline, or a terminal on a beamline workstation.
+Ptychodus ships a reconstruction command per beamline. Each one reads that instrument's raw diffraction and position files, builds a product, runs it through pty-chi, and writes the reconstructed product into a standard-layout directory. They need no GUI and no settings file, so they suit a job scheduler, a data-management pipeline, or a terminal on a beamline workstation.
 
 Every driver is installed as a console command by `pip install ptychodus`.
 
@@ -49,7 +49,7 @@ The remaining arguments fall into four groups.
 : Override metadata the data file records wrongly or not at all. Each is used only when given. The last three are offered only by the commands whose file layout needs them.
 
 `--min-detector-sum`, `--max-valid-count`, `--bad-pixels-file`
-: Drop patterns whose detector sum falls below a floor, zero pixels at or above a ceiling, and apply a bad-pixel mask covering the full uncropped detector. The ceiling defaults to the detector's invalid-pixel marker: the pattern dtype's maximum, which is how Dectris detectors mark an invalid pixel, except where the instrument names a lower one for the dtype. `ptychodus-reconstruct-lamni` stores 12-bit Eiger frames as uint16 and marks them with 4095.
+: Drop patterns whose detector sum falls below a floor, zero pixels at or above a ceiling, and apply a bad-pixel mask covering the full uncropped detector. The ceiling defaults to the detector's invalid-pixel marker: the pattern dtype's maximum, which is how Dectris detectors mark an invalid pixel, except where the instrument names a lower one for the dtype. `ptychodus-reconstruct-lamni` stores 12-bit Eiger frames as `uint16` and marks them with 4095.
 
 `--background-file`, `--flat-field-file`, `--subtract-background`, `--divide-flat-field`
 : Supply a measured detector background and flat-field response covering the full detector, overriding any the data file carries, and choose whether to correct the patterns with them or carry them alongside. `--background-file-type` and `--flat-field-file-type` name the readers. See [Detector Background and Flat Field](readers.md#detector-background-and-flat-field).
@@ -69,7 +69,7 @@ The remaining arguments fall into four groups.
 `--defocus-estimate`
 : `autofocus` (the default) refines a resolved parallax defocus by autofocus, which keeps the parallax value near focus (see [Measuring the Defocus](initial_guesses.md#measuring-the-defocus)); `parallax` applies the parallax estimate alone.
 
-Five more control the run itself: `--options` chooses the reconstruction algorithm and its settings, `--num-sync-epochs` overrides how often the run checkpoints and reports progress, `--dry-run` reports the resolved configuration without reconstructing, `--prepare-only` writes a prepared directory and stops (see [Preparing and reconstructing separately](#preparing-and-reconstructing-separately)), and `--log-level` takes a Python logging level as an integer (`10` for DEBUG, `20` for INFO).
+Five more control the run itself: `--options` chooses the reconstruction algorithm and its options, `--num-sync-epochs` overrides how often the run checkpoints and reports progress, `--dry-run` reports the resolved configuration without reconstructing, `--prepare-only` writes a prepared directory and stops (see [Preparing and reconstructing separately](#preparing-and-reconstructing-separately)), and `--log-level` takes a Python logging level as an integer (`10` for DEBUG, `20` for INFO).
 
 ```{note}
 A profile can add or remove arguments. `ptychodus-reconstruct-foldslice` has no cropping, bad-pixel, background or flat-field options, because it reads patterns that are already prepared. `ptychodus-reconstruct-polar` adds statistical pattern filters. Run any command with `--help` for the list it actually accepts.
@@ -108,7 +108,7 @@ fly054-prepared/
 
 ## Choosing the algorithm
 
-With no `--options`, a driver runs stock LSQML, or BH for a near-field product. To run anything else, or to change any reconstruction setting, pass an options document.
+With no `--options`, a driver runs stock LSQML, or BH for a near-field product. To run anything else, or to change any reconstruction option, pass an options document.
 
 Obtain one by asking a driver to print the defaults:
 
@@ -254,7 +254,7 @@ The split lets the preparation run where the raw data are, on a beamline worksta
 
 `ptychodus-reconstruct` reads no raw beamline files and knows nothing about any instrument. It takes its options from the prepared directory's `reconstruct_options.yaml` unless `--options` names another document, and falls back to stock pty-chi LSQML, or BH for a near-field product, when there is neither. The document names the library, so the same prepared directory reconstructs with any installed library — `--print-options cdtools` writes cdtools' defaults, for one — and a trainable reconstructor loads the `model` file the directory holds. The input directory is never modified, and the output must be a different directory, since the final `product.h5` would otherwise overwrite the initial one. `--dry-run` loads and pairs the inputs and reports what would run.
 
-`ptychodus-reconstruct-subprocess` reconstructs the same input for a launching process. It reports progress as newline-delimited JSON — one object per line: `started`, naming the `library` and `algorithm`; `epoch`, for each output with its `num_epochs` goal; `checkpoint`; `finished` — which makes it usable as a child process of a launcher that wants to follow a reconstruction. Use `--event-file` to send that stream to a file and leave standard output alone.
+`ptychodus-reconstruct-subprocess` reconstructs the same input for a launching process. It reports progress as newline-delimited JSON — one object per line: `started`, naming the `library` and `algorithm`; `epoch`, for each product it yields with its `num_epochs` goal; `checkpoint`; `finished` — which makes it usable as a child process of a launcher that wants to follow a reconstruction. Use `--event-file` to send that stream to a file and leave standard output alone.
 
 ## Reconstructing from a PEAR parameter file
 
@@ -266,9 +266,9 @@ $ ptychodus-reconstruct-pear --params ./scan0054_params.json --dry-run
 
 The output directory is derived from the parameter file, following the same convention PEAR uses, so results land where that workflow expects them.
 
-## Training a model
+## Training a reconstructor
 
-`ptychodus-train` trains a learned reconstructor such as PtychoPINN from a directory of training data in the library's own format, as the GUI's export or `ptychodus-generate-training-data` writes it — every PtychoPINN archive (`*.npz`) in the directory, merged into one object bank when there are several, or PtychoFM's `_dp`/`_para` pairs. It reads no raw beamline files and no settings file, and leaves the input directory untouched. [Training Data](training.md) shows how to write such a directory from measured scans and synthetic objects.
+`ptychodus-train` trains a reconstructor such as PtychoPINN from a directory of training data in the library's own format, as the GUI's export or `ptychodus-generate-training-data` writes it — every PtychoPINN archive (`*.npz`) in the directory, merged into one object bank when there are several, or PtychoFM's `_dp`/`_para` pairs. It reads no raw beamline files and no settings file, and leaves the input directory untouched. [Training Data](training.md) shows how to write such a directory from measured scans and synthetic objects.
 
 Its options come from a YAML document, as `ptychodus-enhance-xrf`'s do. `--print-options` writes one at the defaults, naming the library and the algorithm beside every field, and `--options` passes an edited copy back. Fields it omits keep their defaults; a misspelled field, or one the library fixes, is refused rather than ignored.
 
@@ -285,4 +285,4 @@ To train on several GPUs of one node, launch it with `torchrun`:
 $ torchrun --standalone --nproc-per-node=4 -m ptychodus.cli.train -i ./training-data -o ./trained --options pinn.yaml
 ```
 
-Each rank runs the library in a child process that joins one process group, and only the first rank logs progress and saves the model; add `--local-ranks-filter 0` to see one rank's console. Choose the GPUs with `CUDA_VISIBLE_DEVICES`: every rank must see the same devices, as many as `--nproc-per-node`. PtychoPINN trains this way. A library that trains on one device only is refused under a launch of more than one process, and any launch across more than one node is refused.
+Each rank runs the library in a child process that joins one process group, and only the first rank logs progress and saves the trained model; add `--local-ranks-filter 0` to see one rank's console. Choose the GPUs with `CUDA_VISIBLE_DEVICES`: every rank must see the same devices, as many as `--nproc-per-node`. PtychoPINN trains this way. A library that trains on one device only is refused under a launch of more than one process, and any launch across more than one node is refused.

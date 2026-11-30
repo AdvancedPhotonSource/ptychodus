@@ -20,7 +20,7 @@ Ask the user for the storage root path if not already provided. Options, in prio
 1. **Sync the webapp extra** (skip if already synced this session):
 
    ```sh
-   uv sync --extra webapp
+   uv sync --inexact --extra webapp
    ```
 
 2. **Rebuild the SQLite index from disk** (optional — offer this only if the user says resources in the storage root changed outside the running service, e.g. after `git pull` or manual file moves):
@@ -54,7 +54,7 @@ The chat drawer calls `/agent/*` on the webapp's own origin, which only a revers
 1. **Mint the agent's token** and start the webapp requiring tokens:
 
    ```sh
-   uv sync --extra webapp --extra agent
+   uv sync --inexact --extra webapp --extra agent
    uv run ptychodus-webapp mint-token agent --tokens-file /tmp/ptychodus-dev/tokens.json > /tmp/ptychodus-dev/agent-token
    PTYCHODUS_WEBAPP_STORAGE_ROOT=<path> PTYCHODUS_WEBAPP_MCP_TOKENS_FILE=/tmp/ptychodus-dev/tokens.json PTYCHODUS_WEBAPP_PORT=8100 uv run ptychodus-webapp serve
    ```

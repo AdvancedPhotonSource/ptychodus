@@ -1,6 +1,6 @@
 # Training Data
 
-A learned reconstructor such as PtychoPINN trains from a directory of training data. `ptychodus-generate-training-data` writes that directory, from measured scans, from objects synthesized under a scan's probe, or from both, and `ptychodus-train` trains from it. This page walks through both commands; the [reconstruction drivers](reconstruction_drivers.md#training-a-model) page covers the rest of `ptychodus-train`.
+A trainable reconstructor such as PtychoPINN trains from a directory of training data. `ptychodus-generate-training-data` writes that directory, from measured scans, from objects synthesized under a scan's probe, or from both, and `ptychodus-train` trains from it. This page walks through both commands; the [reconstruction drivers](reconstruction_drivers.md#training-a-reconstructor) page covers the rest of `ptychodus-train`.
 
 ## Writing training data
 
@@ -28,7 +28,7 @@ ptychodus-generate-training-data -i ./scan -o ./training-data --file-type Ptycho
     --synthetic dead_leaves --count 100 --options leaves.yaml --seed 1
 ```
 
-`--print-options` writes a strategy's options at their defaults, and `--options` passes an edited copy back; fields it omits keep their defaults, and a document written for another strategy is refused. `--count` draws that many independent objects, one file each. Each file's random stream comes from `--seed` and its own index, so any file can be reproduced alone, and a later run with the same seed adds new data under new indexes. Without `--seed` the command draws one and logs it.
+`--print-options` writes a generator's options at their defaults, and `--options` passes an edited copy back; fields it omits keep their defaults, and a document written for another generator is refused. `--count` draws that many independent objects, one file each. Each file's random stream comes from `--seed` and its own index, so any file can be reproduced alone, and a later run with the same seed adds new data under new indexes. Without `--seed` the command draws one and logs it.
 
 `--position-jitter-m` adds an independent Gaussian offset with that standard deviation, in meters, to each position along each axis. The files record the perturbed positions, the ones the patterns were simulated at. The object canvas widens about its center as far as the perturbed positions need, so no probe footprint is clipped.
 
@@ -54,7 +54,7 @@ ptychodus-train -i ./training-data -o ./trained --options pinn.yaml
 A directory holding one archive is trained from as it is. PtychoPINN trains from one archive, so several are first merged into one object bank, the form PtychoPINN's own synthetic pipeline uses for several objects:
 
 - each archive becomes one object, with its patterns tagged by `object_index`, so neighbor groups never mix objects;
-- supervised training cuts each frame's ground-truth patch from that archive's `objectGuess` with PtychoPINN's own patch extraction, while unsupervised training needs none;
+- supervised training cuts each pattern's ground-truth patch from that archive's `objectGuess` with PtychoPINN's own patch extraction, while unsupervised training needs none;
 - the merged bank is held in memory, once per process under `torchrun`, in a temporary directory under the output directory that is removed afterwards.
 
 The bank stores one probe, so a directory must hold data sharing one probe: a measured export and the synthetic sets made from the same product qualify. Archives that disagree on the probe, the pattern size or the declared measurement scale are refused rather than mixed; train scans with different probes from separate directories.

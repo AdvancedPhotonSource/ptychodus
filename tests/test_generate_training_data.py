@@ -225,7 +225,7 @@ class TestSyntheticGeneration:
         assert status == 0
         assert _names(output) == ['train_data_0000.npz']
 
-    def test_refuses_options_for_another_strategy(
+    def test_refuses_options_for_another_generator(
         self,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
@@ -253,7 +253,7 @@ class TestArguments:
         'extra',
         [
             ('--synthetic', 'stxm_dpc'),
-            ('--synthetic', 'no_such_strategy'),
+            ('--synthetic', 'no_such_generator'),
             ('--count', '2'),
             ('--seed', '1'),
             ('--position-jitter-m', '1e-7'),

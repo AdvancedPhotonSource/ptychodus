@@ -18,6 +18,15 @@
    :show-inheritance:
 ```
 
+## Analyze
+
+```{eval-rst}
+.. automodule:: ptychodus.api.analyze
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
 ## Assemble
 
 ```{eval-rst}
@@ -144,6 +153,15 @@
    :show-inheritance:
 ```
 
+## Language Model
+
+```{eval-rst}
+.. automodule:: ptychodus.api.language_model
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
 ## Metrics
 
 ```{eval-rst}
@@ -216,6 +234,7 @@
    :members:
    :undoc-members:
    :show-inheritance:
+   :exclude-members: type
 ```
 
 ### Noise-floor estimation
@@ -240,6 +259,15 @@
 
 ```{eval-rst}
 .. automodule:: ptychodus.api.probe_positions
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
+## Processing
+
+```{eval-rst}
+.. automodule:: ptychodus.api.processing
    :members:
    :undoc-members:
    :show-inheritance:

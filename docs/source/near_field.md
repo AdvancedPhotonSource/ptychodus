@@ -150,7 +150,7 @@ Nothing below is configured by hand. A near-field product resolves it all on the
 
 **Shift Operator:** decides how the object is sampled under the probe, and its default `AUTO` resolves differently in this regime than in far field. At a finite propagation distance, when the probe exceeds 80% of the object in *both* dimensions on the probe pixel grid, it resolves to `FULL_OBJECT`: the whole slice is shifted periodically rather than a patch being cut from it. Far field never resolves that way, whatever the probe size.
 
-Two consequences worth knowing before reading a near-field result. Periodic shifting wraps — a feature crossing one edge of the object reappears at the opposite edge — and full-object sampling **ignores Pad For Shift:**, so the margin the table above raises to `50` stops applying. `DM` and `RAAR` keep normalized-adjoint object updates under it, which are approximate for fractional shifts, so their convergence can differ from patch sampling under cropped or non-uniform illumination.
+Two consequences worth knowing before reading a near-field reconstruction. Periodic shifting wraps — a feature crossing one edge of the object reappears at the opposite edge — and full-object sampling **ignores Pad For Shift:**, so the margin the table above raises to `50` stops applying. `DM` and `RAAR` keep normalized-adjoint object updates under it, which are approximate for fractional shifts, so their convergence can differ from patch sampling under cropped or non-uniform illumination.
 
 Set **Shift Operator:** to `PATCH` to cut a patch from the object under each probe position whatever the geometry, which keeps **Pad For Shift:** in effect and does not wrap.
 

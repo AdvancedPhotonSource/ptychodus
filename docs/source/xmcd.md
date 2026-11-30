@@ -9,13 +9,13 @@ O- (LCP) = O_struct / M
 
 where `M = |M| exp(i alpha)` carries both the magnetic absorption and phase contrast. The magnetic factor is recovered first, taking its phase on the principal branch, where a magnetic factor near unity lies; the structural object is then derived from it, so that `O_struct * M` reproduces the RCP object and `O_struct / M` the LCP object exactly.
 
-## What the outputs mean
+## What the products mean
 
 The LCP object is aligned to the RCP object with sub-pixel precision, both are trimmed to their common shape, and the LCP reconstruction's scale, phase offset and phase ramp are standardized against the RCP one. Each reconstruction carries those ambiguities independently, so the standardization is needed — but it cannot tell them from the magnetic signal:
 
 - **Magnetic contrast is relative to the field of view.** The weighted mean magnetic phase, any linear trend in it, and the weighted mean of `|M|^2` are absorbed into the standardization. A uniform magnetization is not recovered; domains of opposite sign are.
 - **Both products are on the RCP product's frame.** Each is the RCP product — its probe, probe positions and metadata — with the object replaced, named `<rcp>-structural` and `<rcp>-magnetic`, with a comment naming both inputs, no polarization and no loss history.
-- **The magnetic product's object is the factor `M`**, not a transmission. It is a product so it keeps its pixel size and position on the sample, but it is not a starting point for a reconstruction.
+- **The magnetic product's object is the factor `M`**, not a transmission. It is a product so it keeps its pixel size and position on the sample, but it is not an initial guess for a reconstruction.
 
 Both reconstructions must share an object pixel size. A magnetic phase beyond ±π/2 wraps by π, and the structural object then changes sign with it.
 
@@ -57,4 +57,4 @@ O_struct    = sqrt(|O+ * O-|) * exp(i angle(O- * exp(i alpha)))
 
 The magnetic phase comes from the cross product `O+ * conj(O-)` rather than from the ratio `O+ / O-`, because the cross product involves no division and stays well conditioned where `|O-|` is small. The magnetic amplitude still needs the ratio, so `epsilon` is added to the LCP denominator. That only guards against exact zeros: the magnetic amplitude near such pixels stays noisy.
 
-The model fixes `(O_struct, M)` only up to a joint sign, since `(-O_struct, -M)` reproduces both measurements. Taking `alpha` on the principal branch `(-π/2, π/2]` picks the `M` near the positive real axis, and deriving the structural phase from `alpha` keeps the pair consistent. Halving the structural and magnetic angles independently would instead flip the sign of `O_struct` alone wherever its phase crossed ±π/2.
+The XMCD model fixes `(O_struct, M)` only up to a joint sign, since `(-O_struct, -M)` reproduces both measurements. Taking `alpha` on the principal branch `(-π/2, π/2]` picks the `M` near the positive real axis, and deriving the structural phase from `alpha` keeps the pair consistent. Halving the structural and magnetic angles independently would instead flip the sign of `O_struct` alone wherever its phase crossed ±π/2.
