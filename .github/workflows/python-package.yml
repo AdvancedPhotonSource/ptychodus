@@ -83,7 +83,9 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-      - name: Install ptychodus + mypy
-        run: pip install '.[webapp,agent]' mypy pytest pytest-asyncio pyqt5-stubs types-psutil types-pyyaml
+      - name: Install ptychodus + dev group
+        run: |
+          python -m pip install -U pip  # --group needs pip >= 25.1
+          pip install '.[webapp,agent]' --group dev
       - name: mypy
         run: mypy src/ptychodus scripts tests
