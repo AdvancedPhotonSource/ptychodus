@@ -118,7 +118,7 @@ def test_removing_first_dataset_shifts_indexes() -> None:
     assert repo[0].get_name() == 'scan_b'
 
 
-def test_reset_bad_pixels_restores_default() -> None:
+def test_a_reload_replaces_an_edited_mask_with_the_source_s() -> None:
     repo = _make_repository()
     a = repo.create_dataset('scan_a')
     repo.insert_dataset(a)
@@ -129,7 +129,8 @@ def test_reset_bad_pixels_restores_default() -> None:
     a.set_bad_pixels(mask)
     assert a.get_bad_pixels()[1, 1]
 
-    a.reset_bad_pixels()
+    # The source states no mask, so it carries the all-good default for its extent.
+    _reload_with_extent(a, ImageExtent(width_px=16, height_px=16))
     assert a.get_bad_pixels().shape == (16, 16)
     assert not a.get_bad_pixels().any()
 

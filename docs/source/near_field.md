@@ -2,7 +2,7 @@
 
 Near-field ptychography records Fresnel holograms rather than far-field diffraction patterns. The sample sits close enough to the detector that the beam footprint, not the diffraction envelope, sets what each frame covers, and a single frame already spans the full field of view.
 
-Ptychodus treats the propagation regime as a property of the product, not a choice on the reconstructor. Declaring it is sufficient: the sampling, the propagation distance and the initial probe all follow from the declaration, and a reconstruction backend is handed a product that is already correct for the regime.
+Ptychodus treats the propagation regime as a property of the product, not a choice on the reconstructor. Declaring it is sufficient: the sampling, the propagation distance and the initial probe all follow from the declaration, and a reconstruction library is handed a product that is already correct for the regime.
 
 ## The Regime Is A Product Property
 
@@ -15,7 +15,7 @@ Declaring near field changes three things about the product itself:
 - `average_pattern` back-propagates with the angular spectrum, which preserves pitch.
 
 ```{warning}
-Only one backend acts on the regime today. A near-field product handed to any other reconstructor is reconstructed with a far-field forward model, silently and without a warning, because the product carries correct sampling either way. See [Reconstructing With pty-chi](#reconstructing-with-pty-chi).
+Only one library acts on the regime today. A near-field product handed to any other reconstructor is reconstructed with a far-field forward model, silently and without a warning, because the product carries correct sampling either way. See [Reconstructing With pty-chi](#reconstructing-with-pty-chi).
 ```
 
 ## Two Inputs And One Derived Distance
@@ -44,19 +44,25 @@ Both signed cases reduce to `M = abs((z_d - z_f) / z_f)`.
 
 The **Magnification** and **Object-Plane Propagation Distance** rows of the product editor sit directly below **Focus-Object Distance**, so a wrong sign is visible as a magnification you did not expect rather than only as a pixel size three orders of magnitude from anything familiar.
 
-### The Focus Is Stated Twice
+### The Focus And The Defocus
 
-A focusing probe builder states the same displacement in the opposite frame. `fresnel_zone_plate` and `kb_mirror` propagate `focal_length_m + defocus_distance_m` to reach the object plane, so their `defocus_distance_m` is how far *past* the focus the sample sits:
+A probe sampled past its focus states the same displacement in the opposite frame, its defocus:
 
 ```text
 defocus_distance_m == -focus_object_distance_m
 ```
 
-A product that declares a focus wins over the builder's own value, and a disagreement is reported rather than resolved silently. A product that leaves the focus at zero declares no focusing optic, which cannot describe a focused probe, so the builder's value is used.
+Every probe generator reads the defocus from the product's focus, and the product editor shows the one value both ways, as **Focus-Object Distance** and **Defocus Distance**; editing either row sets it.
 
-The aperture builders have no focus at all. `disk`, `rectangular` and `average_pattern` read `propagation_distance_m`, a free propagation distance applied after the field is formed.
+In near field a probe generator works in the equivalent parallel-beam frame described [below](#why-z-is-not-z_d), the one the reconstruction runs in. The cone beam's spherical wave is what the magnification accounts for, so it is not left on the probe as well:
 
-On the command line the same identity is a default: `--near-field` alone derives the focus distance from `--fzp-defocus-m`, so an instrument whose users already enter the defocus need not enter it twice in two conventions.
+- `fresnel_zone_plate` and `kb_mirror` simulate the optic at the defocus, which sets the footprint, then divide out the spherical wave of the focus with {py:func}`ptychodus.api.simulate.probe.remove_defocus_phase`, centred on the beam axis, pixel `N // 2`, where the Fresnel transform puts the focus. A KB pair's astigmatism stays in the probe.
+- `disk`, `rectangular` and `super_gaussian` stay flat-phased.
+- `average_pattern` back-propagates the hologram over `z_d / M`, which already lands it in the equivalent object plane.
+
+`propagation_distance_m`, offered by the aperture generators and `average_pattern`, propagates the formed field by that distance with the angular-spectrum propagator, after any defocus curvature, and leaves the product's focus and the object pixel size as they are.
+
+Near field needs the focus stated, because nothing in the data measures it there: the parallax estimate is far field only. A driver given near-field data and no focus, on the command line or in the file, stops with an error; state 0 for a parallel beam.
 
 ```{note}
 Attach a negative value with `=`. `--focus-object-distance-m=-1e-3` works and so does `--focus-object-distance-m -0.001`, but argparse reads a bare `-1e-3` as an option name rather than a number.
@@ -64,7 +70,7 @@ Attach a negative value with `=`. `--focus-object-distance-m=-1e-3` works and so
 
 ### Why `z` Is Not `z_d`
 
-A cone beam magnifying by `M` images exactly like a parallel beam propagating `z_d / M` onto pixels `dx_det / M`. That is the Fresnel scaling theorem. A reconstruction runs in that equivalent parallel-beam geometry, which is why the propagation distance a backend is given is `z_d / M` rather than the lab-frame distance.
+A cone beam magnifying by `M` images exactly like a parallel beam propagating `z_d / M` onto pixels `dx_det / M`. That is the Fresnel scaling theorem. A reconstruction runs in that equivalent parallel-beam geometry, which is why the propagation distance a library is given is `z_d / M` rather than the lab-frame distance.
 
 The figures below are illustrative, rounded from a detector of 512 pixels at 75 µm sitting 2 m from the sample at 10 keV — the rough scale of a zone-plate instrument, not a configuration to copy. Yours will differ; the identities will not.
 
@@ -84,7 +90,7 @@ Far field only cares about `z_d`. The magnification cancels there — the equiva
 
 The propagator is selected from the geometry. Ptychodus exposes no switch, and a near-field geometry lands on the angular spectrum in every realistic case, which is exact at every Fresnel number and preserves pitch. That is *why* the object pixel equals the detector pixel in the parallel-beam case, rather than it being a separate convention.
 
-Two selections exist for two purposes, and conflating them is the easy mistake. Ptychodus chooses a propagator for probe simulation and the propagation-analysis panel; a reconstruction backend chooses its own, internally. The crossover is the same in both — exactly so since pty-chi 2.2.0, which brought its threshold into line with the one `choose_propagator` already applied — and the threshold is small enough that near field stays clear of it. [Reconstructing With pty-chi](#reconstructing-with-pty-chi) gives the measured numbers for that backend.
+Two selections exist for two purposes, and conflating them is the easy mistake. Ptychodus chooses a propagator for probe simulation and the propagation-analysis panel; a reconstruction library chooses its own, internally. The crossover is the same in both, the threshold `choose_propagator` applies, and it is small enough that near field stays clear of it. [Reconstructing With pty-chi](#reconstructing-with-pty-chi) gives the measured numbers for that library.
 
 ## Setting It Up In The GUI
 
@@ -103,7 +109,7 @@ Products
 : Then read the accounting back off the derived rows. **Magnification** should be `1` for a parallel beam and should match the optic for a cone beam; **Object Plane Pixel Width** should equal the detector pixel divided by that magnification; **Object-Plane Propagation Distance [mm]** should be the detector distance divided by it; and **Fresnel Number** should be large. Four numbers you did not type, each one a check on one you did.
 
 Probe
-: `average_pattern` is the regime-aware builder and the right cold start for flat bright-field illumination. A focusing-optic builder is not wrong in itself — a defocused zone plate is exactly what a cone-beam instrument needs — so choose by the illumination, not by the regime. `rectangular` and `disk` work as a flat cold start.
+: `average_pattern` is the regime-aware generator and the right cold start for flat bright-field illumination. A focusing-optic generator is not wrong in itself — a defocused zone plate is exactly what a cone-beam instrument needs — so choose by the illumination, not by the regime. `rectangular` and `disk` work as a flat cold start.
 
 Object
 : `random` is fine. Near field needs little padding, because one frame already covers the full field of view.
@@ -116,23 +122,23 @@ Processing
 Every beamline driver takes the regime as a flag:
 
 ```sh
-ptychodus-reconstruct-lamni --near-field \
+ptychodus-reconstruct-lamni --near-field --focus-object-distance-m=-1e-3 \
   --diffraction-file scan.h5 --position-file scan.dat --output-directory out/
 ```
 
-With no `--focus-object-distance-m`, the focus is derived from the driver's zone-plate defocus, which states the same displacement in the opposite frame. The batch drivers take the same two values in a settings file:
+`--focus-object-distance-m` is required in near field unless the diffraction file records the focus. The batch drivers take the same two values in a settings file:
 
 ```yaml
 metadata_overrides:
   far_field: false
-  focus_object_distance_m: -0.001  # optional; defaults to the negated fzp_defocus_m
+  focus_object_distance_m: -0.001  # required in near field unless the file records it
 ```
 
 ## Reconstructing With pty-chi
 
-pty-chi is currently the only backend with a near-field forward model, so it is the only one that acts on the regime. The others receive a product whose sampling is correct and reconstruct it as though the detector were in the far field, which fails as a poor image rather than as an error.
+pty-chi is currently the only library with a near-field forward model, so it is the only one that acts on the regime. The others receive a product whose sampling is correct and reconstruct it as though the detector were in the far field, which fails as a poor image rather than as an error.
 
-Nothing below is configured by hand. A near-field product resolves it all on the way into the backend, and a value you set that contradicts the product is reported rather than silently honoured.
+Nothing below is configured by hand. A near-field product resolves it all on the way into the library, and a value you set that contradicts the product is reported rather than silently honoured.
 
 | Option | Near field | Why |
 | --- | --- | --- |
@@ -144,15 +150,15 @@ Nothing below is configured by hand. A near-field product resolves it all on the
 
 **Shift Operator:** decides how the object is sampled under the probe, and its default `AUTO` resolves differently in this regime than in far field. At a finite propagation distance, when the probe exceeds 80% of the object in *both* dimensions on the probe pixel grid, it resolves to `FULL_OBJECT`: the whole slice is shifted periodically rather than a patch being cut from it. Far field never resolves that way, whatever the probe size.
 
-Two consequences worth knowing before reading a near-field result. Periodic shifting wraps — a feature crossing one edge of the object reappears at the opposite edge — and full-object sampling **ignores Pad For Shift:**, so the margin the table above raises to `50` stops applying. `DM` and `RAAR` keep normalized-adjoint object updates under it, which are approximate for fractional shifts, so their convergence can differ from patch sampling under cropped or non-uniform illumination.
+Two consequences worth knowing before reading a near-field reconstruction. Periodic shifting wraps — a feature crossing one edge of the object reappears at the opposite edge — and full-object sampling **ignores Pad For Shift:**, so the margin the table above raises to `50` stops applying. `DM` and `RAAR` keep normalized-adjoint object updates under it, which are approximate for fractional shifts, so their convergence can differ from patch sampling under cropped or non-uniform illumination.
 
-Set **Shift Operator:** to `PATCH` to sample patches whatever the geometry, which is what every near-field run did before pty-chi 2.3.0.
+Set **Shift Operator:** to `PATCH` to cut a patch from the object under each probe position whatever the geometry, which keeps **Pad For Shift:** in effect and does not wrap.
 
 ### Algorithm
 
-Pick **BH**, which reconstructs a hologram better than stock LSQML. The GUI default is **LSQML**, so selecting BH is a manual step. The beamline drivers reconstruct with pty-chi and fall back to BH on their own for a near-field run given no `--ptychi-options` file.
+Pick **BH**, which reconstructs a hologram better than stock LSQML. The GUI default is **LSQML**, so selecting BH is a manual step. The beamline drivers reconstruct with pty-chi and fall back to BH on their own for a near-field run given no `--options` document.
 
-Near-field scans are often few enough frames to run as a single batch, where **BH Method:** `CG` converges faster than the default `GD`.
+Near-field scans often have few enough patterns to run as a single batch, where **BH Method:** `CG` converges faster than the default `GD`.
 
 A high-count hologram suits the Gaussian noise model, which is pty-chi's default. Poisson buys nothing here and costs conditioning.
 
@@ -174,20 +180,20 @@ The **Forward Model:** combo in the Autodiff panel is not a propagator selector.
 
 ### Supplying Your Own Options
 
-`--print-ptychi-options` names the fields ptychodus always derives from the data, which an options file must leave alone. `fft_shift` is among them: it states where the detector plane keeps its DC component, which the regime settles in both directions. `pad_for_shift` is not, because it is derived only for a near-field product; set it for a far-field run as you like.
+`--print-options` names, in the comment above `task`, the fields ptychodus always derives from the data, which an options document must leave alone. `fft_shift` is among them: it states where the detector plane keeps its DC component, which the regime settles in both directions. `pad_for_shift` is not, because it is derived only for a near-field product; set it for a far-field run as you like.
 
 ## Known Limitations
 
 Multi-distance holo-ptychography is not supported
-: `detector_distance_m` is a scalar on the product, and the backends carry a single propagation distance to match. One distance per reconstruction; combining several detector planes would need a forward model that accepts more than one.
+: `detector_distance_m` is a scalar on the product, and the libraries carry a single propagation distance to match. One distance per reconstruction; combining several detector planes would need a forward model that accepts more than one.
 
-Affine position correction rejects a cone beam
-: `transform_product` raises for a product whose magnification is not one.
+Affine position correction rejects near field
+: `transform_product` raises for a near-field product, whose object pixel carries no detector distance for a position scale to calibrate. A focused far-field product is calibrated like any other, since the magnification cancels from the far-field pixel.
 
 Near-field *simulation* is exact only at `M == 1`
 : The forward model does not normalize amplitudes by `1 / M**2`, so simulated counts scale with the magnified area, and `layer_spacing_m` is taken in the object frame rather than rescaled into the equivalent parallel-beam geometry.
 
-Only one backend implements near field
+Only one library implements near field
 : Any other reconstructor given a near-field product reconstructs it with a far-field forward model and reports nothing, because the product it receives is well-formed either way.
 
 A near-field dataset left declared far field is not detected

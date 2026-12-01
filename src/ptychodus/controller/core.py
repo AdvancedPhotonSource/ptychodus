@@ -6,8 +6,6 @@ from PyQt5.QtWidgets import QAction
 
 from ..model import ModelCore
 from ..view import ViewCore
-from .agent import AgentChatController, AgentController
-from .automation import AutomationController
 from .data import FileDialogFactory
 from .diffraction.core import DiffractionController
 from .fluorescence import FluorescenceController
@@ -44,7 +42,7 @@ class ControllerCore:
 
         self._memory_controller = MemoryController(model.memory_presenter, view.memory_widget)
         self._file_dialog_factory = FileDialogFactory()
-        # Every backend's panel is rendered from what it declares, so adding
+        # Every library's panel is rendered from what it declares, so adding
         # one needs no wiring here.
         self._view_controller_factories: list[ReconstructorViewControllerFactory] = [
             GeneratedViewControllerFactory(name, model.processing_core.parameter_store)
@@ -110,8 +108,10 @@ class ControllerCore:
             model.product_core.probe_positions_api,
             view.probe_positions_view,
             view.probe_positions_plot_view,
+            model.analysis_core.probe_positions_analyzer,
+            model.analysis_core.affine_transform_estimator,
+            model.analysis_core.affine_transform_estimator_settings,
             self._file_dialog_factory,
-            is_developer_mode_enabled=is_developer_mode_enabled,
         )
         self._probe_controller = ProbeController(
             model.product_core.probe_repository,
@@ -120,7 +120,7 @@ class ControllerCore:
             model.analysis_core.probe_propagator,
             model.analysis_core.probe_propagator_settings,
             model.analysis_core.illumination_mapper,
-            model.analysis_core.probe_overlap_analyzer,
+            model.analysis_core.probe_analyzer,
             model.analysis_core.opr_mode_analyzer,
             view.probe_view,
             self._status_bar,
@@ -144,7 +144,7 @@ class ControllerCore:
             model.product_core.object_repository,
             model.product_core.object_api,
             view.object_image_view,
-            model.analysis_core.fourier_ring_correlator,
+            model.analysis_core.object_analyzer,
             model.analysis_core.fourier_analyzer,
             model.analysis_core.xmcd_analyzer,
             view.object_view,
@@ -180,19 +180,6 @@ class ControllerCore:
             view.genesis_status_view,
             self._file_dialog_factory,
         )
-        self._automation_controller = AutomationController(
-            model.automation_core.settings,
-            model.automation_core.repository,
-            model.automation_core.presenter,
-            view.automation_view,
-            self._file_dialog_factory,
-        )
-        self._agent_controller = AgentController(
-            model.agent_core.settings, model.agent_core.catalog, view.agent_view
-        )
-        self._agent_chat_controller = AgentChatController(
-            model.agent_core.repository, model.agent_core.terminal, view.agent_chat_view
-        )
 
         self._one_second_counter = 0
         self._run_tasks_timer = QTimer()
@@ -216,7 +203,6 @@ class ControllerCore:
             lambda action: self._swap_central_widgets(action)
         )
 
-        view.agent_action.setVisible(is_developer_mode_enabled)
         view.probe_positions_view.button_box.analyze_button.setEnabled(is_developer_mode_enabled)
 
     def show_main_window(self, window_title: str) -> None:

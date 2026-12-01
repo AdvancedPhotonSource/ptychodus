@@ -8,7 +8,7 @@ invalid-pixel markers that the beam center cannot be estimated without cutting t
 Scope and limitations
 ---------------------
 
-- One scan, stock LSQML unless ``--ptychi-options`` names something else.
+- One scan, stock LSQML unless ``--options`` names something else.
 - Output is a ptychodus product HDF5. Feeding it back as ``--probe-file`` on the next
   scan is the intended warm start.
 - No GPU selection or thread-count side effects. Choose a device with
@@ -38,9 +38,9 @@ PROFILE = InstrumentProfile(
     diffraction_file_help='Any member of the bnp_flyNNNN_NNNNNN.h5 series; the rest are globbed.',
     position_file_help='EPICS MDA file, normally mda/bnp_flyNNNN.mda.',
     fzp_preset_help=(
-        'FresnelZonePlate plugin preset for the model probe. No zone-plate preset is '
-        'verified for this instrument, so this is empty by default and the probe is '
-        'estimated from the data instead. Ignored with --probe-file.'
+        'Zone-plate preset to generate the initial probe from. None is verified for this '
+        'instrument. Empty by default, so the initial probe is generated from the mean pattern. '
+        'Ignored with --probe-file.'
     ),
     default_detector_distance_m=2.06,
 )

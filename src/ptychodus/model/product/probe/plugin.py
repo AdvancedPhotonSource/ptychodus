@@ -8,6 +8,7 @@ from typing import Any, TypeVar
 import numpy
 from pydantic import BaseModel
 
+from ptychodus.api.scattering.frame import transform_probe_to_exit_frame
 from ptychodus.api.plugins import Plugin, PluginCatalog
 from ptychodus.api.probe import ProbeEnsemble, ProbeExtent, ProbeGeometryProvider
 from ptychodus.api.simulate.probe import (
@@ -28,13 +29,12 @@ PresetT = TypeVar('PresetT', bound=BaseModel)
 def _read_size_fields(described: Sequence[ParameterDescription]) -> Mapping[str, str]:
     """Map each declared size field to the :class:`ProbeExtent` quantity it says it is.
 
-    A field opts in with ``json_schema_extra={'probe_extent': <ProbeExtent property>}``,
-    and the extent is measured at the field named ``defocus_distance_m``, so a
-    declaration with any size field must also declare that one.
+    A field opts in with ``json_schema_extra={'probe_extent': <ProbeExtent property>}``.
+    The extent is measured at the product's defocus, which no declaration carries.
 
     Raises:
-        ValueError: for a quantity :class:`ProbeExtent` does not have, or size fields
-            without a defocus to measure them at. Both are faults in the declaration.
+        ValueError: for a quantity :class:`ProbeExtent` does not have, a fault in the
+            declaration.
     """
     size_fields: dict[str, str] = {}
 
@@ -48,9 +48,6 @@ def _read_size_fields(described: Sequence[ParameterDescription]) -> Mapping[str,
             raise ValueError(f'"{description.name}" names no ProbeExtent quantity {quantity!r}.')
 
         size_fields[description.name] = quantity
-
-    if size_fields and not any(d.name == 'defocus_distance_m' for d in described):
-        raise ValueError('Size fields are measured at a defocus, but none is declared.')
 
     return size_fields
 
@@ -136,8 +133,7 @@ class PluginProbeBuilder(ProbeEnsembleBuilder):
         if not self.estimates_size:
             return False
 
-        defocus_distance_m = self.parameters()['defocus_distance_m'].get_value()
-        extent = self._estimate_extent(geometry_provider, defocus_distance_m)
+        extent = self._estimate_extent(geometry_provider)
 
         if extent is None:
             return False
@@ -187,7 +183,7 @@ class PluginProbeBuilder(ProbeEnsembleBuilder):
         )
 
         if not presets:
-            raise KeyError(f'No preset "{label}" for probe builder "{self.get_name()}".')
+            raise KeyError(f'No preset "{label}" for probe generator "{self.get_name()}".')
 
         self._assign(presets[0].model_dump())
 
@@ -221,6 +217,15 @@ class PluginProbeBuilder(ProbeEnsembleBuilder):
             description.key: self.parameters()[description.name] for description in self._described
         }
         options = restore(self._defaults, self._described, held)
-        return self._rescale_to_photon_count(
+        probes = self._rescale_to_photon_count(
             self._generator.generate(options, geometry_provider), geometry_provider
+        )
+
+        if self._generator.reads_diffraction_data:
+            # Estimated from the patterns, so already in the exit frame they define.
+            return probes
+
+        # A model probe describes the beam's cross section; carry it into the exit frame.
+        return transform_probe_to_exit_frame(
+            probes, geometry_provider.scattering_geometry, far_field=geometry_provider.far_field
         )

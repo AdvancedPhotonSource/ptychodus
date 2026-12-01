@@ -12,19 +12,20 @@ File readers are implemented using a Python namespace plugin system. We would be
   - [9-ID-D Coherent Surface Scattering Imaging (CSSI)](https://www.aps.anl.gov/Beamlines/Beamline-Directory/221)
   - [12-ID-E High Resolution Small Angle X-ray Scattering (Ptycho-SAXS)](https://www.aps.anl.gov/Beamlines/Beamline-Directory/228) (`*.dat`, `*.h5`, `*.hdf5`, `*.tif`, `*.tiff`)
   - [19-ID-E In-situ Nanoprobe (ISN)](https://www.aps.anl.gov/Beamlines/Beamline-Directory/232)
-  - [26-ID-C CNM/APS Hard X-ray Nanoprobe (HXN)](https://www.aps.anl.gov/Beamlines/Beamline-Directory/92)
+  - [26-ID-C CNM/APS Hard X-ray Nanoprobe (HXN)](https://www.aps.anl.gov/Beamlines/Beamline-Directory/92) (`*.tif`, `*.tif.gz`, `*.h5`, `*.mda`)
   - [31-ID-E Ptychography-Laminography (LamNI)](https://www.aps.anl.gov/Beamlines/Beamline-Directory/240) (`*.dat`, `*.h5`, `*.hdf5`)
   - [33-ID-C PtychoProbe, VelociProbe endstation](https://www.aps.anl.gov/Beamlines/Beamline-Directory/241)
   - [34-ID-E Microdiffraction](https://www.aps.anl.gov/Beamlines/Beamline-Directory/204) (`*.json`, `*.mda`, `*.tif`, `*.tiff`)
 - [European Synchrotron Radiation Facility (ESRF)](https://www.esrf.fr/UsersAndScience/Experiments/Beamlines)
   - [ID16A Nano-imaging](https://www.esrf.fr/UsersAndScience/Experiments/XNP/ID16A) (`*.h5`, `*.hdf5`, near field)
 - [Linac Coherent Light Source (LCLS)](https://lcls.slac.stanford.edu/instruments)
-  - [Hutch 1.3 XPP: X-ray Pump Probe](https://lcls.slac.stanford.edu/instruments/xpp)
+  - [Hutch 1.3 XPP: X-ray Pump Probe](https://lcls.slac.stanford.edu/instruments/xpp) (`*.h5`, `*.hdf5`)
   - SLAC NumPy Zipped Archive (`*.npz`)
 - [MAX IV](https://www.maxiv.lu.se/beamlines-accelerators/beamlines/)
   - [NanoMAX](https://www.maxiv.lu.se/beamlines-accelerators/beamlines/nanomax/) (`*.h5`)
 - [National Synchrotron Light Source II (NSLS-II)](https://www.bnl.gov/nsls2/beamlines)
-  - [3-ID Hard X-ray Nanoprobe (HXN)](https://www.bnl.gov/nsls2/beamlines/beamline.php?r=3-ID)
+  - [3-ID Hard X-ray Nanoprobe (HXN)](https://www.bnl.gov/nsls2/beamlines/beamline.php?r=3-ID) (`*.h5`, `*.hdf5`, `*.mat`)
+  - PyXRF fluorescence maps (`*.h5`, `*.hdf5`)
 - [Swiss Light Source (SLS)](https://www.psi.ch/en/sls/beamlines-at-sls)
   - [X12SA cSAXS: Coherent Small-Angle X-ray Scattering](https://www.psi.ch/en/node/508)
 - Common File Formats
@@ -32,11 +33,11 @@ File readers are implemented using a Python namespace plugin system. We would be
   - Comma-Separated Values (`*.csv`)
   - EPICS Multi-Dimensional Archive (`*.mda`)
   - [fold_slice](https://github.com/yijiang1/fold_slice) (`*.mat`, `*.h5`)
-  - NumPy Binary Files (`*.npy`, `*.npz`)
+  - NumPy Binary Files (`*.npy`)
   - PEAR reconstructions (`recon_Niter*.h5`)
   - PtychoFM training pairs (`*_dp.hdf5`, `*_para.hdf5`)
-  - Ptychodus Diffraction Patterns (`*.h5`, `*.npz`)
-  - Ptychodus Product (`*.h5`, `*.npz`)
+  - Ptychodus Diffraction Patterns (`*.h5`, `*.hdf5`)
+  - Ptychodus Product (`*.h5`, `*.hdf5`)
   - Space-Separated Values (`*.txt`)
   - Tagged Image File Format (`*.tif`, `*.tiff`)
 
@@ -59,7 +60,9 @@ Masks are applied in raw detector coordinates. A preprocessed pixel is bad when 
 
 A measured detector background and a flat field can accompany the patterns. The background is the signal recorded without the sample, in counts per frame; it must have the same exposure as the patterns, because it is used as given. The flat field is the detector's **response**: the per-pixel signal under uniform illumination, so that a measurement is about `flat_field × true + background`. A pattern is corrected as `(pattern − background) / flat_field`, clipped at zero.
 
-By default both maps are carried with the patterns, unchanged, for reconstruction algorithms that model them. The `SubtractBackground` and `DivideFlatField` detector settings, or the `--subtract-background` and `--divide-flat-field` command options, apply them to the patterns instead; corrected patterns are floating point, and an applied map is no longer carried. A flat-field response at or below `FlatFieldFloor` marks its pixel bad when dividing. Correction happens after binning, padding and other preprocessing, with both maps carried through the same steps, so value filters act on measured counts.
+By default both maps are carried with the patterns, unchanged, for reconstruction algorithms that model them: pty-chi takes them as its detector response, `intensity * gain + offset` with the flat field as gain and the background as offset, which its `DetectorResponseOptions` can refine, and cdtools as its background and quantum-efficiency mask. The `SubtractBackground` and `DivideFlatField` detector settings, or the `--subtract-background` and `--divide-flat-field` command options, apply them to the patterns instead; corrected patterns are floating point, and an applied map is not carried alongside them. A flat-field response at or below `FlatFieldFloor` marks its pixel bad when dividing. Correction happens after binning, padding and other preprocessing, with both maps carried through the same steps, so value filters act on measured counts.
+
+The preprocessing steps keep the beam on the pixel a crop centres it on, pixel `N // 2` of each axis, the DC pixel of the FFT convention the reconstructions use. `hflip` and `vflip` reflect each frame about that pixel: on an odd axis this is a plain flip, and on an even one pixel `i` goes to `N - i`, so the DC pixel and the first pixel stay where they are. Binning by an odd factor centres a binned pixel on the beam; an even factor has no middle pixel, so the crop leaves the beam half a raw pixel from the centre of the binned DC pixel.
 
 | Format | Contents |
 | --- | --- |

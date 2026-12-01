@@ -13,10 +13,10 @@ how that scan was reconstructed. The command line carries only the two file name
 log, and whether to stop after planning.
 
 Each scan lands in its own standard-layout directory under
-``<output_products_folder>/S<NNNNN>/``: the assembled patterns, the resolved pty-chi
-options, the settings, per-epoch ``product.NNNNNN.h5`` checkpoints, the final
-``product.h5``, a log of everything the scan wrote to its console, and an affine fit of its
-own positions. Every product carries its own ``tomography_angle_deg``, taken from the
+``<output_products_folder>/S<NNNNN>/``: the assembled patterns, the pty-chi options
+document (``reconstruct_options.yaml``), the settings, per-epoch ``product.NNNNNN.h5``
+checkpoints, the final ``product.h5``, ``reconstruct.log`` holding everything the scan wrote
+to its console, and an affine fit of its own positions. Every product carries its own ``tomography_angle_deg``, taken from the
 encoder column of the scan table, which is what lets the resulting stack be fed to a
 tomographic solver.
 
@@ -30,7 +30,8 @@ Driving it from Python
 ----------------------
 
 :func:`main` is a shim over :func:`reconstruct_batch_lamni`, which takes the settings and
-the pty-chi options as objects. A caller that already holds a :class:`BatchSettings` --
+the pty-chi options as objects -- a ``PtyChiOptions``, such as
+``ptychodus.plugins.ptychi.options.default_options(LSQMLOptions)`` returns, edited as needed. A caller that already holds a :class:`BatchSettings` --
 built in a script, or loaded from a file and modified -- runs a batch without going through
 a file and a subprocess, and reads what became of each scan off the returned
 :class:`BatchResult` rather than off an exit code. :func:`plan_batch_lamni` resolves the
@@ -38,7 +39,7 @@ selection by itself, which is a dry run in code.
 
 Neither function configures logging or installs signal handlers: both belong to whoever
 owns the process, and a caller that wants its run interruptible passes in its own
-:class:`~ptychodus.cli._reconstruct_common.CancellationToken`. The fan-out spawns a child
+:class:`~ptychodus.cli.CancellationToken`. The fan-out spawns a child
 per scan, so the calling process must not already hold a CUDA context -- the same
 constraint that makes device enumeration happen in a throwaway child.
 
@@ -77,9 +78,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ptychi.api.options.task import PtychographyTaskOptions
 
 from ptychodus.api.exit_codes import ExitCode
+from ptychodus.api.geometry import ImageExtent
 from ptychodus.api.io import StandardFileLayout
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.preprocess.diffraction import FilterValuesStep
@@ -104,18 +105,21 @@ from ptychodus.cli._batch_lamni_settings import (
     select_label,
     select_records,
 )
+from ptychodus.cli import CancellationToken, install_signal_handlers
 from ptychodus.cli._reconstruct_common import (
-    CancellationToken,
-    add_print_ptychi_options_argument,
-    add_ptychi_options_argument,
-    install_signal_handlers,
+    add_options_argument,
+    add_print_options_argument,
+    default_reconstruction,
     invalid_count_threshold,
-    load_ptychi_options,
+    ptychi_reconstruction,
+    read_reconstruction,
+    require_ptychi_options,
     resolve_crop_region,
 )
 from ptychodus.api.devices import CPU, Device, probe_devices, visibility_environment
 from ptychodus.api.spawn import ChildError, run_subprocess
-from ptychodus.plugins.ptychi.task import dump_task_options
+from ptychodus.plugins.ptychi.options import PtyChiOptions
+from ptychodus.plugins.aps31id_lamni.diffraction_file import LamNIDiffractionFileReader
 from ptychodus.plugins.aps31id_lamni.scan_table import (
     APS31IDEScanRecord,
     read_aps31ide_scan_table,
@@ -144,7 +148,7 @@ __all__ = [
     'plan_batch_lamni',
     'reconstruct_batch_lamni',
     'report_plan',
-    'visible_accelerators',
+    'visible_gpus',
 ]
 
 logger = logging.getLogger('reconstruct_batch_lamni')
@@ -154,8 +158,8 @@ DIFFRACTION_READER = 'APS_LamNI'
 _WORKER_ENTRY = 'ptychodus.cli._batch_lamni_worker:reconstruct_scan'
 
 
-def visible_accelerators() -> list[Device]:
-    """The accelerators this run may fan out across, one worker each.
+def visible_gpus() -> list[Device]:
+    """The GPUs this run may fan out across, one worker each.
 
     Probed in a throwaway child by the shared device layer, which also owns the
     arithmetic that makes an inherited mask compose correctly. Empty when this
@@ -210,7 +214,7 @@ def _worker_loop(
     environment: Mapping[str, str],
     *,
     settings_text: str,
-    options_json: str | None,
+    options_document: str | None,
     read_region: dict[str, tuple[int, int]] | None,
     num_selected: int,
     tally: _Tally,
@@ -223,7 +227,7 @@ def _worker_loop(
     waits on its events; the thread never does work of its own, so a thread apiece costs
     nothing against the reconstruction it is waiting for.
 
-    The worker writes every artifact itself, into that scan's own directory, so nothing of
+    The worker writes every file itself, into that scan's own directory, so nothing of
     substance comes back. The child's log records are dispatched into this process's
     logging tree by the subprocess protocol, and all that is awaited here is how it ended.
     """
@@ -237,7 +241,7 @@ def _worker_loop(
         device_name = ', '.join(f'{k}={v}' for k, v in environment.items()) or 'inherited'
         payload: dict[str, object] = {
             'settings_text': settings_text,
-            'ptychi_options_json': options_json,
+            'options_document': options_document,
             'scan': record_payload(record),
             'read_region': read_region,
         }
@@ -298,8 +302,8 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help='YAML settings file: the paths, the scans, and every tuning value.',
     )
-    add_ptychi_options_argument(parser)
-    add_print_ptychi_options_argument(parser)
+    add_options_argument(parser)
+    add_print_options_argument(parser, library='PtyChi')
     parser.add_argument(
         '--dry-run',
         action='store_true',
@@ -387,7 +391,7 @@ def _queue_pending_scans(
 
 def reconstruct_batch_lamni(
     settings: BatchSettings,
-    options: PtychographyTaskOptions | None = None,
+    options: PtyChiOptions | None = None,
     *,
     settings_text: str | None = None,
     cancellation: CancellationToken | None = None,
@@ -405,8 +409,9 @@ def reconstruct_batch_lamni(
     instead, since it describes every scan equally.
 
     `options` defaults to stock LSQML, resolved in each worker rather than here, which is
-    what ``--ptychi-options`` does when it is not given. An options object is serialized
-    once and rebuilt in every worker, so per-scan edits cannot leak between scans.
+    what ``--options`` does when it is not given. Options are serialized once as a document
+    and rebuilt in every worker, so per-scan edits cannot leak between scans. The settings'
+    ``misc.num_sync_epochs`` overrides theirs.
 
     `settings_text` is the YAML copied into each scan's output directory and rebuilt from
     in each worker. It defaults to a rendering of `settings`; a caller that loaded a file
@@ -419,13 +424,17 @@ def reconstruct_batch_lamni(
     owns the process.
     """
     selected = plan_batch_lamni(settings)
-    resolved_options = (
-        load_ptychi_options(None, far_field=settings.metadata_overrides.far_field is not False)
+    registry = PluginRegistry.load_plugins()
+    libraries = registry.reconstructor_libraries
+    resolved = (
+        default_reconstruction(
+            libraries, far_field=settings.metadata_overrides.far_field is not False
+        )
         if options is None
-        else options
+        else ptychi_reconstruction(libraries, options)
     )
 
-    if not resolved_options.probe_position_options.optimizable:
+    if not require_ptychi_options(resolved).task.probe_position_options.optimizable:
         logger.info(
             'pty-chi position correction is disabled, so no scan will have refined '
             'positions to fit a transform from, and none will write affine_fit.yaml.'
@@ -437,7 +446,6 @@ def reconstruct_batch_lamni(
     if settings_text is None:
         settings_text = dump_batch_settings(settings)
 
-    registry = PluginRegistry.load_plugins()
     bad_pixels = None
 
     if settings.diffraction.bad_pixels_file is not None:
@@ -448,13 +456,24 @@ def reconstruct_batch_lamni(
             settings.diffraction.bad_pixels_file_type
         ).read(settings.diffraction.bad_pixels_file)
 
+    # The initial probe file's extent is the crop when crop_extent_px is unset.
+    warm_start_extent: ImageExtent | None = None
+
     if settings.initial_probe.probe_source == 'file':
         probe_file = settings.initial_probe.probe_from_file.file_path
         assert probe_file is not None  # the settings model requires it for "file"
         logger.info('Checking the initial probe file %s', probe_file)
-        registry.probe_file_readers.get_strategy_by_name(
-            settings.initial_probe.probe_from_file.file_type
-        ).read(probe_file)
+        warm_start_shape = (
+            registry.probe_file_readers.get_strategy_by_name(
+                settings.initial_probe.probe_from_file.file_type
+            )
+            .read(probe_file)
+            .get_array()
+            .shape
+        )
+        warm_start_extent = ImageExtent(
+            width_px=warm_start_shape[-1], height_px=warm_start_shape[-2]
+        )
 
     # One crop for the whole run, settled from the first selected scan.
     first_dataset = registry.diffraction_file_readers.get_strategy_by_name(DIFFRACTION_READER).read(
@@ -462,13 +481,15 @@ def reconstruct_batch_lamni(
     )
     first_metadata = first_dataset.get_metadata()
     max_valid_count = (
-        invalid_count_threshold(first_metadata.pattern_dtype)
+        invalid_count_threshold(
+            first_metadata.pattern_dtype, LamNIDiffractionFileReader.INVALID_COUNTS
+        )
         if settings.diffraction.max_valid_count is None
         else settings.diffraction.max_valid_count
     )
 
-    # The same cut each scan's pipeline applies, so the frame the beam center is estimated
-    # from matches the frames that will be reconstructed.
+    # The same cut each scan's pipeline applies, so the pattern the beam center is estimated
+    # from matches the patterns that will be reconstructed.
     value_filter: FilterValuesStep | None = None
 
     if max_valid_count is not None:
@@ -483,6 +504,7 @@ def reconstruct_batch_lamni(
         beam_center_y_px=settings.diffraction.beam_center_y_px,
         bad_pixels=bad_pixels,
         value_filter=value_filter,
+        warm_start_extent=warm_start_extent,
         subject='first scan',
     )
     del first_dataset, bad_pixels
@@ -495,22 +517,20 @@ def reconstruct_batch_lamni(
 
     tally = _Tally()
     work = _queue_pending_scans(settings, selected, tally)
-    accelerators = visible_accelerators()
+    gpus = visible_gpus()
     available = [device.identifier for device in probe_devices()]
 
-    if accelerators:
+    if gpus:
         logger.info(
             'Reconstructing %d scan(s) across %d device(s): %s',
             work.qsize(),
-            len(accelerators),
-            ', '.join(device.identifier for device in accelerators),
+            len(gpus),
+            ', '.join(device.identifier for device in gpus),
         )
-        environments = [
-            visibility_environment([device.identifier], available) for device in accelerators
-        ]
+        environments = [visibility_environment([device.identifier], available) for device in gpus]
     else:
         logger.warning(
-            'No accelerators are visible. Reconstructing %d scan(s) one at a time on the '
+            'No GPUs are visible. Reconstructing %d scan(s) one at a time on the '
             'CPU, which will be very slow. Set CUDA_VISIBLE_DEVICES, or ask the job '
             'scheduler for GPUs.',
             work.qsize(),
@@ -519,7 +539,7 @@ def reconstruct_batch_lamni(
         # not see is not found by the child either.
         environments = [{}]
 
-    options_json = None if options is None else dump_task_options(options)
+    options_document = None if options is None else resolved.dump()
     futures: list[Future[None]] = list()
 
     with ThreadPoolExecutor(max_workers=len(environments)) as pool:
@@ -531,7 +551,7 @@ def reconstruct_batch_lamni(
                     work,
                     device,
                     settings_text=settings_text,
-                    options_json=options_json,
+                    options_document=options_document,
                     read_region=read_region,
                     num_selected=len(selected),
                     tally=tally,
@@ -613,11 +633,18 @@ def main() -> ExitCode:
         logger.info('Dry run: %d scan(s) planned. Nothing read, nothing written.', len(selected))
         return ExitCode.SUCCESS
 
-    # None rather than the stock options this would build from None: the workers resolve
-    # that default themselves, so nothing is serialized for a run that asked for nothing.
-    options = None if args.ptychi_options is None else load_ptychi_options(args.ptychi_options)
-
     try:
+        # None rather than the stock options: the workers resolve that default themselves,
+        # so nothing is serialized for a run that asked for nothing.
+        options = (
+            None
+            if args.options is None
+            else require_ptychi_options(
+                read_reconstruction(
+                    PluginRegistry.load_plugins().reconstructor_libraries, args.options
+                )
+            )
+        )
         result = reconstruct_batch_lamni(
             settings,
             options,

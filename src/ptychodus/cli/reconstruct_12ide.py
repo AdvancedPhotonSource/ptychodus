@@ -3,14 +3,15 @@
 
 Reads the layout written from 2026_2 on: a scan directory holding a NeXus
 ``<sample>_<scan>_master.h5`` beside its ``<sample>_<scan>_<NNNNN>.h5`` frame files. The master
-supplies the energy, exposure, detector distance and pitch, and the nominal scan positions. The
+supplies the energy, exposure, detector distance and pitch, and the nominal probe positions. The
 long flight path (up to 10 m) and the Pilatus 172 um pitch make this the coarsest-sampled
-instrument here. The beam center is not recorded, so pass it on the command line.
+instrument here. The beam center is not recorded, so it is estimated from the patterns
+unless given on the command line.
 
 Scope and limitations
 ---------------------
 
-- One scan, stock LSQML unless ``--ptychi-options`` names something else.
+- One scan, stock LSQML unless ``--options`` names something else.
 - Output is a ptychodus product HDF5. Feeding it back as ``--probe-file`` on the next
   scan is the intended warm start.
 - No GPU selection or thread-count side effects. Choose a device with
@@ -45,9 +46,9 @@ PROFILE = InstrumentProfile(
         'The scan master, or any frame file of the scan; positions are read from the master.'
     ),
     fzp_preset_help=(
-        'FresnelZonePlate plugin preset for the model probe. No zone-plate preset is '
-        'verified for this instrument, so this is empty by default and the probe is '
-        'estimated from the data instead. Ignored with --probe-file.'
+        'Zone-plate preset to generate the initial probe from. None is verified for this '
+        'instrument. Empty by default, so the initial probe is generated from the mean pattern. '
+        'Ignored with --probe-file.'
     ),
     default_detector_distance_m=10.2,
 )

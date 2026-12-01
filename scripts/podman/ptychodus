@@ -4,6 +4,11 @@
 # bind-mounts $HOME / $PWD / beamline data roots, and runs rootless so files
 # written to the host are owned by the invoking user.
 #
+# With no command it starts the GUI. A first argument naming a console script
+# runs that command headless instead, given whole or without its prefix:
+#   ptychodus ptychodus-reconstruct -i prep -o out
+#   ptychodus reconstruct-2ide --diffraction-file ... --output-directory out
+#
 # Lint with: shellcheck scripts/podman/ptychodus
 #
 # Env-var overrides:
@@ -17,17 +22,18 @@ IFS=$'\n\t'
 
 # --- Configuration (admins edit here) ----------------------------------------
 
-# Backend suffix that pairs with each detected GPU family. The actual image
+# Variant suffix that pairs with each detected GPU family. The actual image
 # tag is `ptychodus:<version>-<suffix>`; the newest matching versioned tag
 # in local podman storage is picked at runtime so a rebuild "just works"
 # without editing this file.
 #
 # The nvidia row is only a FALLBACK, used when the driver's CUDA ceiling
 # cannot be read. Normally the CUDA variant is sensed at runtime: the
-# candidates come from the `ptychodus:*-cuda<X.Y>` tags actually present in
-# podman storage, and the newest one the installed driver supports wins. See
+# candidates are the `ptychodus:*-cuda<X.Y>` tags actually present in podman
+# storage that the installed driver supports, and the newest ptychodus version
+# among them wins, in the newest CUDA variant built for it. See
 # choose_cuda_suffix below.
-declare -A BACKEND_FOR=(
+declare -A VARIANT_FOR=(
     [nvidia]=cuda13.0
     [rocm]=rocm7.2.4
     [xpu]=xpu
@@ -109,12 +115,6 @@ detect_cuda_version() {
     printf '%s' "$version"
 }
 
-# True when version $1 is no newer than version $2.
-version_le() {
-    [[ "$1" == "$2" ]] && return 0
-    [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" == "$1" ]]
-}
-
 add_gpu_flags() {
     local -n _args=$1
     local family=$2
@@ -145,14 +145,13 @@ add_x11_flags() {
     fi
 }
 
-# --- Pre-scan argv for batch mode (no argv mutation) -------------------------
+# --- Command: a ptychodus-* console script, or the GUI -----------------------
 
-is_batch=0
-for arg in "$@"; do
-    case "$arg" in
-        -b|--batch|--batch=*) is_batch=1 ;;
-    esac
-done
+command=()
+case "${1:-}" in
+    ptychodus-*) command=( "$1" ); shift ;;
+    [a-z]*) command=( "ptychodus-$1" ); shift ;;
+esac
 
 # --- Prerequisite checks -----------------------------------------------------
 
@@ -165,7 +164,7 @@ command -v podman >/dev/null 2>&1 \
 # --- Choose image ------------------------------------------------------------
 
 # Print every ptychodus image in local podman storage, one per line, as four
-# TAB-separated fields: `<sort-key> <version> <backend> <reference>`. The
+# TAB-separated fields: `<sort-key> <version> <variant> <reference>`. The
 # helpers below are all filters over this table, and $TAG_TABLE holds one
 # snapshot of it, because `podman images` is the slowest thing this script
 # runs.
@@ -186,8 +185,8 @@ command -v podman >/dev/null 2>&1 \
 ptychodus_tags() {
     # The tag is taken as the field after the LAST colon so that a reference
     # carrying a registry port parses; splitting at the first colon reads the
-    # port as the tag. Version and backend split at the last `-`, which no
-    # backend name and no normalized PEP 440 version contains; a tag with no
+    # port as the tag. Version and variant split at the last `-`, which no
+    # variant name and no normalized PEP 440 version contains; a tag with no
     # `-` at all is skipped rather than mis-parsed.
     podman images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \
         | awk -F: '{ tag = $NF; ref = $0; sub(/:[^:]*$/, "", ref)
@@ -200,10 +199,10 @@ ptychodus_tags() {
                               key, version, substr(tag, RSTART + 1), $0 }'
 }
 
-# Print the newest ptychodus image with backend suffix $1 (empty if none),
+# Print the newest ptychodus image with variant suffix $1 (empty if none),
 # honouring a $version_pin when one is set.
 #
-# The suffix is compared literally rather than as a regex: every backend name
+# The suffix is compared literally rather than as a regex: every variant name
 # carrying a version has dots in it, and as a pattern `cuda13.0` would also
 # match a `cuda1320` tag.
 newest_image_for_suffix() {
@@ -216,14 +215,8 @@ newest_image_for_suffix() {
 }
 
 # Print the CUDA versions that have a ptychodus image in local storage, newest
-# first, one `<major>.<minor>` per line. A $version_pin restricts the
-# candidates to that version, so the chosen CUDA variant is one the pinned
-# version was actually built for.
-#
-# Reading the candidates out of podman storage rather than restating
-# scripts/podman/build's VARIANT_ARGS matrix here is deliberate: a new CUDA row
-# over there becomes selectable the moment it is built, and a row that was
-# never built is never chosen.
+# first, one `<major>.<minor>` per line, honouring a $version_pin when one is
+# set.
 available_cuda_versions() {
     awk -F'\t' -v pin="$version_pin" \
         '(pin == "" || $2 == pin) && $3 ~ /^cuda[0-9]+\.[0-9]+$/ { print substr($3, 5) }' \
@@ -231,14 +224,41 @@ available_cuda_versions() {
         | sort -Vru
 }
 
-# Print the versions built for backend suffix $1, and the backend suffixes
+# Print the CUDA variant suffix of the newest ptychodus image a driver with
+# CUDA ceiling $1 can run (empty if none), honouring a $version_pin when one is
+# set.
+#
+# The ptychodus version ranks first and the CUDA version only breaks ties, so a
+# release that dropped a CUDA row still wins: on a CUDA 12.8 driver, 1.8.0 built
+# for cuda12.6 beats 1.7.0 built for cuda12.8. A CUDA major version bump is not
+# covered by minor version compatibility, hence the compatibility filter: a
+# cuda13.x image on a CUDA 12.x driver leaves torch.cuda.is_available() False.
+#
+# Reading the candidates out of podman storage rather than restating
+# scripts/podman/build's VARIANT_ARGS matrix here is deliberate: a new CUDA row
+# over there becomes selectable the moment it is built, and a row that was
+# never built is never chosen.
+newest_compatible_cuda_suffix() {
+    awk -F'\t' -v pin="$version_pin" -v host="$1" \
+        'BEGIN { split(host, h, ".") }
+         (pin == "" || $2 == pin) && $3 ~ /^cuda[0-9]+\.[0-9]+$/ {
+             split(substr($3, 5), c, ".")
+             if (c[1] + 0 < h[1] + 0 || (c[1] + 0 == h[1] + 0 && c[2] + 0 <= h[2] + 0))
+                 print }' \
+        <<<"$TAG_TABLE" \
+        | sort -V -k1,1 -k3,3 \
+        | tail -n1 \
+        | cut -f3
+}
+
+# Print the versions built for variant suffix $1, and the variant suffixes
 # built for version $1, respectively. Both ignore $version_pin: they exist to
 # tell an operator what a failed pinned lookup could have matched.
 versions_for_suffix() {
     awk -F'\t' -v s="$1" '$3 == s { print $2 }' <<<"$TAG_TABLE" | sort -V -u
 }
 
-backends_for_version() {
+variants_for_version() {
     awk -F'\t' -v v="$1" '$2 == v { print $3 }' <<<"$TAG_TABLE" | sort -u
 }
 
@@ -252,9 +272,10 @@ list_or_none() {
     fi
 }
 
-# Set $1 to the backend suffix for an NVIDIA host: the newest built CUDA
-# variant the driver can actually run. $2 is the driver's CUDA ceiling,
-# possibly empty.
+# Set $1 to the variant suffix for an NVIDIA host: the CUDA variant of the
+# newest ptychodus version the driver can actually run, the newest such variant
+# when that version has several. $2 is the driver's CUDA ceiling, possibly
+# empty.
 #
 # This writes through a nameref rather than printing, because the
 # no-compatible-variant path below exits -- and an exit inside the `$(...)`
@@ -265,8 +286,8 @@ choose_cuda_suffix() {
     local host_cuda=$2
 
     if [[ -z "$host_cuda" ]]; then
-        notice "cannot read the driver CUDA version from nvidia-smi; falling back to ${BACKEND_FOR[nvidia]}"
-        _suffix="${BACKEND_FOR[nvidia]}"
+        notice "cannot read the driver CUDA version from nvidia-smi; falling back to ${VARIANT_FOR[nvidia]}"
+        _suffix="${VARIANT_FOR[nvidia]}"
         return
     fi
 
@@ -276,17 +297,12 @@ choose_cuda_suffix() {
     # Nothing built yet: hand back the fallback so the "no image found" branch
     # below reports it with an actionable build command.
     if (( ${#built[@]} == 0 )); then
-        _suffix="${BACKEND_FOR[nvidia]}"
+        _suffix="${VARIANT_FOR[nvidia]}"
         return
     fi
 
-    local version
-    for version in "${built[@]}"; do
-        if version_le "$version" "$host_cuda"; then
-            _suffix="cuda$version"
-            return
-        fi
-    done
+    _suffix=$(newest_compatible_cuda_suffix "$host_cuda")
+    [[ -n "$_suffix" ]] && return
 
     # Every built variant is newer than the driver supports. Fail loudly
     # instead of quietly dropping to the cpu image -- on a beamline a
@@ -337,9 +353,9 @@ else
             detected="$family, driver CUDA $host_cuda"
         fi
     else
-        suffix="${BACKEND_FOR[$family]:-}"
+        suffix="${VARIANT_FOR[$family]:-}"
     fi
-    [[ -n "$suffix" ]] || die "no backend mapped for family '$family'"
+    [[ -n "$suffix" ]] || die "no variant mapped for family '$family'"
     [[ -n "$version_pin" ]] && detected="$detected, pinned to $version_pin"
     IMAGE=$(newest_image_for_suffix "$suffix")
     if [[ -z "$IMAGE" ]]; then
@@ -356,14 +372,14 @@ if ! podman image exists "$IMAGE"; then
     {
         if [[ -n "${suffix:-}" && -n "$version_pin" ]]; then
             # A pinned lookup fails for one of two reasons -- the version was
-            # never built, or it was never built for this backend -- and the
+            # never built, or it was never built for this variant -- and the
             # operator cannot tell which without seeing both lists.
             printf 'ptychodus: no ptychodus:%s-%s image found in rootless podman storage.\n' \
                 "$version_pin" "$suffix"
             printf '  Versions built for %s: %s\n' \
                 "$suffix" "$(list_or_none "$(versions_for_suffix "$suffix")")"
-            printf '  Backends built for %s: %s\n' \
-                "$version_pin" "$(list_or_none "$(backends_for_version "$version_pin")")"
+            printf '  Variants built for %s: %s\n' \
+                "$version_pin" "$(list_or_none "$(variants_for_version "$version_pin")")"
             # The release images install the named release from PyPI, so any
             # checkout can build an old version; only the dev image, which
             # this lookup never selects, would need a checkout of it.
@@ -431,10 +447,14 @@ done
 
 add_gpu_flags args "$family"
 
-if (( is_batch == 0 )) && [[ -n "${DISPLAY:-}" ]]; then
+if (( ${#command[@]} == 0 )) && [[ -n "${DISPLAY:-}" ]]; then
     add_x11_flags args
 fi
 
 # --- Launch ------------------------------------------------------------------
 
-exec podman "${args[@]}" "$IMAGE" python3 -m ptychodus "$@"
+if (( ${#command[@]} == 0 )); then
+    command=( python3 -m ptychodus )
+fi
+
+exec podman "${args[@]}" "$IMAGE" "${command[@]}" "$@"

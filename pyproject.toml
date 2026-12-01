@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=80", "setuptools-scm[simple]>=9.2"]
+requires = ["setuptools>=84.1", "setuptools-scm[simple]>=9.2"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,37 +7,47 @@ name = "ptychodus"
 description = "Ptychodus is a ptychography data pipeline application."
 readme = "README.md"
 requires-python = ">=3.11"
-license = "BSD-3-Clause"
-license-files = ["LICENSE"]
+# The vendored xdrlib is PSF-2.0, and the Font Awesome Free icons (SVG) are CC-BY-4.0.
+license = "BSD-3-Clause AND PSF-2.0 AND CC-BY-4.0"
+license-files = [
+    "LICENSE",
+    "src/ptychodus/plugins/mda/xdrlib-PSF-LICENSE.txt",
+    "src/ptychodus/webapp/ui/icons/Font-Awesome-LICENSE.txt",
+]
 dependencies = [
+    # Older bundles trust emSign ECC Root CA - G3, whose intermediates' keys are compromised
+    # (GHSA-6q48-6c7w-9gw2). httpx and requests verify TLS against this bundle, and a direct
+    # floor upgrades a stale copy that a container base image already provides.
+    "certifi>=2026.10.19",
     "colorcet",
     "h5py>=3",
     "hdf5plugin",
     "httpx",
     "matplotlib",
-    "mlflow-skinny",
+    "mlflow-skinny>=3.17.2",
     # 2.2 gives the scalar precision type parameters PEP 696 defaults, so the annotations
     # here write `numpy.floating` rather than `numpy.floating[Any]`, and makes the
     # shape-typed `ndarray[tuple[int, int], ...]` aliases in api/ check what they claim.
     "numpy>=2.2",
     "psutil",
     "pydantic",
-    "pydantic-ai>=1.0,<3",
     "pyyaml",
     "scikit-image",
     "scikit-learn",
     "scipy",
     "tifffile",
-    "watchdog",
 ]
 dynamic = ["version"]
 
 [project.scripts]
 ptychodus = "ptychodus.__main__:main"
-ptychodus-bdp = "ptychodus.cli.bdp:main"
-ptychodus-enhance = "ptychodus.cli.enhance:main"
+ptychodus-agent = "ptychodus.agent.cli:main"
+ptychodus-enhance-xrf = "ptychodus.cli.enhance_xrf:main"
+ptychodus-generate-training-data = "ptychodus.cli.generate_training_data:main"
+ptychodus-import = "ptychodus.cli.import_resources:main"
 ptychodus-reconstruct = "ptychodus.cli.reconstruct_prepared:main"
 ptychodus-reconstruct-12ide = "ptychodus.cli.reconstruct_12ide:main"
+ptychodus-reconstruct-26idc = "ptychodus.cli.reconstruct_26idc:main"
 ptychodus-reconstruct-2ide = "ptychodus.cli.reconstruct_2ide:main"
 ptychodus-reconstruct-34ide = "ptychodus.cli.reconstruct_34ide:main"
 ptychodus-reconstruct-batch-lamni = "ptychodus.cli.reconstruct_batch_lamni:main"
@@ -49,8 +59,11 @@ ptychodus-reconstruct-pear = "ptychodus.cli.reconstruct_pear:main"
 ptychodus-reconstruct-polar = "ptychodus.cli.reconstruct_polar:main"
 ptychodus-reconstruct-subprocess = "ptychodus.cli.reconstruct_subprocess:main"
 ptychodus-reconstruct-velociprobe = "ptychodus.cli.reconstruct_velociprobe:main"
+ptychodus-stream = "ptychodus.cli.stream:main"
 ptychodus-system-check = "ptychodus.cli.system_check:main"
+ptychodus-train = "ptychodus.cli.train:main"
 ptychodus-webapp = "ptychodus.webapp.cli:main"
+ptychodus-decompose-xmcd = "ptychodus.cli.decompose_xmcd:main"
 
 # PtychoPINN and PtychoFM are published on no index, so they cannot
 # be named here the way ptychi is -- this table ships as the wheel's
@@ -59,29 +72,49 @@ ptychodus-webapp = "ptychodus.webapp.cli:main"
 #     uv pip install --no-deps -e ../PtychoPINN
 #     uv pip install --no-deps -e ../ptycho-fm
 [project.optional-dependencies]
+# pydantic-ai's own ag-ui extra brings ag-ui-protocol, so its pin chooses the protocol
+# version. 2.66 is the release whose AG-UI adapter and MCP toolset the agent is built on.
+agent = [
+    "pydantic-ai[ag-ui]>=2.66,<3",
+    "fastapi>=0.115",
+    "starlette>=1.3.1",
+    "uvicorn[standard]>=0.30",
+    "sqlalchemy[asyncio]>=2.0",
+    "aiosqlite>=0.20",
+    "pydantic-settings>=2.14.2",
+    "markdown-it-py",
+    "mdit-py-plugins",
+    "latex2mathml",
+    "nh3",
+]
 # cdtools-py requires torch itself. Listing it here as well would give torch a second
 # source whenever a ptychi extra is also selected; left to cdtools, it resolves from
 # that extra's pinned index, or from PyPI when cdtools is installed alone.
 cdtools = ["cdtools-py>=0.3.2"]
 docs = ["myst-parser", "sphinx", "sphinx-copybutton", "sphinx-rtd-theme"]
-globus = ["globus-compute-sdk", "globus-sdk>=4.5.0"]
+globus = ["globus-compute-sdk", "globus-sdk>=4.10.0"]
 gui = ["PyQt5"]
 # pty-chi pins torch to a CUDA-matched index in its own pyproject, but uv does not
 # inherit `tool.uv.sources` from a dependency, so ptychodus has to pin it again below.
-ptychi = ["ptychi==2.3.*", "torch>=2.4", "torchvision"]
-ptychi-cuda126 = ["ptychi==2.3.*", "torch>=2.4", "torchvision"]
-ptychi-cuda130 = ["ptychi==2.3.*", "torch>=2.4", "torchvision"]
-ptychi-cuda132 = ["ptychi==2.3.*", "torch>=2.4", "torchvision"]
+ptychi = ["ptychi==2.5.*", "torch>=2.8", "torchvision"]
+ptychi-cuda126 = ["ptychi==2.5.*", "torch>=2.8", "torchvision"]
+ptychi-cuda130 = ["ptychi==2.5.*", "torch>=2.8", "torchvision"]
+ptychi-cuda132 = ["ptychi==2.5.*", "torch>=2.8", "torchvision"]
 ptychozoon = ["ptychozoon"]
+stream = ["pvapy>=5.6"]
 webapp = [
     "fastapi>=0.115",
-    "fastmcp>=3",
+    "fastmcp>=4.1.2",
+    # Listed directly because neither fastapi nor fastmcp requires a release past its
+    # request.form() and request-path CVEs, fixed through 1.3.1.
+    "starlette>=1.3.1",
     "uvicorn[standard]>=0.30",
     "sqlalchemy[asyncio]>=2.0",
     "aiosqlite>=0.20",
-    "pillow>=10.3",
-    "pydantic-settings>=2.5",
-    "python-multipart>=0.0.18",
+    "pillow>=13.0.0",
+    "pydantic-settings>=2.14.2",
+    "python-multipart>=0.0.31",
+    "watchdog",
     "xraydb>=4.5",
 ]
 
@@ -97,6 +130,10 @@ webapp = [
     "ui/icons/README.md",
     "ui/icons/Font-Awesome-LICENSE.txt",
 ]
+
+# Package-scoped CLAUDE.md files guide development and stay out of the wheel.
+[tool.setuptools.exclude-package-data]
+"*" = ["CLAUDE.md"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -212,12 +249,31 @@ select = [
     "F",
     "N",
     "NPY",
+    "TID251",
 ]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"numpy.pi".msg = "Use PI from ptychodus.api.constants."
+"math.pi".msg = "Use PI from ptychodus.api.constants."
+"cmath.pi".msg = "Use PI from ptychodus.api.constants."
+"torch.pi".msg = "Use PI from ptychodus.api.constants."
+"scipy.constants.pi".msg = "Use PI from ptychodus.api.constants."
+"math.tau".msg = "Use TWO_PI from ptychodus.api.constants."
+"cmath.tau".msg = "Use TWO_PI from ptychodus.api.constants."
+"numpy.radians".msg = "Use math.radians for a scalar or numpy.deg2rad for an array."
+"numpy.degrees".msg = "Use math.degrees for a scalar or numpy.rad2deg for an array."
+
+[tool.ruff.lint.per-file-ignores]
+"src/ptychodus/api/constants.py" = ["TID251"]
 
 [tool.pymarkdown]
 plugins.md003.style = "atx"      # ATX headings only, never setext
 plugins.md004.style = "dash"     # dash bullets only
 plugins.md029.style = "ordered"  # real incrementing ordered-list numbers
+plugins.md035.style = "---"      # horizontal rules
+plugins.md048.style = "backtick" # backtick fences, never tildes
+plugins.md049.style = "asterisk" # *emphasis*
+plugins.md050.style = "asterisk" # **bold**
 plugins.md013.enabled = false    # line length — house style is no hard wrapping
 plugins.md014.enabled = false    # `$ ` shell prompts are the house convention
 plugins.md024.siblings_only = true  # same-name headings allowed under different parents
@@ -233,6 +289,7 @@ dev = [
     "pyqt5-stubs",
     "pytest",
     "pytest-asyncio",
+    "pytest-playwright",
     "pytest-xdist",
     "ruff",
     "types-psutil",
@@ -241,3 +298,7 @@ dev = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# Browser tests drive the web UI in Chrome; a later `-m browser` on the command line opts in.
+addopts = "-m 'not browser'"
+markers = ["browser: drives the web UI in a real browser; run with -m browser"]

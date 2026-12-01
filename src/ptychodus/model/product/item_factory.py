@@ -2,6 +2,7 @@ import logging
 
 from ptychodus.api.diffraction import Polarization
 from ptychodus.api.product import Product, ProductFileReader
+from ptychodus.api.scattering.geometry import ScatteringGeometry
 
 from ..diffraction import AssembledDiffractionDataset
 from ..plugins import PluginChooser
@@ -36,7 +37,7 @@ class ProductRepositoryItemFactory:
     def __init__(
         self,
         settings: ProductSettings,
-        scan_item_factory: ProbePositionsRepositoryItemFactory,
+        probe_positions_item_factory: ProbePositionsRepositoryItemFactory,
         probe_item_factory: ProbeRepositoryItemFactory,
         object_item_factory: ObjectRepositoryItemFactory,
         repository: ProductRepository,
@@ -44,7 +45,7 @@ class ProductRepositoryItemFactory:
     ) -> None:
         super().__init__()
         self._settings = settings
-        self._scan_item_factory = scan_item_factory
+        self._probe_positions_item_factory = probe_positions_item_factory
         self._probe_item_factory = probe_item_factory
         self._object_item_factory = object_item_factory
         self._repository = repository
@@ -83,6 +84,7 @@ class ProductRepositoryItemFactory:
         polarization: Polarization | None = None,
         far_field: bool | None = None,
         i0_photons_per_count: float | None = None,
+        scattering_geometry: ScatteringGeometry | None = None,
         dataset: AssembledDiffractionDataset | None = None,
     ) -> ProductRepositoryItem:
         metadata_item = MetadataRepositoryItem(
@@ -101,20 +103,28 @@ class ProductRepositoryItemFactory:
             polarization=polarization,
             far_field=far_field,
             i0_photons_per_count=i0_photons_per_count,
+            scattering_geometry=scattering_geometry,
         )
 
-        scan_item = self._scan_item_factory.create()
-        geometry = ProductGeometryProvider(metadata_item, scan_item)
+        probe_positions_item = self._probe_positions_item_factory.create(
+            metadata_item=metadata_item
+        )
+        geometry = ProductGeometryProvider(metadata_item, probe_positions_item)
         self._bind_dataset_geometry(geometry, dataset)
-        probe_item = self._probe_item_factory.create(geometry)
+        has_diffraction_data = dataset is not None
+        probe_item = self._probe_item_factory.create(
+            geometry, has_diffraction_data=has_diffraction_data
+        )
         object_item = self._object_item_factory.create(
-            geometry, probe_supplier=probe_item.get_probes
+            geometry,
+            has_diffraction_data=has_diffraction_data,
+            probe_supplier=probe_item.get_probes,
         )
 
         return ProductRepositoryItem(
             parent=self._repository,
             metadata_item=metadata_item,
-            probe_positions_item=scan_item,
+            probe_positions_item=probe_positions_item,
             geometry=geometry,
             probe_item=probe_item,
             object_item=object_item,
@@ -145,10 +155,13 @@ class ProductRepositoryItemFactory:
             polarization=product.metadata.polarization,
             far_field=product.metadata.far_field,
             i0_photons_per_count=product.metadata.i0_photons_per_count,
+            scattering_geometry=product.metadata.scattering_geometry,
         )
 
-        scan_item = self._scan_item_factory.create(product.probe_positions)
-        geometry = ProductGeometryProvider(metadata_item, scan_item)
+        probe_positions_item = self._probe_positions_item_factory.create(
+            product.probe_positions, metadata_item=metadata_item
+        )
+        geometry = ProductGeometryProvider(metadata_item, probe_positions_item)
         self._bind_dataset_geometry(geometry, dataset)
         probe_item = self._probe_item_factory.create(geometry, product.probes)
         object_item = self._object_item_factory.create(
@@ -158,7 +171,7 @@ class ProductRepositoryItemFactory:
         return ProductRepositoryItem(
             parent=self._repository,
             metadata_item=metadata_item,
-            probe_positions_item=scan_item,
+            probe_positions_item=probe_positions_item,
             geometry=geometry,
             probe_item=probe_item,
             object_item=object_item,
@@ -172,8 +185,10 @@ class ProductRepositoryItemFactory:
         ProductRepositoryItem.copy_contents_from once the source dataset finishes
         loading."""
         metadata_item = MetadataRepositoryItem(self._settings, self._repository, name=name)
-        scan_item = self._scan_item_factory.create()
-        geometry = ProductGeometryProvider(metadata_item, scan_item)
+        probe_positions_item = self._probe_positions_item_factory.create(
+            metadata_item=metadata_item
+        )
+        geometry = ProductGeometryProvider(metadata_item, probe_positions_item)
         probe_item = self._probe_item_factory.create(geometry)
         object_item = self._object_item_factory.create(
             geometry, probe_supplier=probe_item.get_probes
@@ -181,7 +196,7 @@ class ProductRepositoryItemFactory:
         return ProductRepositoryItem(
             parent=self._repository,
             metadata_item=metadata_item,
-            probe_positions_item=scan_item,
+            probe_positions_item=probe_positions_item,
             geometry=geometry,
             probe_item=probe_item,
             object_item=object_item,
@@ -210,8 +225,10 @@ class ProductRepositoryItemFactory:
         metadata_item = MetadataRepositoryItem(
             self._settings, self._repository, name=resolve_product_name('', dataset)
         )
-        scan_item = self._scan_item_factory.create_from_settings()
-        geometry = ProductGeometryProvider(metadata_item, scan_item)
+        probe_positions_item = self._probe_positions_item_factory.create_from_settings(
+            metadata_item=metadata_item
+        )
+        geometry = ProductGeometryProvider(metadata_item, probe_positions_item)
         self._bind_dataset_geometry(geometry, dataset)
         has_diffraction_data = dataset is not None
         probe_item = self._probe_item_factory.create_from_settings(
@@ -226,7 +243,7 @@ class ProductRepositoryItemFactory:
         item = ProductRepositoryItem(
             parent=self._repository,
             metadata_item=metadata_item,
-            probe_positions_item=scan_item,
+            probe_positions_item=probe_positions_item,
             geometry=geometry,
             probe_item=probe_item,
             object_item=object_item,

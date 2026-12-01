@@ -71,11 +71,22 @@ def test_a_minimal_file_is_valid_and_every_other_section_defaults() -> None:
     settings = _settings()
 
     assert settings.paths.experiment_folder == Path('/experiment')
-    assert settings.initial_probe.probe_source == 'simulated'
+    assert settings.initial_probe.probe_source == 'average_pattern'
     assert settings.initial_object.object_source == 'simulated'
     assert settings.initial_object.num_slices == 1
     assert settings.positions.affine_matrix is None
     assert settings.misc.save_diffraction
+
+
+@pytest.mark.parametrize('value', ['auto', 'full', 128])
+def test_the_crop_extent_takes_auto_full_or_a_size(value: str | int) -> None:
+    settings = _settings(f'diffraction:\n  crop_extent_px: {value}\n')
+    assert settings.diffraction.crop_extent_px == value
+
+
+def test_an_unset_crop_extent_is_left_for_the_run_to_resolve() -> None:
+    """Unset is not "full": it means the initial probe file's extent, else auto."""
+    assert _settings().diffraction.crop_extent_px is None
 
 
 def test_skipping_finished_scans_is_the_default() -> None:
@@ -114,6 +125,63 @@ def test_load_batch_settings_reads_a_file(tmp_path: Path) -> None:
     settings_file.write_text(_MINIMAL)
 
     assert load_batch_settings(settings_file).paths.output_products_folder == Path('/output')
+
+
+def test_a_simulated_probe_source_is_still_read() -> None:
+    """An archived settings file naming the zone-plate preset keeps its meaning."""
+    settings = _settings('initial_probe:\n  probe_source: simulated\n')
+
+    assert settings.initial_probe.probe_source == 'simulated'
+    assert settings.initial_probe.simulated_probe.fzp_preset == 'APS 31-ID-E LamNI'
+
+
+def test_the_average_pattern_probe_is_the_standard_drivers() -> None:
+    """Both LamNI commands generate the same initial probe from the same patterns."""
+    import logging
+
+    import numpy
+
+    from ptychodus.api.assemble import AssembledDiffractionData
+    from ptychodus.api.geometry import PixelGeometry
+    from ptychodus.api.plugins import PluginRegistry
+    from ptychodus.api.probe import ProbeGeometry
+    from ptychodus.cli._batch_lamni_scan import _build_initial_probe
+    from ptychodus.cli._reconstruct_common import generate_average_pattern_initial_probe
+
+    rng = numpy.random.default_rng(0)
+    yy, xx = numpy.indices((32, 32)) - 15.5
+    patterns = rng.poisson(100.0 * (numpy.hypot(xx, yy) < 8), size=(6, 32, 32)).astype(float)
+    data = AssembledDiffractionData(
+        numpy.arange(6), patterns, PixelGeometry(75e-6, 75e-6), numpy.zeros((32, 32), bool)
+    )
+    geometry = ProbeGeometry.from_far_field(
+        data.get_pixel_geometry(), data.get_image_extent(), wavelength_m=1.24e-10, distance_m=2.0
+    )
+    common = dict(
+        photon_wavelength_m=1.24e-10,
+        detector_distance_m=2.0,
+        far_field=True,
+        focus_object_distance_m=-5e-4,
+        probe_photon_count=1.0e6,
+    )
+
+    batch = _build_initial_probe(
+        _settings(),
+        PluginRegistry.load_plugins(),
+        geometry,
+        data,
+        num_positions=6,
+        rng=numpy.random.default_rng(1),
+        **common,  # type: ignore[arg-type]
+    )
+    standard = generate_average_pattern_initial_probe(
+        logging.getLogger(__name__),
+        geometry,
+        data,
+        **common,  # type: ignore[arg-type]
+    )
+
+    numpy.testing.assert_allclose(batch.get_mean_probe().get_array(), standard.get_array())
 
 
 def test_a_probe_source_of_file_requires_a_path() -> None:
@@ -308,7 +376,7 @@ def test_the_record_payload_is_plain_data() -> None:
 # physical devices. These pin the composition between the two.
 
 
-def test_the_fanout_runs_one_worker_per_accelerator(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_fanout_runs_one_worker_per_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
     """The CPU is a device to the shared probe, but not something to fan out across."""
     probed = [
         Device('cpu', 'CPU'),
@@ -317,7 +385,7 @@ def test_the_fanout_runs_one_worker_per_accelerator(monkeypatch: pytest.MonkeyPa
     ]
     monkeypatch.setattr(reconstruct_batch_lamni, 'probe_devices', lambda: probed)
 
-    assert [d.identifier for d in reconstruct_batch_lamni.visible_accelerators()] == [
+    assert [d.identifier for d in reconstruct_batch_lamni.visible_gpus()] == [
         'cuda:0',
         'cuda:1',
     ]
@@ -325,7 +393,7 @@ def test_the_fanout_runs_one_worker_per_accelerator(monkeypatch: pytest.MonkeyPa
 
 def test_a_cpu_only_host_fans_out_across_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(reconstruct_batch_lamni, 'probe_devices', lambda: [Device('cpu', 'CPU')])
-    assert reconstruct_batch_lamni.visible_accelerators() == []
+    assert reconstruct_batch_lamni.visible_gpus() == []
 
 
 # --- the Python API --------------------------------------------------------------------
@@ -536,15 +604,23 @@ metadata_overrides:
         assert settings.metadata_overrides.far_field is False
         assert settings.metadata_overrides.focus_object_distance_m == pytest.approx(-8.0e-4)
 
-    def test_declaring_near_field_alone_leaves_the_distance_to_the_defocus(self) -> None:
-        """The zone-plate defocus already states it, so a batch need not repeat it."""
+    def test_no_defocus_is_preset(self) -> None:
+        """Unset, the focus is estimated per scan in far field and required in near field."""
         settings = _settings("""
 metadata_overrides:
   far_field: false
 """)
 
         assert settings.metadata_overrides.focus_object_distance_m is None
-        assert settings.initial_probe.simulated_probe.fzp_defocus_m == pytest.approx(800.0e-6)
+        assert 'fzp_defocus_m' not in type(settings.initial_probe.simulated_probe).model_fields
+
+    def test_a_simulated_probe_defocus_is_refused_with_its_replacement(self) -> None:
+        with pytest.raises(ValueError, match='metadata_overrides.focus_object_distance_m'):
+            _settings("""
+initial_probe:
+  simulated_probe:
+    fzp_defocus_m: 0.0008
+""")
 
     def test_an_unknown_regime_key_is_still_rejected(self) -> None:
         with pytest.raises(ValueError):

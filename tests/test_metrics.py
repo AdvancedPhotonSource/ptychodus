@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import warnings
 
 import numpy
 import numpy.testing
@@ -24,8 +25,11 @@ from ptychodus.api.metrics import (
     compute_normalized_mutual_information,
     compute_object_comparison,
     compute_peak_signal_to_noise_ratio,
+    compute_phase_pixelwise_metrics,
+    compute_pixelwise_metrics,
     compute_power_spectral_density,
     compute_probe_comparison,
+    compute_product_scoring_region,
     compute_r_factor,
     compute_reconstruction_residuals,
     compute_root_mean_square_error,
@@ -36,6 +40,7 @@ from ptychodus.api.probe import ProbeEnsemble, shift_probe
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
 from ptychodus.api.reconstruct import ReconstructionAmbiguities
+from ptychodus.api.constants import PI, TWO_PI_J
 
 
 def _make_frc(
@@ -196,6 +201,7 @@ class TestComputeFourierRingCorrelation:
 
         null_bias = 0.886 / numpy.sqrt(num_pixels)
         assert abs(signed.mean()) < 0.4 * null_bias
+        # A Rayleigh modulus has CV 0.52, so 64 realizations give the mean to 0.065.
         assert modulus.mean() == pytest.approx(null_bias, rel=0.25)
 
     def test_apodization_suppresses_shared_edge_leakage(self):
@@ -293,7 +299,8 @@ class TestPowerSpectralDensity:
                 psd.power_spectral_density_m2[populated] * psd.pixels_per_ring[populated]
             )
 
-        assert integrate(tapered) == pytest.approx(integrate(plain), rel=0.1)
+        # Normalized by the window power, the taper keeps the integral within a few percent.
+        assert integrate(tapered) == pytest.approx(integrate(plain), rel=0.05)
 
     def test_white_noise_spectrum_is_flat(self):
         rng = numpy.random.default_rng(23)
@@ -310,9 +317,7 @@ class TestPowerSpectralDensity:
         pixel_m = 1e-6
         num_cycles = 8
         column = numpy.arange(shape[1])
-        image = numpy.exp(2j * numpy.pi * num_cycles * column / shape[1]) * numpy.ones(
-            (shape[0], 1)
-        )
+        image = numpy.exp(TWO_PI_J * num_cycles * column / shape[1]) * numpy.ones((shape[0], 1))
 
         psd = compute_power_spectral_density(image, pixel_m, pixel_m, window=ApodizationWindow.NONE)
 
@@ -343,6 +348,20 @@ class TestIlluminationScoringRegion:
         assert (region.row_begin, region.row_end) == (6, 26)
         assert (region.column_begin, region.column_end) == (10, 34)
         assert region.weights.shape == (20, 24)
+
+    def test_roundoff_does_not_count_as_illumination(self):
+        # The rim sits just under half the illuminated mean; counting the round-off a
+        # Fourier shift leaves on the empty canvas would halve that mean and admit it.
+        photon_number = numpy.full((32, 32), 1.0e-14)
+        photon_number[4:28, 4:28] = 30.0
+        photon_number[8:24, 8:24] = 100.0
+
+        region = compute_illumination_scoring_region(
+            _make_illumination_map(photon_number), (32, 32), taper_fraction=0.0
+        )
+
+        assert (region.row_begin, region.row_end) == (8, 24)
+        assert (region.column_begin, region.column_end) == (8, 24)
 
     def test_erosion_pulls_the_boundary_inward(self):
         photon_number = numpy.zeros((32, 32))
@@ -908,6 +927,7 @@ class TestComputeNormalizedMutualInformation:
         a = rng.standard_normal((128, 128))
         b = rng.standard_normal((128, 128))
         nmi = compute_normalized_mutual_information(a, b)
+        # The 100-bin histogram estimate lifts independent 128x128 arrays to about 1.02.
         assert nmi == pytest.approx(1.0, abs=0.05)
 
     def test_invariant_to_affine_remapping(self) -> None:
@@ -920,6 +940,21 @@ class TestComputeNormalizedMutualInformation:
         nmi_raw = compute_normalized_mutual_information(reference, test)
         nmi_scaled = compute_normalized_mutual_information(reference, 3.0 * test + 5.0)
         assert nmi_scaled == pytest.approx(nmi_raw, rel=1e-6)
+
+    @pytest.mark.filterwarnings('error')
+    def test_reference_constant_to_rounding_is_constant(self) -> None:
+        # A pure-phase object's amplitude in single precision varies only by rounding,
+        # a few ULPs, which collapses every histogram bin.
+        rng = numpy.random.default_rng(4)
+        phase = 0.3 * rng.standard_normal((64, 64))
+        amplitude = numpy.abs(numpy.exp(1j * phase).astype(numpy.complex64))
+        assert numpy.ptp(amplitude) > 0.0
+        assert numpy.isnan(compute_normalized_mutual_information(amplitude, amplitude))
+
+    def test_floor_is_relative_to_the_reference_magnitude(self) -> None:
+        rng = numpy.random.default_rng(5)
+        arr = 1e-9 * rng.standard_normal((32, 32))
+        assert compute_normalized_mutual_information(arr, arr) == pytest.approx(2.0)
 
     def test_explicit_bins_is_honored(self) -> None:
         rng = numpy.random.default_rng(3)
@@ -1036,6 +1071,7 @@ class TestObjectComparison:
 
         assert comparison.ambiguities.object_scale_factor == pytest.approx(1.0, abs=1e-10)
         assert comparison.ambiguities.phase_offset_rad == pytest.approx(0.0, abs=1e-10)
+        # rad/m: against the 1e8 rad/m ramps the other tests apply, 1e-2 is roundoff.
         assert comparison.ambiguities.phase_ramp_x_rad_per_m == pytest.approx(0.0, abs=1e-2)
         assert comparison.ambiguities.phase_ramp_y_rad_per_m == pytest.approx(0.0, abs=1e-2)
         numpy.testing.assert_allclose(
@@ -1266,6 +1302,7 @@ class TestIlluminationWeightedAmbiguities:
 
         estimate = compute_object_comparison(reference=reference, test=test).ambiguities
 
+        # The border pulls the scale 32 % low; the weighted estimate below recovers it to 1e-6.
         assert estimate.object_scale_factor != pytest.approx(applied.object_scale_factor, rel=1e-2)
 
     def test_illumination_weights_recover_the_ambiguities(self) -> None:
@@ -1338,6 +1375,29 @@ def _probe_product(modes: numpy.ndarray, *, opr_weights: numpy.ndarray | None = 
 
 
 class TestProbeComparison:
+    @pytest.mark.parametrize('blank_is_reference', [False, True])
+    def test_a_probe_with_no_power_is_refused_before_any_registration(
+        self, blank_is_reference: bool
+    ) -> None:
+        """A run that has written nothing leaves an empty probe and object; registering
+        either would warn that there is nothing to correlate before the refusal."""
+        structured = _probe_product(_structured_modes(2))
+        blank = replace(
+            _probe_product(numpy.zeros_like(_structured_modes(2))),
+            object_=Object(
+                array=numpy.zeros_like(structured.object_.get_array()),
+                pixel_geometry=structured.object_.get_pixel_geometry(),
+                center=structured.object_.get_center(),
+            ),
+        )
+        reference, test = (blank, structured) if blank_is_reference else (structured, blank)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+
+            with pytest.raises(ValueError, match='carries no power'):
+                compute_probe_comparison(reference, test)
+
     def test_identical_probes_agree(self) -> None:
         product = _probe_product(_structured_modes(3))
 
@@ -1400,7 +1460,7 @@ class TestProbeComparison:
         reference = _probe_product(modes)
         pixel_geometry = PixelGeometry(width_m=_PIXEL_M, height_m=_PIXEL_M)
         shifted = shift_probe(
-            reference.probes.get_probe_no_opr(), shift_y_px=1.3, shift_x_px=-0.7
+            reference.probes.get_mean_probe(), shift_y_px=1.3, shift_x_px=-0.7
         ).get_array()
         test = replace(
             reference,
@@ -1411,10 +1471,12 @@ class TestProbeComparison:
 
         comparison = compute_probe_comparison(reference, test)
 
+        # Registration is upsampled 100 times, so a shift lands on a 0.01 px grid: one step.
         assert comparison.probe_shift_x_px == pytest.approx(0.7, abs=0.011)
         assert comparison.probe_shift_y_px == pytest.approx(-1.3, abs=0.011)
-        assert comparison.object_shift_x_px == pytest.approx(0.0, abs=0.02)
-        assert comparison.object_shift_y_px == pytest.approx(0.0, abs=0.02)
+        # Both products share one object, which registers at exactly zero shift.
+        assert comparison.object_shift_x_px == pytest.approx(0.0, abs=1e-9)
+        assert comparison.object_shift_y_px == pytest.approx(0.0, abs=1e-9)
         assert comparison.normalized_fidelity == pytest.approx(1.0, abs=1e-3)
 
     def test_the_coupled_scale_and_ramp_are_removed_first(self) -> None:
@@ -1633,7 +1695,7 @@ class TestComputeReconstructionResiduals:
             compute_reconstruction_residuals(product, measured, bad_pixels)
 
     def test_real_space_map_is_invariant_to_scan_density(self) -> None:
-        # Duplicating every scan position doubles both the amplitude-residual
+        # Duplicating every probe position doubles both the amplitude-residual
         # splat and the measured-amplitude splat at every covered pixel, so
         # their ratio — the real-space R_F map — is unchanged. This is the
         # scan-density invariance the normalization is designed to provide.
@@ -1663,4 +1725,97 @@ class TestComputeReconstructionResiduals:
             baseline_result.reciprocal_space_error_map,
             atol=1e-10,
             equal_nan=True,
+        )
+
+
+class TestPixelwiseMetrics:
+    def test_identical_images_agree_perfectly(self) -> None:
+        image = _band_limited_image((32, 32), seed=3, cutoff=0.2).real
+
+        metrics = compute_pixelwise_metrics(image, image)
+
+        assert metrics.root_mean_square_error == 0.0
+        assert metrics.mean_absolute_error == 0.0
+        assert metrics.peak_signal_to_noise_ratio_dB == numpy.inf
+        assert metrics.structural_similarity == pytest.approx(1.0)
+        assert metrics.normalized_mutual_information == pytest.approx(2.0)
+
+    def test_mask_restricts_the_scored_pixels(self) -> None:
+        reference = numpy.zeros((16, 16))
+        test = reference.copy()
+        test[:, 8:] = 1.0
+        mask = numpy.zeros((16, 16), dtype=bool)
+        mask[:, :8] = True
+
+        metrics = compute_pixelwise_metrics(reference, test, mask=mask, data_range=1.0)
+
+        assert metrics.root_mean_square_error == 0.0
+        assert metrics.mean_absolute_error == 0.0
+
+    @pytest.mark.parametrize('noise', [0.0, 0.01])
+    def test_constant_reference_leaves_range_metrics_undefined(self, noise: float) -> None:
+        reference = numpy.full((16, 16), 0.7)
+        test = reference + noise * numpy.random.default_rng(0).standard_normal(reference.shape)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            metrics = compute_pixelwise_metrics(reference, test)
+
+        assert metrics.root_mean_square_error == pytest.approx(
+            numpy.sqrt(numpy.mean(numpy.square(test - reference)))
+        )
+        assert numpy.isnan(metrics.peak_signal_to_noise_ratio_dB)
+        assert numpy.isnan(metrics.structural_similarity)
+        assert numpy.isnan(metrics.normalized_mutual_information)
+
+    def test_structural_similarity_is_nan_below_its_window(self) -> None:
+        image = numpy.arange(30.0).reshape(5, 6)
+
+        metrics = compute_pixelwise_metrics(image, image)
+
+        assert numpy.isnan(metrics.structural_similarity)
+
+    def test_empty_mask_raises(self) -> None:
+        image = numpy.ones((8, 8))
+
+        with pytest.raises(ValueError, match='empty'):
+            compute_pixelwise_metrics(image, image, mask=numpy.zeros((8, 8), dtype=bool))
+
+    def test_phase_wrap_is_not_an_error(self) -> None:
+        reference = numpy.full((16, 16), numpy.exp(1j * (PI - 1.0e-3)))
+        test = numpy.full((16, 16), numpy.exp(1j * (-PI + 1.0e-3)))
+
+        metrics = compute_phase_pixelwise_metrics(reference, test)
+
+        assert metrics.root_mean_square_error == pytest.approx(2.0e-3, rel=1e-6)
+        assert metrics.mean_absolute_error == pytest.approx(2.0e-3, rel=1e-6)
+
+
+class TestProductScoringRegion:
+    def test_dark_probe_yields_no_region(self) -> None:
+        product = _probe_product(numpy.zeros((1, _CMP_PROBE_PX, _CMP_PROBE_PX)))
+
+        with pytest.raises(ValueError):
+            compute_product_scoring_region(product, (_OBJ_HEIGHT_PX, _OBJ_WIDTH_PX))
+
+    def test_erosion_divisor_must_be_positive(self) -> None:
+        with pytest.raises(ValueError, match='erosion_divisor'):
+            compute_product_scoring_region(
+                _make_product(), (_OBJ_HEIGHT_PX, _OBJ_WIDTH_PX), erosion_divisor=0
+            )
+
+
+class TestProbeComparisonReferenceProbe:
+    def test_reference_probe_is_the_opr_mean(self) -> None:
+        rng = numpy.random.default_rng(8)
+        modes = _structured_modes(2)
+        array = numpy.stack([modes, 0.1 * _structured_modes(2, seed=9)])
+        weights = numpy.column_stack((1.0 + 0.1 * rng.standard_normal(4), rng.standard_normal(4)))
+        product = _probe_product(array, opr_weights=weights)
+
+        comparison = compute_probe_comparison(product, product)
+
+        numpy.testing.assert_allclose(
+            comparison.reference_probe.get_array(),
+            product.probes.get_mean_probe().get_array(),
         )

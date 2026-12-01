@@ -1,21 +1,24 @@
 """Which pty-chi algorithms exist, and what each one declares.
 
-An algorithm is the six ``*Options`` classes pty-chi subclasses per engine,
+An algorithm is the six ``*Options`` classes pty-chi subclasses for it,
 named together in a :class:`_Spec`. That is the whole of the per-algorithm
 difference: the options object a reconstructor declares is an instance of its
 own ``task_options_cls``, and the settings behind it are generated from what
-that object states. Adding an engine is one subclass plus one entry in
+that object states. Adding an algorithm is one subclass plus one entry in
 :data:`_ALGORITHM_CLASSES`.
 
 The module imports ``ptychi.api`` (for the Options dataclasses), which pulls
 torch in for type annotations only -- no CUDA runtime is acquired. That
-happens child-side when ``PtychographyTask`` is instantiated in :mod:`.task`.
+happens when ``PtychographyTask`` is instantiated in :mod:`.task`, inside
+:meth:`PtyChiReconstructor.reconstruct`.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any, ClassVar, Final
+from typing import ClassVar, Final
+import logging
 
 from ptychi.api import (
     AutodiffPtychographyOPRModeWeightsOptions,
@@ -62,16 +65,24 @@ from ptychi.api import (
 from ptychi.api.options.task import PtychographyTaskOptions
 from pydantic import BaseModel
 
-from ptychodus.api.reconstruct import ReconstructInput, SubprocessReconstructor
+from ptychodus.api.options import expect_options
+from ptychodus.api.reconstruct import ReconstructInput, ReconstructOutput, Reconstructor
 
 from .options import PtyChiOptions, apply_to_task, default_options
-from .task import align_task_options_with_product
+from .task import (
+    align_task_options_with_product,
+    dump_task_options_yaml,
+    reconstruct_with_ptychi,
+)
 
 __all__ = [
     'PtyChiAlgorithm',
+    'PtyChiReconstructor',
     'build_reconstructors',
     'task_options_classes',
 ]
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -88,7 +99,7 @@ class _Spec:
 
 
 class PtyChiAlgorithm:
-    """One pty-chi engine, identified by the options classes it is built from.
+    """One pty-chi algorithm, identified by the options classes it is built from.
 
     Carries no values. An options object arrives per call, already holding
     whatever the settings layer has in it, and the only thing left to do with
@@ -218,53 +229,61 @@ def task_options_classes() -> dict[str, type[PtychographyTaskOptions]]:
     return {cls.spec.display_name: cls.spec.task_options_cls for cls in _ALGORITHM_CLASSES}
 
 
-def _declared(options: BaseModel) -> PtyChiOptions:
-    """Narrow the options a call was given to what this backend declares.
+def _resolve_default_device(task_options: PtychographyTaskOptions) -> None:
+    """Keep the device the options name, unless they name a GPU and none is visible here.
 
-    Checked rather than asserted: the dispatching layer validates the type
-    against what ``get_default_options`` returns, so a mismatch here means
-    those two have drifted apart, and saying so beats an attribute error
-    several frames later.
+    Settled where the reconstruction runs, because that is the process whose
+    devices count. ptychodus restricts that process to the devices a run
+    selected, so a selection naming only the CPU leaves no GPU visible and the
+    options fall back to the CPU. An explicit CPU is never promoted to a GPU.
     """
-    if not isinstance(options, PtyChiOptions):
-        raise TypeError(f'Expected PtyChiOptions, got {type(options).__name__}.')
+    import torch
 
-    return options
+    from ptychi.api.enums import Devices
 
+    device = task_options.reconstructor_options.default_device
 
-def _wrap_as_subprocess_reconstructor(
-    algorithm: type[PtyChiAlgorithm],
-) -> SubprocessReconstructor:
-    task_options_cls = algorithm.spec.task_options_cls
+    if device != Devices.CPU:
+        visible = torch.cuda.is_available() or (
+            getattr(torch, 'xpu', None) is not None and torch.xpu.is_available()
+        )
 
-    def dump_options(parameters: ReconstructInput, options: BaseModel) -> dict[str, Any]:
-        """The two things the child reads, under the names the declaration gives them.
+        if not visible:
+            logger.info('No GPU is visible; falling back to the CPU.')
+            device = Devices.CPU
 
-        The task options stay the object pty-chi declares rather than becoming
-        a mapping of their own: they are a pydantic dataclass whose float
-        fields are defaulted with int literals, so a dump and a reparse would
-        hand pty-chi floats where it had ints. Nothing would be gained -- the
-        payload is pickled either way.
-        """
-        declared = _declared(options)
-        return {
-            # Every field that must agree with the product rather than with a
-            # setting is applied here, in one place, rather than being read
-            # off the product wherever it happens to be needed.
-            'task': align_task_options_with_product(apply_to_task(declared), parameters.product),
-            'num_sync_epochs': declared.num_sync_epochs,
-        }
-
-    def build_default_options() -> BaseModel:
-        return default_options(task_options_cls)
-
-    return SubprocessReconstructor(
-        name=algorithm.spec.display_name,
-        default_options=build_default_options,
-        dump_reconstruct_options=dump_options,
-    )
+    task_options.reconstructor_options.default_device = device
+    logger.info(f'Reconstructing on the {device.name}.')
 
 
-def build_reconstructors() -> list[SubprocessReconstructor]:
+class PtyChiReconstructor(Reconstructor):
+    """One pty-chi algorithm, holding nothing but the class that names it."""
+
+    def __init__(self, algorithm: type[PtyChiAlgorithm]) -> None:
+        super().__init__()
+        self._algorithm = algorithm
+
+    @property
+    def name(self) -> str:
+        return self._algorithm.spec.display_name
+
+    def get_default_options(self) -> BaseModel:
+        return default_options(self._algorithm.spec.task_options_cls)
+
+    def reconstruct(
+        self, input_: ReconstructInput, *, options: BaseModel
+    ) -> Iterator[ReconstructOutput]:
+        declared = expect_options(options, PtyChiOptions)
+        # Every field that must agree with the product rather than with a setting
+        # is applied here, in one place, rather than being read off the product
+        # wherever it happens to be needed.
+        task_options = align_task_options_with_product(apply_to_task(declared), input_.product)
+        _resolve_default_device(task_options)
+        task_options.check()
+        logger.info('Aligned pty-chi task options:\n%s', dump_task_options_yaml(task_options))
+        yield from reconstruct_with_ptychi(input_, task_options, declared.num_sync_epochs)
+
+
+def build_reconstructors() -> list[PtyChiReconstructor]:
     """One reconstructor per algorithm, in the order the GUI lists them."""
-    return [_wrap_as_subprocess_reconstructor(cls) for cls in _ALGORITHM_CLASSES]
+    return [PtyChiReconstructor(cls) for cls in _ALGORITHM_CLASSES]

@@ -1,6 +1,6 @@
 """Probe generation functions: geometric apertures, zone plates, KB mirrors, Zernike modes, Hermite-Gauss modes, and OPR ensembles.
 
-Also home to :class:`ProbeGenerator`, the interface a probe model is offered through. It
+Also home to :class:`ProbeGenerator`, the interface a probe generator is offered through. It
 sits beside the functions because it is how they are reached: a generator states what it
 accepts and turns one set of those values into a probe, and the functions below are what
 it turns them with.
@@ -18,7 +18,7 @@ import numpy
 import numpy.polynomial.legendre
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ..constants import TWO_PI, TWO_PI_J
+from ..constants import PI, TWO_PI, TWO_PI_J
 from ..typing import ComplexArrayType, RealArrayType
 from ..geometry import HermiteMode, ImageExtent, LegendreMode, PixelGeometry, ZernikeMode
 from ..moments import compute_intensity_moments
@@ -29,7 +29,6 @@ from ..probe import (
     ProbeGeometryProvider,
     ProbeTransverseCoordinates,
 )
-from ..product import reconcile_defocus_distance_m
 from ..propagate import (
     AngularSpectrumPropagator,
     FresnelTransformPropagator,
@@ -47,7 +46,7 @@ logger = logging.getLogger(__name__)
 
 
 class ProbeGenerator(ABC):
-    """A probe model, and the options it accepts.
+    """A probe generator, and the options it accepts.
 
     Stateless and configured per call: a generator holds no settings of its own, so it
     costs nothing to construct and two callers can drive the same one with different
@@ -97,22 +96,6 @@ class ProbeGenerator(ABC):
         geometry, which the geometry alone does not announce.
         """
         return False
-
-
-def resolve_defocus_distance_m(
-    geometry_provider: ProbeGeometryProvider,
-    defocus_distance_m: float,
-    *,
-    rel_tol: float = 1.0e-6,
-) -> float:
-    """How far past its focus a probe is sampled, deferring to the product.
-
-    See :func:`ptychodus.api.product.reconcile_defocus_distance_m`, which this applies
-    to the provider's focus-object distance and the probe's own *defocus_distance_m*.
-    """
-    return reconcile_defocus_distance_m(
-        geometry_provider.focus_object_distance_m, defocus_distance_m, rel_tol=rel_tol
-    )
 
 
 def rescale_probe_intensity(probe: Probe, new_intensity: float) -> Probe:
@@ -176,9 +159,9 @@ def apply_defocus_phase(
     The propagators here use ``exp(+ikz)``, so a probe sampled a signed distance *z*
     past its focus carries ``exp(+i pi (x^2 + y^2) / (lambda z))``: *z* > 0 lies
     downstream of the focus and the wave diverges, *z* < 0 lies upstream and it
-    converges. ``x`` and ``y`` are measured in meters from the pixel ``(N - 1) / 2``,
-    the center the amplitude generators use, so the curvature adds no tilt; each axis
-    keeps its own pixel size. The factor is a pure phase, so the power is unchanged,
+    converges. ``x`` and ``y`` are measured in meters from the beam axis, pixel
+    ``N // 2`` (:meth:`ProbeGeometry.get_transverse_coordinates`), the center every
+    generator uses, so the curvature adds no tilt; each axis keeps its own pixel size. The factor is a pure phase, so the power is unchanged,
     and *z* = 0 returns *probe* itself.
 
     Two sampling checks run over the pixels whose combined amplitude is at least
@@ -193,8 +176,9 @@ def apply_defocus_phase(
         return probe
 
     coords = _probe_geometry(probe).get_transverse_coordinates()
-    phase = numpy.pi * (numpy.square(coords.x_m) + numpy.square(coords.y_m))
-    phase /= photon_wavelength_m * defocus_distance_m
+    phase = _defocus_phase_rad(
+        coords, photon_wavelength_m=photon_wavelength_m, defocus_distance_m=defocus_distance_m
+    )
     array = probe.get_array()
     pixel_geometry = probe.get_pixel_geometry()
 
@@ -208,6 +192,65 @@ def apply_defocus_phase(
     )
 
     return Probe(array=array * numpy.exp(1j * phase), pixel_geometry=pixel_geometry)
+
+
+def remove_defocus_phase(
+    probe: Probe,
+    *,
+    photon_wavelength_m: float,
+    defocus_distance_m: float,
+) -> Probe:
+    """Divide the curvature of a beam sampled past its focus out of every incoherent mode.
+
+    The exact inverse of :func:`apply_defocus_phase`, about the same axis. It turns a
+    field sampled *defocus_distance_m* past an ideal focus into its Fresnel-scaled
+    equivalent: the field the equivalent parallel-beam geometry of a cone beam
+    propagates. The sampling checks are not run, since they judge a curvature being
+    applied, not one that cancels a curvature already present. Zero defocus returns
+    *probe* itself.
+    """
+    if defocus_distance_m == 0.0:
+        return probe
+
+    phase = _defocus_phase_rad(
+        _probe_geometry(probe).get_transverse_coordinates(),
+        photon_wavelength_m=photon_wavelength_m,
+        defocus_distance_m=defocus_distance_m,
+    )
+    return Probe(
+        array=probe.get_array() * numpy.exp(-1j * phase),
+        pixel_geometry=probe.get_pixel_geometry(),
+    )
+
+
+def to_reconstruction_frame(
+    probe: Probe,
+    *,
+    far_field: bool,
+    photon_wavelength_m: float,
+    defocus_distance_m: float,
+) -> Probe:
+    """Return a physical probe in the frame a reconstruction in this regime uses.
+
+    Far field reconstructs the probe as the optic forms it, curvature and all. Near
+    field reconstructs in the equivalent parallel-beam geometry of the cone beam, whose
+    magnification already accounts for the spherical wave of the focus, so
+    :func:`remove_defocus_phase` divides it out.
+    """
+    if far_field:
+        return probe
+
+    return remove_defocus_phase(
+        probe, photon_wavelength_m=photon_wavelength_m, defocus_distance_m=defocus_distance_m
+    )
+
+
+def _defocus_phase_rad(
+    coords: ProbeTransverseCoordinates, *, photon_wavelength_m: float, defocus_distance_m: float
+) -> RealArrayType:
+    """The phase ``pi (x^2 + y^2) / (lambda z)`` of a beam sampled *z* past its focus."""
+    phase = PI * (numpy.square(coords.x_m) + numpy.square(coords.y_m))
+    return phase / (photon_wavelength_m * defocus_distance_m)
 
 
 def _warn_about_defocus_sampling(
@@ -360,9 +403,10 @@ def generate_average_pattern_probe(
     beam at its waist, so the defocus is how far past the focus the object sits.
 
     Raises ValueError if the diffraction-pattern shape is inconsistent with *geometry*,
-    if the detector distance is zero, if a near-field mean has no detector pitch, or --
-    far field with a detector pitch -- if the implied sample-plane pixel size disagrees
-    with *geometry*.
+    if the detector distance is zero, if the corrected mean holds no signal -- a crop
+    that misses the beam, say -- if a near-field mean has no detector pitch, or -- far
+    field with a detector pitch -- if the implied sample-plane pixel size disagrees with
+    *geometry*.
     """
     if detector_distance_m == 0.0:
         raise ValueError(
@@ -386,6 +430,12 @@ def generate_average_pattern_probe(
             bad_pixels=usable_bad_pixels,
             mad_threshold=bright_field_mad_threshold,
             keep_filtered=False,
+        )
+
+    if not numpy.any(detector_intensity > 0.0):
+        raise ValueError(
+            'The mean diffraction pattern holds no signal once corrected; the probe would '
+            'be zero. Check that the detector crop contains the beam.'
         )
 
     height_px, width_px = detector_intensity.shape[-2:]
@@ -522,7 +572,13 @@ def generate_fresnel_zone_plate_probe(
     photon_wavelength_m: float,
     defocus_distance_m: float,
 ) -> Probe:
-    """Simulate the probe formed by a Fresnel zone plate propagated to a given defocus distance."""
+    """Simulate the probe formed by a Fresnel zone plate propagated to a given defocus distance.
+
+    The zone plate's axis, and so the focus, lies on pixel ``N // 2`` of the probe grid, the
+    origin of the Fresnel transform. The transform returns exact point samples of the
+    field, so :func:`remove_defocus_phase` maps it to the equivalent parallel-beam frame
+    exactly, even where the curvature would alias on the probe grid.
+    """
     focal_length_m = zone_plate.get_focal_length_m(photon_wavelength_m)
     propagation_distance_m = focal_length_m + defocus_distance_m
 
@@ -594,7 +650,7 @@ class KirkpatrickBaezMirror(BaseModel):
 
     acceptance_length_m: float = Field(gt=0.0)
     """Illuminated length along the mirror surface."""
-    grazing_angle_rad: float = Field(gt=0.0, lt=0.5 * numpy.pi)
+    grazing_angle_rad: float = Field(gt=0.0, lt=0.5 * PI)
     """Angle between the incident beam and the mirror surface.
 
     Bounded below normal incidence, which keeps ``sin(theta)`` positive so the projected
@@ -690,10 +746,10 @@ class KirkpatrickBaezMirrorPreset(BaseModel):
     model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
 
     horizontal_acceptance_length_m: float = Field(gt=0.0)
-    horizontal_grazing_angle_rad: float = Field(gt=0.0, lt=0.5 * numpy.pi)
+    horizontal_grazing_angle_rad: float = Field(gt=0.0, lt=0.5 * PI)
     horizontal_focus_distance_m: float = Field(gt=0.0)
     vertical_acceptance_length_m: float = Field(gt=0.0)
-    vertical_grazing_angle_rad: float = Field(gt=0.0, lt=0.5 * numpy.pi)
+    vertical_grazing_angle_rad: float = Field(gt=0.0, lt=0.5 * PI)
     vertical_focus_distance_m: float = Field(gt=0.0)
 
 
@@ -826,6 +882,12 @@ def generate_kb_mirror_probe(
     pupil footprint while a coarser one undersamples the focus -- and both scale with the
     array size, so a grid too small satisfies neither. Only logging depends on them.
 
+    The pupil's axis, and so the focus, lies on pixel ``N // 2``, as for
+    :func:`generate_fresnel_zone_plate_probe`. In the equivalent parallel-beam frame
+    (:func:`remove_defocus_phase` at *defocus_distance_m*) the phase *astigmatism_m* adds
+    about that one sphere stays in the probe, since one magnification describes the
+    equivalent geometry.
+
     Raises ValueError when the propagation distance vanishes, when either focus plane
     coincides with the pupil, or when a projected aperture does not fit inside the pupil
     window the conjugate grid provides.
@@ -921,7 +983,7 @@ def generate_kb_mirror_probe(
         )
 
     phase = (
-        -numpy.pi
+        -PI
         / photon_wavelength_m
         * (
             numpy.square(XX_PUPIL) / focus_distance_x_m
@@ -1037,7 +1099,7 @@ def _hermite_gauss_norm(order: int, beam_waist_m: float) -> float:
     ``(2 / pi)**(1/4) / sqrt(2**order * order! * w)``, evaluated through ``lgamma`` so a
     high order does not overflow the factorial before the square root brings it back.
     """
-    log_norm = 0.25 * math.log(2.0 / math.pi) - 0.5 * (
+    log_norm = 0.25 * math.log(2.0 / PI) - 0.5 * (
         order * math.log(2.0) + math.lgamma(order + 1) + math.log(beam_waist_m)
     )
     return math.exp(log_norm)
@@ -1093,7 +1155,7 @@ def generate_hermite_gauss_probe(
 def _random_phase_shift_axis(rng: numpy.random.Generator, size: int) -> ComplexArrayType:
     a = rng.uniform() - 0.5
     b = (size - 1 - 2 * numpy.arange(size)) / size
-    return numpy.exp(1j * numpy.pi * a * b)
+    return numpy.exp(1j * PI * a * b)
 
 
 def _gram_schmidt(rows: ComplexArrayType, *, dependence_floor: float) -> ComplexArrayType:

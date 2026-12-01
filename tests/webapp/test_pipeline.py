@@ -3,24 +3,21 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 from ptychodus.webapp.db.models import Diffraction, Product
-from ptychodus.webapp.storage.layout import StoreLayout
+from ptychodus.api.storage import StorageLayout
 from sqlalchemy.ext.asyncio import AsyncSession
 from uuid import UUID
 
 import json
 
-import pytest
 
+from ptychodus.api.processing import RunState, create_run_record
 from ptychodus.webapp.db import repositories as repo
 from ptychodus.webapp.db.base import IngestState
 from ptychodus.webapp.ingest.pipeline import delete_manifest, ingest_manifest
 
 
-pytestmark = pytest.mark.asyncio
-
-
 async def test_ingest_diffraction_valid(
-    db_session: AsyncSession, layout: StoreLayout, seed_diffraction: Callable[..., UUID]
+    db_session: AsyncSession, layout: StorageLayout, seed_diffraction: Callable[..., UUID]
 ):
     uuid = seed_diffraction()
     manifest_path = layout.manifest_path('diffraction', uuid)
@@ -38,7 +35,7 @@ async def test_ingest_diffraction_valid(
 
 
 async def test_ingest_diffraction_missing_h5(
-    db_session: AsyncSession, layout: StoreLayout, seed_diffraction: Callable[..., UUID]
+    db_session: AsyncSession, layout: StorageLayout, seed_diffraction: Callable[..., UUID]
 ):
     uuid = seed_diffraction(write_h5=False)
     await ingest_manifest(db_session, layout, layout.manifest_path('diffraction', uuid))
@@ -49,7 +46,7 @@ async def test_ingest_diffraction_missing_h5(
 
 
 async def test_ingest_bad_json(
-    db_session: AsyncSession, layout: StoreLayout, tmp_storage_root: Path
+    db_session: AsyncSession, layout: StorageLayout, tmp_storage_root: Path
 ):
     from uuid import uuid4
 
@@ -68,7 +65,7 @@ async def test_ingest_bad_json(
 
 async def test_derived_from_creates_edge(
     db_session: AsyncSession,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
     seed_product: Callable[..., UUID],
 ):
@@ -90,7 +87,7 @@ async def test_derived_from_creates_edge(
 
 async def test_orphan_then_resolves(
     db_session: AsyncSession,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
     seed_product: Callable[..., UUID],
 ):
@@ -118,7 +115,7 @@ async def test_orphan_then_resolves(
 
 async def test_delete_manifest_removes_row_and_propagates(
     db_session: AsyncSession,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
     seed_product: Callable[..., UUID],
 ):
@@ -139,7 +136,7 @@ async def test_delete_manifest_removes_row_and_propagates(
 
 async def test_multi_parent_edges(
     db_session: AsyncSession,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
     seed_product: Callable[..., UUID],
 ):
@@ -163,7 +160,7 @@ async def test_multi_parent_edges(
 
 async def test_rewrite_manifest_shrinks_edges(
     db_session: AsyncSession,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
     seed_product: Callable[..., UUID],
 ):
@@ -203,3 +200,56 @@ async def test_rewrite_manifest_shrinks_edges(
     edges = await repo.outgoing_edges(db_session, p_uuid)
     assert len(edges) == 1
     assert edges[0].target_uuid == d1
+
+
+async def test_a_running_product_without_data_awaits_it(
+    db_session: AsyncSession, layout: StorageLayout, seed_product: Callable[..., UUID]
+):
+    run = create_run_record(RunState.RUNNING, command='ptychodus-reconstruct')
+    # The parent is never ingested, which would make a valid row an orphan.
+    uuid = seed_product(
+        data_file=None,
+        run=run,
+        derived_from=[{'kind': 'diffraction', 'uuid': '00000000-0000-0000-0000-000000000001'}],
+    )
+    await ingest_manifest(db_session, layout, layout.manifest_path('product', uuid))
+    await db_session.commit()
+
+    row = await repo.get_row(db_session, Product, uuid)
+    assert row is not None
+    assert row.ingest_state == IngestState.AWAITING_DATA
+    assert row.error_message is None
+    assert row.object_height_px is None
+    assert row.run_state == 'running'
+    assert row.run_command == 'ptychodus-reconstruct'
+
+
+async def test_a_running_product_ingests_its_newest_checkpoint(
+    db_session: AsyncSession, layout: StorageLayout, seed_product: Callable[..., UUID]
+):
+    run = create_run_record(
+        RunState.RUNNING, command='ptychodus-reconstruct', progress=20, progress_goal=100
+    )
+    uuid = seed_product(data_file='product.000020.h5', run=run)
+    await ingest_manifest(db_session, layout, layout.manifest_path('product', uuid))
+    await db_session.commit()
+
+    row = await repo.get_row(db_session, Product, uuid)
+    assert row is not None
+    assert row.ingest_state == IngestState.VALID
+    assert row.object_height_px == 16
+    assert (row.run_state, row.run_progress, row.run_progress_goal) == ('running', 20, 100)
+    assert row.run_updated_at is not None
+
+
+async def test_imported_data_has_no_run(
+    db_session: AsyncSession, layout: StorageLayout, seed_product: Callable[..., UUID]
+):
+    uuid = seed_product()
+    await ingest_manifest(db_session, layout, layout.manifest_path('product', uuid))
+    await db_session.commit()
+
+    row = await repo.get_row(db_session, Product, uuid)
+    assert row is not None
+    assert row.run_state is None
+    assert row.run_command is None

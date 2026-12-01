@@ -109,8 +109,12 @@ def _make_product(
 
 
 def _center_pos(index: int = 0) -> ProbePosition:
-    """Probe at the object center, which maps to an exact integer object pixel (dx=dy=0)."""
-    return ProbePosition(index=index, x_m=0.0, y_m=0.0)
+    """Probe axis on an exact integer object pixel (dx=dy=0).
+
+    The even object's center sits between its two middle pixels, and the even probe's
+    axis on pixel N // 2, so half a pixel past the center puts the axis on a pixel.
+    """
+    return ProbePosition(index=index, x_m=0.5 * _PIXEL_SIZE_M, y_m=0.5 * _PIXEL_SIZE_M)
 
 
 def _far_field_intensity(probe_mode: numpy.ndarray, product: Product) -> numpy.ndarray:
@@ -176,7 +180,7 @@ class TestOutputProperties:
 
         The end-to-end statement of the scaling convention: a field array holds photons
         per pixel, so ``sum|P|^2`` is the photon count, propagation to the detector
-        leaves it alone, and the pattern totals the estimator reads back recover what
+        leaves it alone, and the detector sums the estimator reads back recover what
         went in. Parameterized over both regimes because they take different
         propagators, and only the far-field one changes pitch.
         """
@@ -193,7 +197,7 @@ class TestOutputProperties:
         result = generate_diffraction_data(product)
 
         assert result.get_patterns()[0].sum() == pytest.approx(photon_count, rel=1e-9)
-        assert result.get_total_counts().max() == pytest.approx(photon_count, rel=1e-6)
+        assert result.get_detector_sums().max() == pytest.approx(photon_count, rel=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -351,7 +355,7 @@ class TestMultislice:
 
 class TestMultiPositionWithoutOpr:
     def test_all_positions_populated_without_opr_weights(self) -> None:
-        """With multiple scan positions and no OPR weights, every output pattern
+        """With multiple probe positions and no OPR weights, every output pattern
         must be populated — not just the first."""
         rng = numpy.random.default_rng(40)
         probe = _random_probe(rng)
@@ -547,4 +551,6 @@ class TestDetectorMaps:
             ]
         )
 
-        numpy.testing.assert_allclose(draws.mean(axis=0).mean(), expected.mean(), rtol=0.02)
+        # Poisson: the grand mean of 200 patterns of 256 pixels at about 52 counts has relative
+        # standard error 1 / sqrt(52 * 200 * 256) = 6e-4, so the bound is about four of them.
+        numpy.testing.assert_allclose(draws.mean(axis=0).mean(), expected.mean(), rtol=2.5e-3)

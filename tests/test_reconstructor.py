@@ -9,8 +9,11 @@ import numpy
 import numpy.testing
 import pytest
 
+from collections.abc import Iterator
+
+from pydantic import BaseModel
+
 from ptychodus.api.geometry import PixelGeometry
-from typing import cast
 
 from ptychodus.api.object import Object, ObjectCenter
 from ptychodus.api.probe import ProbeEnsemble
@@ -19,17 +22,16 @@ from ptychodus.api.product import Product, ProductMetadata
 from ptychodus.api.assemble import AssembledDiffractionData
 from ptychodus.api.metrics import estimate_reconstruction_ambiguities
 from ptychodus.api.reconstruct import (
-    NoOptions,
-    NullReconstructor,
     PositionIndexFilter,
     ReconstructInput,
+    ReconstructOutput,
     ReconstructionAmbiguities,
     Reconstructor,
     ReconstructorLibrary,
-    TrainableReconstructor,
     prepare_reconstruct_input,
     warn_if_propagation_regime_disagrees,
 )
+from ptychodus.api.constants import PI, TWO_PI
 
 
 PIXEL_M = 1.0e-9  # 1 nm per pixel for both probe and object
@@ -102,7 +104,7 @@ def _make_product(num_layers: int = 1) -> Product:
 
 
 def _exit_waves(product: Product) -> list[numpy.ndarray]:
-    """probe(r_local) * object(r_local + r_pos) at every scan position.
+    """probe(r_local) * object(r_local + r_pos) at every probe position.
 
     The probe coordinate frame and the object coordinate frame both use the
     geometric center of their respective arrays as the origin (matching the
@@ -292,7 +294,7 @@ class TestStandardizeProductMultiLayer:
 
 
 class TestStandardizeProductExitWavePreservation:
-    """The contract: diffraction-pattern intensities are preserved at every scan position."""
+    """The contract: diffraction-pattern intensities are preserved at every probe position."""
 
     def test_exit_wave_magnitudes_match_with_non_zero_ramp(self) -> None:
         product = _make_product()
@@ -390,6 +392,34 @@ def _replace_object(product: Product, new_object: Object) -> Product:
     )
 
 
+def _projected_object(obj: Object) -> Object:
+    """A single-layer object holding *obj*'s projection."""
+    return Object(
+        array=obj.get_layers_flattened()[numpy.newaxis, ...].copy(),
+        pixel_geometry=obj.get_pixel_geometry().copy(),
+        center=obj.get_center().copy(),
+        layer_spacing_m=[],
+    )
+
+
+def _assert_ambiguities_close(
+    actual: ReconstructionAmbiguities,
+    expected: ReconstructionAmbiguities,
+    *,
+    ramp_atol: float = 1.0e-6,
+) -> None:
+    numpy.testing.assert_allclose(
+        actual.object_scale_factor, expected.object_scale_factor, rtol=1.0e-10
+    )
+    numpy.testing.assert_allclose(actual.phase_offset_rad, expected.phase_offset_rad, atol=1.0e-10)
+    numpy.testing.assert_allclose(
+        actual.phase_ramp_x_rad_per_m, expected.phase_ramp_x_rad_per_m, atol=ramp_atol
+    )
+    numpy.testing.assert_allclose(
+        actual.phase_ramp_y_rad_per_m, expected.phase_ramp_y_rad_per_m, atol=ramp_atol
+    )
+
+
 class TestEstimateSingleProduct:
     """Single-product estimator: recover (phi, k_x, k_y); scale fixed at 1.0."""
 
@@ -469,19 +499,13 @@ class TestEstimateSingleProduct:
             atol=1.0e-12,
         )
 
-    def test_multilayer_object_uses_only_layer_zero(self) -> None:
+    def test_multilayer_object_fits_the_projection(self) -> None:
         product = _make_product(num_layers=3)
-        single_layer_obj = Object(
-            array=product.object_.get_array()[0:1].copy(),
-            pixel_geometry=product.object_.get_pixel_geometry().copy(),
-            center=product.object_.get_center().copy(),
-            layer_spacing_m=[],
-        )
-        single_layer_product = _replace_object(product, single_layer_obj)
+        projected_product = _replace_object(product, _projected_object(product.object_))
 
         multi_estimate = estimate_reconstruction_ambiguities(product)
-        single_estimate = estimate_reconstruction_ambiguities(single_layer_product)
-        assert multi_estimate == single_estimate
+        projected_estimate = estimate_reconstruction_ambiguities(projected_product)
+        _assert_ambiguities_close(multi_estimate, projected_estimate)
 
     def test_all_ones_weights_match_no_weights(self) -> None:
         product = _make_product()
@@ -630,7 +654,7 @@ class TestEstimateRelative:
         numpy.testing.assert_allclose(estimate.object_scale_factor, 1.5, rtol=1.0e-10)
         # phi should be equivalent to pi modulo 2*pi. Reduce to [-pi, pi] via
         # phi mod 2pi - pi, then compare to 0.
-        wrapped = estimate.phase_offset_rad % (2.0 * numpy.pi) - numpy.pi
+        wrapped = estimate.phase_offset_rad % TWO_PI - PI
         assert abs(wrapped) < 1.0e-10
 
     def test_all_ones_weights_match_no_weights(self) -> None:
@@ -649,7 +673,7 @@ class TestEstimateRelative:
 
         assert without == with_ones
 
-    def test_layer_zero_only_on_multilayer_objects(self) -> None:
+    def test_multilayer_objects_fit_the_projections(self) -> None:
         clean = _make_product(num_layers=3)
         applied = ReconstructionAmbiguities(
             object_scale_factor=1.5,
@@ -659,20 +683,44 @@ class TestEstimateRelative:
         )
         target = self._perturbed_product(clean, applied)
 
-        def first_layer_product(p: Product) -> Product:
-            new_obj = Object(
-                array=p.object_.get_array()[0:1].copy(),
-                pixel_geometry=p.object_.get_pixel_geometry().copy(),
-                center=p.object_.get_center().copy(),
-                layer_spacing_m=[],
-            )
-            return _replace_object(p, new_obj)
-
         multi_estimate = estimate_reconstruction_ambiguities(target, reference=clean)
-        single_estimate = estimate_reconstruction_ambiguities(
-            first_layer_product(target), reference=first_layer_product(clean)
+        projected_estimate = estimate_reconstruction_ambiguities(
+            _replace_object(target, _projected_object(target.object_)),
+            reference=_replace_object(clean, _projected_object(clean.object_)),
         )
-        assert multi_estimate == single_estimate
+        _assert_ambiguities_close(multi_estimate, projected_estimate)
+
+    def test_recovers_ambiguities_placed_in_a_later_layer(self) -> None:
+        clean = _make_product(num_layers=3)
+        applied = ReconstructionAmbiguities(
+            object_scale_factor=1.5,
+            phase_offset_rad=0.2,
+            phase_ramp_x_rad_per_m=5.0e6,
+            phase_ramp_y_rad_per_m=-3.0e6,
+        )
+        coords = clean.object_.get_geometry().get_transverse_coordinates()
+        factor = applied.object_scale_factor * numpy.exp(
+            1j
+            * (
+                applied.phase_offset_rad
+                + applied.phase_ramp_x_rad_per_m * coords.x_m
+                + applied.phase_ramp_y_rad_per_m * coords.y_m
+            )
+        )
+        array = clean.object_.get_array().copy()
+        array[1] *= factor
+        target = _replace_object(
+            clean,
+            Object(
+                array=array,
+                pixel_geometry=clean.object_.get_pixel_geometry().copy(),
+                center=clean.object_.get_center().copy(),
+                layer_spacing_m=list(clean.object_.layer_spacing_m),
+            ),
+        )
+
+        estimate = estimate_reconstruction_ambiguities(target, reference=clean)
+        _assert_ambiguities_close(estimate, applied, ramp_atol=1.0e-3)
 
     def test_shape_mismatch_raises(self) -> None:
         product_a = _make_product()
@@ -1212,22 +1260,6 @@ class TestPrepareReconstructInputOPRWeights:
         )
 
 
-class TestNullReconstructor:
-    """NullReconstructor must remain instantiable as new abstract methods are added."""
-
-    def test_instantiable(self) -> None:
-        # Will raise TypeError if any abstract method on Reconstructor lacks a stub.
-        NullReconstructor('null')
-
-    def test_it_reconstructs_nothing(self) -> None:
-        null = NullReconstructor('null')
-        assert list(null.reconstruct(cast(ReconstructInput, None), options=NoOptions())) == []
-
-    def test_it_is_not_trainable(self) -> None:
-        """What a bare install selects, so a Train button must not appear for it."""
-        assert not isinstance(NullReconstructor('null'), TrainableReconstructor)
-
-
 # ---------------------------------------------------------------------------
 # warn_if_propagation_regime_disagrees
 # ---------------------------------------------------------------------------
@@ -1346,23 +1378,40 @@ class TestWarnIfPropagationRegimeDisagrees:
         assert caplog.records == []
 
 
+class _EmptyOptions(BaseModel):
+    """Options declaring no fields, for a reconstructor with nothing to configure."""
+
+
 def _library(
     requires: tuple[str, ...] = (), build: BaseException | None = None
 ) -> ReconstructorLibrary:
     """A library that either offers one reconstructor or fails to build."""
+
+    class _Plain(Reconstructor):
+        @property
+        def name(self) -> str:
+            return 'algo'
+
+        def get_default_options(self) -> BaseModel:
+            return _EmptyOptions()
+
+        def reconstruct(
+            self, input_: ReconstructInput, *, options: BaseModel
+        ) -> Iterator[ReconstructOutput]:
+            yield from ()
 
     class _Library(ReconstructorLibrary):
         def _build(self) -> list[Reconstructor]:
             if build is not None:
                 raise build
 
-            return [NullReconstructor('algo')]
+            return [_Plain()]
 
-    return _Library('backend_under_test', 'backend-under-test', requires=requires)
+    return _Library('library_under_test', 'library-under-test', requires=requires)
 
 
 class TestWhatALibrarySaysAboutItself:
-    """A backend's absence is a choice; a backend that cannot import is a fault.
+    """A library's absence is a choice; a library that cannot import is a fault.
 
     Locating a module does not execute it, so the two outcomes are discovered at
     different moments and only the second carries a traceback. They used to be
@@ -1371,38 +1420,38 @@ class TestWhatALibrarySaysAboutItself:
     asked for -- and invisible wherever the threshold is above INFO.
     """
 
-    def test_an_absent_backend_is_reported_once_at_info(
+    def test_an_absent_library_is_reported_once_at_info(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         library = _library(('a_module_that_does_not_exist',))
 
-        with caplog.at_level(logging.INFO, logger='backend_under_test'):
+        with caplog.at_level(logging.INFO, logger='library_under_test'):
             assert list(library) == []
 
         (record,) = caplog.records
         assert record.levelname == 'INFO'
-        assert record.getMessage() == 'backend-under-test not found.'
+        assert record.getMessage() == 'library-under-test not found.'
         assert record.exc_info is None
 
-    def test_a_backend_that_cannot_import_warns_and_says_so(
+    def test_a_library_that_cannot_import_warns_and_says_so(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         library = _library((), build=ImportError('no module named thing'))
 
-        with caplog.at_level(logging.INFO, logger='backend_under_test'):
+        with caplog.at_level(logging.INFO, logger='library_under_test'):
             assert list(library) == []
 
         (record,) = caplog.records
         assert record.levelname == 'WARNING'
         assert 'installed but failed to import' in record.getMessage()
-        assert 'backend-under-test' in record.getMessage()
+        assert 'library-under-test' in record.getMessage()
 
     def test_and_carries_the_traceback_naming_what_broke(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         library = _library((), build=ImportError('no module named thing'))
 
-        with caplog.at_level(logging.INFO, logger='backend_under_test'):
+        with caplog.at_level(logging.INFO, logger='library_under_test'):
             list(library)
 
         (record,) = caplog.records
@@ -1413,7 +1462,7 @@ class TestWhatALibrarySaysAboutItself:
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         """Whichever happened has to be readable from the message alone."""
-        with caplog.at_level(logging.INFO, logger='backend_under_test'):
+        with caplog.at_level(logging.INFO, logger='library_under_test'):
             list(_library(('a_module_that_does_not_exist',)))
             absent = caplog.records[-1].getMessage()
             list(_library((), build=ImportError('broken')))
@@ -1421,23 +1470,23 @@ class TestWhatALibrarySaysAboutItself:
 
         assert absent != broken
 
-    def test_a_backend_that_builds_reports_its_version(
+    def test_a_library_that_builds_reports_its_version(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         library = _library(())
 
-        with caplog.at_level(logging.INFO, logger='backend_under_test'):
+        with caplog.at_level(logging.INFO, logger='library_under_test'):
             assert [r.name for r in library] == ['algo']
 
         (record,) = caplog.records
         assert record.levelname == 'INFO'
-        assert record.getMessage().startswith('backend-under-test ')
+        assert record.getMessage().startswith('library-under-test ')
 
     def test_the_outcome_is_settled_once(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Iterating is not reprobing; a broken backend must not warn per panel."""
+        """Iterating is not reprobing; a broken library must not warn per panel."""
         library = _library((), build=ImportError('broken'))
 
-        with caplog.at_level(logging.INFO, logger='backend_under_test'):
+        with caplog.at_level(logging.INFO, logger='library_under_test'):
             list(library)
             list(library)
 

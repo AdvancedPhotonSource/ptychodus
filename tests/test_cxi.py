@@ -7,6 +7,7 @@ so each test states exactly which fields a file holds.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 import re
 
@@ -14,6 +15,7 @@ import h5py
 import numpy
 import pytest
 
+from ptychodus.api.scattering.geometry import ScatteringGeometry
 from ptychodus.api.assemble import assemble_dataset
 from ptychodus.api.constants import energy_eV_to_J, energy_eV_to_wavelength_m
 from ptychodus.api.diffraction import (
@@ -78,6 +80,9 @@ def _diffraction_dataset(
         tomography_angle_deg=12.5,
         tilt_angle_deg=-3.0,
         polarization=Polarization.LEFT_CIRCULAR,
+        scattering_geometry=ScatteringGeometry(
+            two_theta_deg=47.35, detector_gamma_deg=-0.27, incidence_angle_deg=24.15
+        ),
     )
     bad_pixels = numpy.zeros((6, 8), dtype=bool)
     bad_pixels[1, 2] = True
@@ -119,6 +124,7 @@ def test_diffraction_round_trips_every_metadata_field(tmp_path: Path) -> None:
     assert metadata.tomography_angle_deg == pytest.approx(original.tomography_angle_deg)
     assert metadata.tilt_angle_deg == pytest.approx(original.tilt_angle_deg)
     assert metadata.polarization == original.polarization
+    assert metadata.scattering_geometry == original.scattering_geometry
     # The sample name identifies a product, not a detector readout, so the diffraction
     # writer does not record it; only the product writer does.
     assert metadata.sample_name is None
@@ -152,7 +158,7 @@ def test_every_variant_reads_back_the_whole_product(tmp_path: Path, variant: CXI
         with_opr=True,
         with_layer_spacing=True,
         with_losses=True,
-        with_position_photon_counts=True,
+        with_i0=True,
     )
     path = tmp_path / 'product.cxi'
 
@@ -368,6 +374,27 @@ def test_the_corner_position_follows_the_beam_center(tmp_path: Path) -> None:
         corner = h5_file['entry_1'][CXIFileKeys.DETECTOR_CORNER_POSITION][()]
 
     numpy.testing.assert_allclose(corner, [(3 + 0.5) * 55e-6, (2 + 0.5) * 75e-6, DISTANCE_M])
+
+
+def test_without_a_beam_center_the_corner_puts_the_beam_on_the_dc_pixel(tmp_path: Path) -> None:
+    """The 8 x 6 frame's DC pixel is (4, 3), the pixel a crop centers the beam on."""
+    dataset = _diffraction_dataset()
+    metadata = replace(dataset.get_metadata(), beam_center=None)
+    path = tmp_path / 'data.cxi'
+    save_cxi_diffraction(
+        path,
+        SimpleDiffractionDataset(
+            metadata,
+            DiffractionDatasetLayoutNode.create_root(),
+            list(dataset),
+            dataset.get_bad_pixels(),
+        ),
+    )
+
+    with h5py.File(path, 'r') as h5_file:
+        corner = h5_file['entry_1'][CXIFileKeys.DETECTOR_CORNER_POSITION][()]
+
+    numpy.testing.assert_allclose(corner, [(4 + 0.5) * 55e-6, (3 + 0.5) * 75e-6, DISTANCE_M])
 
 
 # ---------- foreign layouts ----------

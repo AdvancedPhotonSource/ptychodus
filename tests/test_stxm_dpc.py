@@ -31,7 +31,7 @@ from ptychodus.api.simulate.object import (
     STXMDPCSignals,
     compute_stxm_dpc_signals,
     generate_stxm_dpc_object,
-    interpolate_scan_values,
+    interpolate_position_values,
 )
 from ptychodus.api.simulate.probe import propagate_probe
 from ptychodus.model.settings import SettingsRegistry
@@ -261,17 +261,17 @@ def test_empty_beam_is_the_phase_reference(absorbing_scan: _Scan) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Amplitude and totals
+# Amplitude and detector sums
 # ---------------------------------------------------------------------------
 
 
 def test_amplitude_is_the_normalized_stxm_map(phase_scan: _Scan) -> None:
     signals = compute_stxm_dpc_signals(phase_scan.data)
-    totals = dict(zip(signals.indexes.tolist(), signals.total_counts.tolist()))
-    grids, scanned = interpolate_scan_values(
+    detector_sums = dict(zip(signals.indexes.tolist(), signals.detector_sums.tolist()))
+    grids, scanned = interpolate_position_values(
         _GEOMETRY,
         ProbePositionSequence(phase_scan.positions),
-        numpy.array([totals[position.index] for position in phase_scan.positions]),
+        numpy.array([detector_sums[position.index] for position in phase_scan.positions]),
     )
     intensity = grids[0]
     expected = numpy.sqrt(intensity / numpy.mean(intensity[scanned]))
@@ -285,10 +285,10 @@ def test_i0_removes_a_beam_decay(absorbing_scan: _Scan) -> None:
     data = absorbing_scan.data
     decay = numpy.linspace(1.0, 0.6, data.get_patterns().shape[0])
     decayed = _with(data, patterns=data.get_patterns() * decay[:, numpy.newaxis, numpy.newaxis])
-    i0_counts_by_index = {
+    i0_by_index = {
         int(index): 1.0e6 * float(scale) for index, scale in zip(data.get_indexes(), decay)
     }
-    signals = compute_stxm_dpc_signals(decayed, i0_counts_by_index=i0_counts_by_index)
+    signals = compute_stxm_dpc_signals(decayed, i0_by_index=i0_by_index)
 
     expected = numpy.abs(_recover(data, absorbing_scan.positions).get_array())
     actual = numpy.abs(_recover(decayed, absorbing_scan.positions, signals).get_array())
@@ -306,7 +306,7 @@ def test_an_opaque_position_stays_dark_with_a_finite_phase(phase_scan: _Scan) ->
     recovered = _recover(data, phase_scan.positions, signals)
 
     assert numpy.isnan(signals.center_of_mass_x_px[dark])
-    assert signals.total_counts[dark] == 0.0
+    assert signals.detector_sums[dark] == 0.0
     point = _GEOMETRY.map_coordinates_probe_to_object(phase_scan.positions[dark])
     row, column = round(point.y_px), round(point.x_px)
     amplitude = numpy.abs(recovered.get_array()[0])
@@ -347,7 +347,9 @@ def test_inpainted_bad_pixels_preserve_the_phase(phase_scan: _Scan) -> None:
 
     assert _phase_error_rad(phase, reference) < 0.005
     attenuation = numpy.std(phase[_INTERIOR]) / numpy.std(reference[_INTERIOR])
-    assert attenuation == pytest.approx(1.0, abs=0.02)
+    # Over draws of the dead pixels, inpainting attenuates the phase 0.62 % +- 0.14 %: the
+    # bound is that bias and four of its spread.
+    assert attenuation == pytest.approx(1.0, abs=0.012)
 
 
 def test_a_carried_background_does_not_move_the_centroids(phase_scan: _Scan) -> None:
@@ -364,7 +366,7 @@ def test_a_carried_background_does_not_move_the_centroids(phase_scan: _Scan) -> 
     numpy.testing.assert_allclose(
         actual.center_of_mass_y_px, expected.center_of_mass_y_px, atol=1e-9
     )
-    numpy.testing.assert_allclose(actual.total_counts, expected.total_counts, rtol=1e-9)
+    numpy.testing.assert_allclose(actual.detector_sums, expected.detector_sums, rtol=1e-9)
 
 
 def test_chunk_size_does_not_change_the_signals(phase_scan: _Scan) -> None:
@@ -373,7 +375,7 @@ def test_chunk_size_does_not_change_the_signals(phase_scan: _Scan) -> None:
 
     # Relaxed from byte equality: numpy's per-row sums over a stack are not bit-stable
     # in the number of rows, and differ in the last place.
-    numpy.testing.assert_allclose(actual.total_counts, expected.total_counts, rtol=1e-12)
+    numpy.testing.assert_allclose(actual.detector_sums, expected.detector_sums, rtol=1e-12)
     numpy.testing.assert_allclose(
         actual.center_of_mass_x_px, expected.center_of_mass_x_px, rtol=1e-12, atol=1e-12
     )
@@ -397,7 +399,7 @@ def test_signals_are_one_pass_of_the_accumulator(phase_scan: _Scan) -> None:
     expected = compute_stxm_dpc_signals(data)
 
     numpy.testing.assert_array_equal(moments.indexes, expected.indexes)
-    numpy.testing.assert_allclose(moments.total_counts, expected.total_counts, rtol=1e-12)
+    numpy.testing.assert_allclose(moments.detector_sums, expected.detector_sums, rtol=1e-12)
     numpy.testing.assert_allclose(
         moments.center_of_mass_x_px, expected.center_of_mass_x_px, rtol=1e-12, atol=1e-12
     )
@@ -428,7 +430,7 @@ def test_pairing_is_by_index_not_order(phase_scan: _Scan) -> None:
     out_of_range = replace(
         signals,
         indexes=numpy.append(signals.indexes, beyond + 10),
-        total_counts=numpy.append(signals.total_counts, 1.0),
+        detector_sums=numpy.append(signals.detector_sums, 1.0),
         center_of_mass_x_px=numpy.append(signals.center_of_mass_x_px, 5.0),
         center_of_mass_y_px=numpy.append(signals.center_of_mass_y_px, 5.0),
     )
@@ -573,7 +575,7 @@ class _StubProvider(ObjectGeometryProvider):
         return 1.0
 
     @property
-    def object_plane_propagation_distance_m(self) -> float:
+    def exit_wave_propagation_distance_m(self) -> float:
         return _DETECTOR_DISTANCE_M
 
     @property
@@ -640,15 +642,41 @@ def test_builder_passes_its_regularization_through(phase_scan: _Scan) -> None:
     assert not numpy.allclose(builder.build(provider, []).get_array(), default)
 
 
-def test_builder_rejects_near_field_before_the_signal_pass(phase_scan: _Scan) -> None:
+def test_near_field_builds_a_uniform_object_without_reading_the_data(
+    phase_scan: _Scan, caplog: pytest.LogCaptureFixture
+) -> None:
     provider = _StubProvider(phase_scan.positions, far_field=False, assembled_data=phase_scan.data)
     provider.get_assembled_data = MagicMock(return_value=phase_scan.data)  # type: ignore[method-assign]
     builder = _builder('stxm_dpc', _settings())
 
-    with pytest.raises(ValueError, match='far-field'):
-        builder.build(provider, [])
+    with caplog.at_level('WARNING'):
+        array = builder.build(provider, []).get_array()
 
+    assert 'needs far-field data' in caplog.text
+    # The builder's padding surrounds the generated canvas with zeros.
+    generated = array[array != 0]
+    numpy.testing.assert_allclose(generated, generated[0])
     provider.get_assembled_data.assert_not_called()
+
+
+def test_a_zero_probe_is_treated_as_none(
+    phase_scan: _Scan, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An average-pattern probe from a crop that misses the beam bounds nothing."""
+    provider = _StubProvider(phase_scan.positions, assembled_data=phase_scan.data)
+    builder = _builder('stxm_dpc', _settings())
+    unbound = builder.build(provider, []).get_array()
+    zero = Probe(
+        array=numpy.zeros_like(phase_scan.probe.get_array()),
+        pixel_geometry=phase_scan.probe.get_pixel_geometry(),
+    )
+    builder.bind_probe_supplier(lambda: _ensemble(zero))
+
+    with caplog.at_level(logging.WARNING):
+        built = builder.build(provider, []).get_array()
+
+    assert 'The probe is zero' in caplog.text
+    numpy.testing.assert_array_equal(built, unbound)
 
 
 def test_builder_waits_for_data_rather_than_failing(phase_scan: _Scan) -> None:
@@ -731,8 +759,8 @@ def test_a_probe_sets_the_support_but_not_the_values(phase_scan: _Scan) -> None:
     values = numpy.arange(len(positions), dtype=float)
     probes = _ensemble(phase_scan.probe)
 
-    linear, hull = interpolate_scan_values(_GEOMETRY, positions, values)
-    same, illuminated = interpolate_scan_values(_GEOMETRY, positions, values, probes=probes)
+    linear, hull = interpolate_position_values(_GEOMETRY, positions, values)
+    same, illuminated = interpolate_position_values(_GEOMETRY, positions, values, probes=probes)
 
     numpy.testing.assert_array_equal(same, linear)
     # The footprint reaches past the outermost positions, and not to the far corners.
@@ -740,12 +768,14 @@ def test_a_probe_sets_the_support_but_not_the_values(phase_scan: _Scan) -> None:
     assert not illuminated[0, 0] and not illuminated[-1, -1]
 
     with pytest.raises(ValueError, match='Support fraction'):
-        interpolate_scan_values(_GEOMETRY, positions, values, probes=probes, support_fraction=0.0)
+        interpolate_position_values(
+            _GEOMETRY, positions, values, probes=probes, support_fraction=0.0
+        )
 
 
 def test_the_incident_photon_count_gives_an_absolute_transmission(absorbing_scan: _Scan) -> None:
     signals = compute_stxm_dpc_signals(absorbing_scan.data)
-    incident = float(numpy.max(signals.total_counts))
+    incident = float(numpy.max(signals.detector_sums))
     relative = _recover(absorbing_scan.data, absorbing_scan.positions, signals=signals)
     absolute = _recover(
         absorbing_scan.data,
@@ -765,9 +795,7 @@ def test_the_incident_photon_count_gives_an_absolute_transmission(absorbing_scan
 
 def _with_position_i0(scan: _Scan, decay: numpy.ndarray) -> list[ProbePosition]:
     return [
-        ProbePosition(
-            index=position.index, x_m=position.x_m, y_m=position.y_m, probe_photon_count=float(m)
-        )
+        ProbePosition(index=position.index, x_m=position.x_m, y_m=position.y_m, i0=float(m))
         for position, m in zip(scan.positions, decay)
     ]
 
@@ -786,11 +814,29 @@ def test_the_positions_i0_corrects_the_builders_signals(absorbing_scan: _Scan) -
     )
 
     def spread(signals: STXMDPCSignals) -> float:
-        ratio = signals.total_counts / reference.total_counts
+        ratio = signals.detector_sums / reference.detector_sums
         return float(numpy.std(ratio / numpy.mean(ratio)))
 
     assert spread(uncorrected) > 0.05
     assert spread(corrected) < 1e-3
+
+
+class _MomentsOnlyProvider(_StubProvider):
+    """Serves the moments of its data but not the data, as a streamed scan does."""
+
+    def get_assembled_data(self) -> AssembledDiffractionData | None:
+        return None
+
+
+@pytest.mark.parametrize('name', ['stxm_dpc', 'paganin'])
+def test_the_builders_need_only_the_moments(name: str, phase_scan: _Scan) -> None:
+    builder = _builder(name, _settings())
+    with_data = _StubProvider(phase_scan.positions, assembled_data=phase_scan.data)
+    moments_only = _MomentsOnlyProvider(phase_scan.positions, assembled_data=phase_scan.data)
+
+    numpy.testing.assert_array_equal(
+        builder.build(moments_only, []).get_array(), builder.build(with_data, []).get_array()
+    )
 
 
 def test_the_builders_wait_for_the_moments(absorbing_scan: _Scan) -> None:
@@ -798,7 +844,7 @@ def test_the_builders_wait_for_the_moments(absorbing_scan: _Scan) -> None:
         compute_decay_corrected_signals(_StubProvider(absorbing_scan.positions))
 
 
-def test_paganin_builds_on_the_decay_corrected_totals(absorbing_scan: _Scan) -> None:
+def test_paganin_builds_on_the_decay_corrected_detector_sums(absorbing_scan: _Scan) -> None:
     data = absorbing_scan.data
     decay = numpy.linspace(1.0, 0.6, data.get_patterns().shape[0])
     decayed = _with(data, patterns=data.get_patterns() * decay[:, numpy.newaxis, numpy.newaxis])

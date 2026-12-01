@@ -1,21 +1,24 @@
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import MagicMock
 import math
 
 import numpy
 import pytest
 
-from ptychodus.api.affine import estimate_affine_transform, transform_product
+from ptychodus.api.affine import estimate_affine_transform, transform_probe_positions
 from ptychodus.api.affine import AffineTransform, AffineTransformComponents
 from ptychodus.api.object import Object, ObjectGeometry, compute_object_geometry
 from ptychodus.api.probe import ProbeGeometry, ProbeEnsemble
 from ptychodus.api.typing import ComplexArrayType, RealArrayType
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
-from ptychodus.api.product import Product, ProductMetadata
+from ptychodus.api.product import Product, ProductMetadata, transform_product
 from ptychodus.model.analysis.affine import AffineTransformEstimator
 from ptychodus.model.analysis.settings import AffineTransformEstimatorSettings
 from ptychodus.model.product import ProbePositionsRepository
+from ptychodus.model.product.repository import ProductRepository
+from ptychodus.model.settings import SettingsRegistry
+from ptychodus.api.constants import TWO_PI
 
 
 # ---------------------------------------------------------------------------
@@ -186,6 +189,75 @@ def test_coarse_pass_recovers_transform_from_clean_data() -> None:
     )
 
 
+def test_pair_fit_reports_per_point_residuals_and_inliers() -> None:
+    """The per-point arrays explain the fit: exact points sit at zero, an outlier is flagged."""
+    truth = AffineTransform(1.02, 0.01, 3e-6, -0.015, 0.99, -1e-6)
+    rng = numpy.random.default_rng(11)
+    measured = rng.uniform(-1e-4, 1e-4, size=(60, 2))
+    corrected = _transform_xy(truth, measured)
+    corrected[17] += (5e-6, -4e-6)
+
+    result = estimate_affine_transform(
+        [(_sequence_from_xy(measured), _sequence_from_xy(corrected))],
+        num_iterations=200,
+        inlier_threshold_m=1e-8,
+        min_inliers=20,
+        rng=numpy.random.default_rng(3),
+    )
+    pair = result.pairs[0]
+
+    numpy.testing.assert_array_equal(pair.indexes, numpy.arange(60))
+    numpy.testing.assert_allclose(pair.coordinates_xy_m, measured)
+    assert not pair.is_inlier[17]
+    assert numpy.count_nonzero(pair.is_inlier) == pair.num_inliers == 59
+    numpy.testing.assert_allclose(pair.residual_xy_m[pair.is_inlier], 0.0, atol=1e-12)
+    numpy.testing.assert_allclose(pair.residual_xy_m[17], (5e-6, -4e-6), rtol=1e-6)
+
+
+def test_pair_fit_averages_duplicate_indexes() -> None:
+    """Positions sharing a scan index are averaged before fitting, as the matcher pairs them."""
+    truth = AffineTransform(1.01, 0.0, 0.0, 0.0, 1.01, 0.0)
+    rng = numpy.random.default_rng(12)
+    measured = rng.uniform(-1e-4, 1e-4, size=(30, 2))
+    corrected = _transform_xy(truth, measured)
+    jitter = numpy.array([1e-7, -1e-7])
+    measured_points = [
+        ProbePosition(index=i, x_m=float(measured[i, 0]), y_m=float(measured[i, 1]))
+        for i in range(30)
+    ]
+    measured_points.append(
+        ProbePosition(index=0, x_m=float(measured[0, 0] + 2 * jitter[0]), y_m=float(measured[0, 1]))
+    )
+    measured_points[0] = ProbePosition(
+        index=0, x_m=float(measured[0, 0] - 2 * jitter[0]), y_m=float(measured[0, 1])
+    )
+
+    result = estimate_affine_transform(
+        [(ProbePositionSequence(measured_points), _sequence_from_xy(corrected))],
+        num_iterations=100,
+        inlier_threshold_m=1e-9,
+        min_inliers=10,
+        rng=numpy.random.default_rng(0),
+    )
+
+    assert result.pairs[0].num_points == 30
+    numpy.testing.assert_allclose(result.pairs[0].coordinates_xy_m[0], measured[0], atol=1e-18)
+
+
+def test_fit_is_deterministic_for_a_fixed_rng() -> None:
+    rng = numpy.random.default_rng(13)
+    measured = rng.uniform(-1e-4, 1e-4, size=(40, 2))
+    corrected = _transform_xy(AffineTransform(1.03, 0.0, 0.0, 0.0, 0.97, 0.0), measured)
+    corrected[::7] += 3e-6
+    pairs = [(_sequence_from_xy(measured), _sequence_from_xy(corrected))]
+
+    first = estimate_affine_transform(pairs, rng=numpy.random.default_rng(5))
+    second = estimate_affine_transform(pairs, rng=numpy.random.default_rng(5))
+
+    assert first == second
+    numpy.testing.assert_array_equal(first.pairs[0].is_inlier, second.pairs[0].is_inlier)
+
+
 @pytest.mark.parametrize('half_extent_m', [1.0e-4, 1.0e-5, 2.5e-6, 1.0e-7])
 def test_coarse_pass_is_scale_free(half_extent_m: float) -> None:
     """A clean scan fits whatever its physical size.
@@ -214,7 +286,7 @@ def test_coarse_pass_is_scale_free(half_extent_m: float) -> None:
 def test_coarse_pass_tolerates_collinear_subsets() -> None:
     """A raster grid is full of collinear triples and still fits every one of its points."""
     truth = AffineTransform.from_components(_CALIBRATION_COMPONENTS)
-    uncorrected = _grid_scan(10, 1.0e-6, (0.0, 0.0))
+    uncorrected = _grid_positions(10, 1.0e-6, (0.0, 0.0))
 
     result = estimate_affine_transform(
         [(uncorrected, _apply(uncorrected, truth))],
@@ -307,43 +379,98 @@ def test_affine_transform_probe_position_overload_preserves_index() -> None:
 
 
 # ---------------------------------------------------------------------------
+# transform_probe_positions: the affine map over a scan, optionally jittered
+# ---------------------------------------------------------------------------
+
+_SCAN = [
+    ProbePosition(index=3, x_m=4.0, y_m=6.0, i0=120.0),
+    ProbePosition(index=8, x_m=-1.0, y_m=2.0),
+]
+
+
+def test_transforming_a_scan_maps_each_position_and_keeps_its_index_and_i0() -> None:
+    transform = AffineTransform(2.0, 0.5, 1.0, -0.5, 3.0, -2.0)
+
+    transformed = list(transform_probe_positions(_SCAN, transform))
+
+    assert transformed == [
+        ProbePosition(index=3, x_m=12.0, y_m=14.0, i0=120.0),
+        ProbePosition(index=8, x_m=0.0, y_m=4.5),
+    ]
+
+
+def test_jitter_stays_within_its_radius_and_moves_every_position() -> None:
+    identity = AffineTransform(1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    scan = [ProbePosition(index=index, x_m=0.0, y_m=0.0, i0=1.0) for index in range(200)]
+
+    jittered = list(
+        transform_probe_positions(
+            scan, identity, rng=numpy.random.default_rng(3), jitter_radius_m=0.25
+        )
+    )
+    radius_m = numpy.hypot([p.x_m for p in jittered], [p.y_m for p in jittered])
+
+    assert [p.index for p in jittered] == list(range(200))
+    assert all(p.i0 == 1.0 for p in jittered)
+    assert numpy.all(radius_m <= 0.25)
+    assert numpy.all(radius_m > 0.0)
+    # Uniform over the disk, the median radius is R / sqrt(2) with standard error
+    # R / (2 sqrt(2 N)) = 0.0063 for N = 200, so the bound is about five of them.
+    assert numpy.median(radius_m) == pytest.approx(0.25 / numpy.sqrt(2.0), abs=0.03)
+
+
+def test_zero_jitter_is_the_plain_transform() -> None:
+    transform = AffineTransform(2.0, 0.5, 1.0, -0.5, 3.0, -2.0)
+
+    jittered = list(
+        transform_probe_positions(
+            _SCAN, transform, rng=numpy.random.default_rng(4), jitter_radius_m=0.0
+        )
+    )
+
+    assert jittered == list(transform_probe_positions(_SCAN, transform))
+
+
+# ---------------------------------------------------------------------------
 # AffineTransformEstimator: model-layer wrapper validation + delegation
 # ---------------------------------------------------------------------------
 
 
-def _make_repo(items: dict[int, ProbePositionSequence]) -> ProbePositionsRepository:
-    """Stub repository where repository[idx].get_probe_positions() returns the mapped sequence."""
-    repo = MagicMock()
+def _make_repo(*positions: ProbePositionSequence) -> ProbePositionsRepository:
+    """The real repository over stand-in products, product `i` holding `positions[i]`.
 
-    def get_item(idx: int) -> MagicMock:
-        item = MagicMock()
-        item.get_probe_positions.return_value = items[idx]
-        return item
+    Given none, every read raises, so a test proves the estimator refused before reading.
+    """
+    products = ProductRepository()
 
-    repo.__getitem__.side_effect = get_item
-    return cast(ProbePositionsRepository, repo)
+    for sequence in positions:
+        product = MagicMock()
+        product.get_probe_positions_item.return_value.get_probe_positions.return_value = sequence
+        products.insert_product(product)
+
+    return ProbePositionsRepository(products)
 
 
 def _make_settings(
     num_iterations: int, threshold: float, min_inliers: int
 ) -> AffineTransformEstimatorSettings:
-    settings = MagicMock()
-    settings.num_iterations.get_value.return_value = num_iterations
-    settings.inlier_threshold_m.get_value.return_value = threshold
-    settings.min_inliers.get_value.return_value = min_inliers
-    return cast(AffineTransformEstimatorSettings, settings)
+    settings = AffineTransformEstimatorSettings(SettingsRegistry())
+    settings.num_iterations.set_value(num_iterations)
+    settings.inlier_threshold_m.set_value(threshold)
+    settings.min_inliers.set_value(min_inliers)
+    return settings
 
 
 def test_estimator_delegates_to_api() -> None:
     """The wrapper resolves product indexes via the repository and delegates to the api function."""
     rng = numpy.random.default_rng(0)
-    truth = AffineTransform(1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    # Not the identity, which reading one product as both would also recover; no
+    # translation, which the shared linear transform does not carry.
+    truth = AffineTransform(1.1, 0.2, 0.0, -0.1, 0.9, 0.0)
     measured = rng.uniform(-1.0, 1.0, size=(30, 2))
     corrected = _transform_xy(truth, measured)
 
-    repo = _make_repo(
-        {0: _sequence_from_xy(measured), 1: _sequence_from_xy(corrected)},
-    )
+    repo = _make_repo(_sequence_from_xy(measured), _sequence_from_xy(corrected))
     settings = _make_settings(num_iterations=50, threshold=0.01, min_inliers=10)
     estimator = AffineTransformEstimator(
         rng=numpy.random.default_rng(1),
@@ -361,7 +488,7 @@ def test_estimator_rejects_mismatched_index_counts() -> None:
     estimator = AffineTransformEstimator(
         rng=numpy.random.default_rng(0),
         settings=_make_settings(num_iterations=10, threshold=0.1, min_inliers=3),
-        repository=_make_repo({}),
+        repository=_make_repo(),
     )
 
     with pytest.raises(ValueError, match='at the same offset'):
@@ -372,7 +499,7 @@ def test_estimator_rejects_duplicate_indexes() -> None:
     estimator = AffineTransformEstimator(
         rng=numpy.random.default_rng(0),
         settings=_make_settings(num_iterations=10, threshold=0.1, min_inliers=3),
-        repository=_make_repo({}),
+        repository=_make_repo(),
     )
 
     with pytest.raises(ValueError, match='duplicated measured'):
@@ -386,7 +513,7 @@ def test_estimator_rejects_overlapping_index_sets() -> None:
     estimator = AffineTransformEstimator(
         rng=numpy.random.default_rng(0),
         settings=_make_settings(num_iterations=10, threshold=0.1, min_inliers=3),
-        repository=_make_repo({}),
+        repository=_make_repo(),
     )
 
     with pytest.raises(ValueError, match='appears in corrected and measured'):
@@ -629,7 +756,7 @@ def test_decompose_rejects_reflection() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _grid_scan(
+def _grid_positions(
     n_side: int, step_m: float, origin: tuple[float, float], start_index: int = 0
 ) -> ProbePositionSequence:
     """Raster grid of ``n_side`` by ``n_side`` positions with consecutive scan indexes."""
@@ -681,7 +808,7 @@ def test_joint_fit_recovers_transform_from_one_pair() -> None:
     """A single noiseless pair pins down the shared linear part and its translation."""
     linear = AffineTransform.from_components(_CALIBRATION_COMPONENTS)
     full = replace(linear, a02=1.0e-8, a12=-2.0e-8)
-    uncorrected = _grid_scan(10, 1.0e-6, (0.0, 0.0))
+    uncorrected = _grid_positions(10, 1.0e-6, (0.0, 0.0))
 
     result = estimate_affine_transform([(uncorrected, _apply(uncorrected, full))])
 
@@ -712,7 +839,7 @@ def test_joint_fit_shares_linear_part_across_independent_origins() -> None:
     pairs = []
 
     for index, (origin, shift) in enumerate(zip(origins, shifts)):
-        uncorrected = _grid_scan(8, 1.0e-6, origin, start_index=1000 * index)
+        uncorrected = _grid_positions(8, 1.0e-6, origin, start_index=1000 * index)
         full = replace(linear, a02=shift[0], a12=shift[1])
         pairs.append((uncorrected, _apply(uncorrected, full)))
 
@@ -735,7 +862,7 @@ def test_joint_fit_shares_linear_part_across_independent_origins() -> None:
 def test_joint_fit_pairs_by_scan_index_not_array_order() -> None:
     """Shuffling the corrected sequence changes nothing, because matching is by scan index."""
     full = replace(AffineTransform.from_components(_CALIBRATION_COMPONENTS), a02=3.0e-9)
-    uncorrected = _grid_scan(6, 1.0e-6, (0.0, 0.0))
+    uncorrected = _grid_positions(6, 1.0e-6, (0.0, 0.0))
     corrected = _apply(uncorrected, full)
     shuffled = ProbePositionSequence(list(corrected)[::-1])
 
@@ -748,9 +875,9 @@ def test_joint_fit_pairs_by_scan_index_not_array_order() -> None:
 
 
 def test_joint_fit_uses_only_shared_scan_indexes() -> None:
-    """A corrected set that lost scan points still contributes every point it kept."""
+    """A corrected set that lost probe positions still contributes every point it kept."""
     full = AffineTransform.from_components(_CALIBRATION_COMPONENTS)
-    uncorrected = _grid_scan(6, 1.0e-6, (0.0, 0.0))
+    uncorrected = _grid_positions(6, 1.0e-6, (0.0, 0.0))
     kept = ProbePositionSequence([p for i, p in enumerate(_apply(uncorrected, full)) if i % 3])
 
     result = estimate_affine_transform([(uncorrected, kept)])
@@ -764,7 +891,7 @@ def test_joint_fit_uses_only_shared_scan_indexes() -> None:
 def test_joint_fit_rejects_outliers() -> None:
     """Sigma clipping keeps a few badly refined positions from dragging the scale."""
     full = AffineTransform.from_components(_CALIBRATION_COMPONENTS)
-    uncorrected = _grid_scan(10, 1.0e-6, (0.0, 0.0))
+    uncorrected = _grid_positions(10, 1.0e-6, (0.0, 0.0))
     corrupted = list(_apply(uncorrected, full))
 
     for row in (3, 40, 77):
@@ -793,7 +920,7 @@ def test_joint_fit_rejects_outliers() -> None:
 def test_joint_fit_reports_residuals() -> None:
     """Residuals are Euclidean distances in meters, near zero for a noiseless fit."""
     full = AffineTransform.from_components(_CALIBRATION_COMPONENTS)
-    uncorrected = _grid_scan(6, 1.0e-6, (0.0, 0.0))
+    uncorrected = _grid_positions(6, 1.0e-6, (0.0, 0.0))
 
     result = estimate_affine_transform([(uncorrected, _apply(uncorrected, full))])
 
@@ -810,8 +937,8 @@ def test_joint_fit_requires_a_pair() -> None:
 
 def test_joint_fit_requires_shared_indexes() -> None:
     """Two sequences with disjoint scan indexes cannot be paired."""
-    left = _grid_scan(4, 1.0e-6, (0.0, 0.0), start_index=0)
-    right = _grid_scan(4, 1.0e-6, (0.0, 0.0), start_index=500)
+    left = _grid_positions(4, 1.0e-6, (0.0, 0.0), start_index=0)
+    right = _grid_positions(4, 1.0e-6, (0.0, 0.0), start_index=500)
 
     with pytest.raises(ValueError, match='shares no scan indexes'):
         estimate_affine_transform([(left, right)])
@@ -824,7 +951,7 @@ def test_joint_fit_pools_across_pairs_better_than_any_pair_alone() -> None:
     rng = numpy.random.default_rng(31)
     pairs = [
         (
-            scan := _grid_scan(6, 1.0e-6, origin, start_index=1000 * index),
+            scan := _grid_positions(6, 1.0e-6, origin, start_index=1000 * index),
             _apply(scan, truth, noise_m=2.0e-9, rng=rng),
         )
         for index, origin in enumerate(origins)
@@ -857,7 +984,7 @@ def test_joint_fit_shared_part_is_invariant_to_translating_one_pair() -> None:
     """
     truth = AffineTransform.from_components(_CALIBRATION_COMPONENTS)
     pairs = [
-        (scan := _grid_scan(6, 1.0e-6, origin, start_index=1000 * index), _apply(scan, truth))
+        (scan := _grid_positions(6, 1.0e-6, origin, start_index=1000 * index), _apply(scan, truth))
         for index, origin in enumerate([(0.0, 0.0), (5.0e-4, -3.0e-4)])
     ]
     shifted = ProbePositionSequence(
@@ -914,7 +1041,7 @@ def _smooth_field(x_m: RealArrayType, y_m: RealArrayType) -> ComplexArrayType:
     interpolator has to stay well away from it.
     """
     envelope = numpy.exp(-(numpy.square(x_m / 4.0e-6) + numpy.square(y_m / 4.0e-6)))
-    phase = 2.0 * numpy.pi * (x_m / 2.0e-6 + y_m / 3.0e-6)
+    phase = TWO_PI * (x_m / 2.0e-6 + y_m / 3.0e-6)
     return (1.0 + 0.5 * envelope) * numpy.exp(1j * phase)
 
 
@@ -982,7 +1109,7 @@ def _scale_free(components: AffineTransformComponents) -> AffineTransform:
 
 def test_transform_product_moves_scale_into_the_detector_distance() -> None:
     """The scale lands on the detector distance and is gone from the returned positions."""
-    positions = _grid_scan(6, 1.0e-6, (0.0, 0.0))
+    positions = _grid_positions(6, 1.0e-6, (0.0, 0.0))
     product = _make_product(positions)
     transform = AffineTransform.from_components(_CALIBRATION_COMPONENTS)
 
@@ -999,7 +1126,7 @@ def test_transform_product_moves_scale_into_the_detector_distance() -> None:
 
 def test_transform_product_keeps_the_scale_free_components() -> None:
     """Asymmetry, rotation and shear stay on the probe positions; the translation is dropped."""
-    positions = _grid_scan(6, 1.0e-6, (0.0, 0.0))
+    positions = _grid_positions(6, 1.0e-6, (0.0, 0.0))
     transform = AffineTransform.from_components(
         _CALIBRATION_COMPONENTS, translation_x_m=1.0e-8, translation_y_m=-2.0e-8
     )
@@ -1031,7 +1158,7 @@ def test_transform_product_preserves_indexes_and_photon_counts() -> None:
                 index=7 * i,
                 x_m=1.0e-6 * (i % 4),
                 y_m=1.0e-6 * (i // 4),
-                probe_photon_count=2.0e6 + i,
+                i0=2.0e6 + i,
             )
             for i in range(16)
         ]
@@ -1041,14 +1168,12 @@ def test_transform_product_preserves_indexes_and_photon_counts() -> None:
     corrected = transform_product(_make_product(positions), transform)
 
     assert [p.index for p in corrected.probe_positions] == [p.index for p in positions]
-    assert [p.probe_photon_count for p in corrected.probe_positions] == [
-        p.probe_photon_count for p in positions
-    ]
+    assert [p.i0 for p in corrected.probe_positions] == [p.i0 for p in positions]
 
 
 def test_transform_product_scales_both_pixel_geometries() -> None:
     """The far-field object pixel follows the detector distance, so both pitches divide by scale."""
-    product = _make_product(_grid_scan(6, 1.0e-6, (0.0, 0.0)))
+    product = _make_product(_grid_positions(6, 1.0e-6, (0.0, 0.0)))
     scale = _CALIBRATION_COMPONENTS.scale
 
     corrected = transform_product(product, AffineTransform.from_components(_CALIBRATION_COMPONENTS))
@@ -1063,7 +1188,7 @@ def test_transform_product_scales_both_pixel_geometries() -> None:
 
 def test_transform_product_reinterprets_the_probe_without_resampling_it() -> None:
     """Only the scan frame is distorted, so the probe array itself is left exactly alone."""
-    product = _make_product(_grid_scan(6, 1.0e-6, (0.0, 0.0)))
+    product = _make_product(_grid_positions(6, 1.0e-6, (0.0, 0.0)))
 
     corrected = transform_product(product, AffineTransform.from_components(_CALIBRATION_COMPONENTS))
 
@@ -1073,7 +1198,7 @@ def test_transform_product_reinterprets_the_probe_without_resampling_it() -> Non
 @pytest.mark.parametrize('padding_px', [0, 4])
 def test_transform_product_object_geometry_follows_the_sizing_rule(padding_px: int) -> None:
     """The corrected canvas is the rule's answer for the corrected scan plus the input's own extra."""
-    positions = _grid_scan(6, 1.0e-6, (0.0, 0.0))
+    positions = _grid_positions(6, 1.0e-6, (0.0, 0.0))
     product = _make_product(positions, padding_px=padding_px)
     components = _CALIBRATION_COMPONENTS
     corrected_probe_geometry = _corrected_probe_geometry(components.scale)
@@ -1104,7 +1229,7 @@ def test_transform_product_object_geometry_follows_the_sizing_rule(padding_px: i
 
 def test_transform_product_changes_the_object_shape_on_each_axis_independently() -> None:
     """A finer pixel needs more of them, and asymmetry and rotation act differently per axis."""
-    product = _make_product(_grid_scan(6, 1.0e-6, (0.0, 0.0)))
+    product = _make_product(_grid_positions(6, 1.0e-6, (0.0, 0.0)))
 
     corrected = transform_product(product, AffineTransform.from_components(_CALIBRATION_COMPONENTS))
 
@@ -1115,6 +1240,21 @@ def test_transform_product_changes_the_object_shape_on_each_axis_independently()
     assert after[1] != after[2]
 
 
+def test_transform_product_fills_beyond_the_source_object_with_vacuum() -> None:
+    """Target pixels the warp maps outside the source take unit transmission."""
+    positions = _grid_positions(6, 1.0e-6, (0.0, 0.0))
+    geometry = compute_object_geometry(positions, _probe_geometry())
+    absorbing = numpy.full((1, geometry.height_px, geometry.width_px), 0.5 + 0.0j)
+    product = _make_product(positions, object_array=absorbing)
+
+    corrected = transform_product(product, AffineTransform.from_components(_CALIBRATION_COMPONENTS))
+
+    array = corrected.object_.get_array()[0]
+    assert array[0, 0] == 1.0
+    assert array[-1, -1] == 1.0
+    numpy.testing.assert_allclose(array[array.shape[0] // 2, array.shape[1] // 2], 0.5)
+
+
 @pytest.mark.parametrize('padding_px,oversize_px', [(0, 0), (4, 0), (0, 1024)])
 def test_transform_product_identity_is_an_exact_no_op(padding_px: int, oversize_px: int) -> None:
     """An identity transform must not crop, pad, shift or smooth the object.
@@ -1123,7 +1263,7 @@ def test_transform_product_identity_is_an_exact_no_op(padding_px: int, oversize_
     and is nowhere near the minimal canvas its scan implies; recomputing the canvas from the scan
     alone would crop it by hundreds of pixels.
     """
-    positions = _grid_scan(6, 1.0e-6, (0.0, 0.0))
+    positions = _grid_positions(6, 1.0e-6, (0.0, 0.0))
     geometry = compute_object_geometry(positions, _probe_geometry(), padding_px=padding_px)
 
     if oversize_px:
@@ -1154,7 +1294,7 @@ def test_transform_product_resamples_the_object_onto_the_corrected_grid() -> Non
     The fixture is deliberately band-limited; the tolerance is what a single bilinear pass costs
     on content that smooth, and a sharp-edged object would fail it by an order of magnitude.
     """
-    positions = _grid_scan(6, 1.0e-6, (0.0, 0.0))
+    positions = _grid_positions(6, 1.0e-6, (0.0, 0.0))
     product = _make_product(positions)
     components = _CALIBRATION_COMPONENTS
 
@@ -1181,7 +1321,7 @@ def test_transform_product_resamples_the_object_onto_the_corrected_grid() -> Non
 
 
 def test_transform_product_does_not_mutate_its_input() -> None:
-    positions = _grid_scan(4, 1.0e-6, (0.0, 0.0))
+    positions = _grid_positions(4, 1.0e-6, (0.0, 0.0))
     product = _make_product(positions)
     array = product.object_.get_array().copy()
 
@@ -1192,9 +1332,22 @@ def test_transform_product_does_not_mutate_its_input() -> None:
     numpy.testing.assert_array_equal(product.object_.get_array(), array)
 
 
-def test_transform_product_rejects_cone_beam() -> None:
-    """With a focusing optic the object pixel follows the magnification, not the distance."""
-    product = _make_product(_grid_scan(4, 1.0e-6, (0.0, 0.0)), focus_object_distance_m=-0.01)
+def test_a_focused_far_field_product_calibrates_like_an_unfocused_one() -> None:
+    """The magnification cancels from the far-field pixel, so a focus changes nothing."""
+    positions = _grid_positions(4, 1.0e-6, (0.0, 0.0))
+    transform = AffineTransform.from_components(_CALIBRATION_COMPONENTS)
+
+    unfocused = transform_product(_make_product(positions), transform)
+    focused = transform_product(_make_product(positions, focus_object_distance_m=-0.01), transform)
+
+    assert focused.metadata.detector_distance_m == unfocused.metadata.detector_distance_m
+    assert focused.metadata.focus_object_distance_m == -0.01
+
+
+def test_transform_product_rejects_cone_beam_near_field() -> None:
+    """With a focusing optic in near field the object pixel follows the magnification."""
+    base = _make_product(_grid_positions(4, 1.0e-6, (0.0, 0.0)), focus_object_distance_m=-0.01)
+    product = replace(base, metadata=replace(base.metadata, far_field=False))
 
     with pytest.raises(ValueError, match='far-field'):
         transform_product(product, AffineTransform.from_components(_CALIBRATION_COMPONENTS))
@@ -1204,12 +1357,56 @@ def test_transform_product_rejects_parallel_beam_near_field() -> None:
     """A parallel beam declares no focusing optic, so the focus alone does not identify it.
 
     Its object pixel is the detector pixel back-projected, which carries no detector
-    distance for a position scale to recover -- the same reason the cone beam is refused,
-    reached by a geometry whose focus-object distance is the far-field default of zero.
+    distance for a position scale to recover -- the same reason the near-field cone beam is
+    refused, reached by a geometry whose focus-object distance is the default of zero.
     """
-    base = _make_product(_grid_scan(4, 1.0e-6, (0.0, 0.0)))
+    base = _make_product(_grid_positions(4, 1.0e-6, (0.0, 0.0)))
     product = replace(base, metadata=replace(base.metadata, far_field=False))
     assert product.metadata.focus_object_distance_m == 0.0
 
     with pytest.raises(ValueError, match='far-field'):
         transform_product(product, AffineTransform.from_components(_CALIBRATION_COMPONENTS))
+
+
+# ---------------------------------------------------------------------------
+# Linear-matrix accessors and the determinant
+# ---------------------------------------------------------------------------
+
+
+def test_the_linear_matrix_round_trips_with_its_translation() -> None:
+    matrix = numpy.array([[1.02, -0.04], [0.17, 0.95]])
+    transform = AffineTransform.from_linear_matrix(
+        matrix, translation_x_m=3e-7, translation_y_m=-2e-7
+    )
+
+    numpy.testing.assert_array_equal(transform.get_linear_matrix(), matrix)
+    assert (transform.a02, transform.a12) == (3e-7, -2e-7)
+
+
+def test_the_linear_matrix_acts_on_x_y_column_vectors() -> None:
+    transform = AffineTransform(1.1, 0.2, 0.0, -0.3, 0.9, 0.0)
+    position = ProbePosition(index=0, x_m=2.0, y_m=-1.0)
+    moved = transform(position)
+
+    numpy.testing.assert_allclose(
+        transform.get_linear_matrix() @ [position.x_m, position.y_m], [moved.x_m, moved.y_m]
+    )
+
+
+def test_a_linear_part_must_be_two_by_two() -> None:
+    with pytest.raises(ValueError, match='2x2'):
+        AffineTransform.from_linear_matrix(numpy.eye(3))
+
+
+@pytest.mark.parametrize(
+    'transform',
+    [
+        AffineTransform(1.02, -0.04, 1.0, 0.17, 0.95, -1.0),
+        AffineTransform(-1.0, 0.0, 0.0, 0.0, 1.0, 0.0),
+        AffineTransform(1.0, 2.0, 0.0, 2.0, 4.0, 0.0),
+    ],
+)
+def test_the_determinant_is_that_of_the_linear_part(transform: AffineTransform) -> None:
+    assert transform.determinant == pytest.approx(
+        float(numpy.linalg.det(transform.get_linear_matrix())), abs=1e-15
+    )

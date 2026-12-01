@@ -26,6 +26,7 @@ from .diffraction import (
     PixelMapFileReader,
 )
 from .files import FileHandler
+from .language_model import LanguageModelProvider
 from .fluorescence import (
     FluorescenceEnhancer,
     FluorescenceFileReader,
@@ -43,7 +44,6 @@ from .probe_positions import (
 )
 from .product import ProductFileReader, ProductFileWriter
 from .reconstruct import ReconstructorLibrary, TrainingDataFileWriter
-from .workflow import FileBasedWorkflow
 
 __all__ = [
     'Plugin',
@@ -254,17 +254,19 @@ class PluginRegistry:
         self.object_file_writers = PluginList[ObjectFileWriter]()
         self.product_file_readers = PluginList[ProductFileReader]()
         self.product_file_writers = PluginList[ProductFileWriter]()
-        self.file_based_workflows = PluginList[FileBasedWorkflow]()
         self.fluorescence_file_readers = PluginList[FluorescenceFileReader]()
         self.fluorescence_file_writers = PluginList[FluorescenceFileWriter]()
         self.training_data_file_writers = PluginList[TrainingDataFileWriter]()
         # A fluorescence enhancer is offered the way an object model is.
         self.fluorescence_enhancers = PluginList[FluorescenceEnhancer]()
-        # A reconstructor backend is discovered the same way a file format is:
+        # A reconstruction library is discovered the same way a file format is:
         # by registering itself, rather than by being named somewhere. An
-        # instance like every other catalog holds, which a backend can supply
+        # instance like every other catalog holds, which a library can supply
         # because it is configured per call and holds nothing of its own.
         self.reconstructor_libraries = PluginList[ReconstructorLibrary]()
+        # A language-model provider is offered the way a reconstruction library is,
+        # and like one is constructed whether or not its service can be reached.
+        self.language_model_providers = PluginList[LanguageModelProvider]()
 
     def register_product_file_reader_with_adapters(
         self, strategy: ProductFileReader, *, simple_name: str = ''

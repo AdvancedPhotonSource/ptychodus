@@ -1,113 +1,112 @@
-"""fastmcp server with read-only tools mirroring the REST surface."""
+"""fastmcp server whose read-only tools are the service's operations, as the REST routes are."""
 
 from __future__ import annotations
 
+import inspect
 import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from pathlib import Path
-from base64 import b64decode
+from collections.abc import Awaitable, Callable
+from typing import Annotated, Any, TypeVar
 from uuid import UUID
 
-import numpy
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
-from fastmcp.utilities.types import Image as MCPImage
-from sqlalchemy import String, func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastmcp.server.auth import AuthProvider
+from fastmcp.server.dependencies import get_access_token, get_http_headers
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from fastmcp.tools import ToolResult
+from mcp.types import CallToolRequestParams, ImageContent, TextContent
+from pydantic import BaseModel, Field
 
-from ptychodus.api.constants import LengthUnit
 from ptychodus.api.diffraction import Polarization
-from ptychodus.api.geometry import PixelGeometry
-from ptychodus.api.io import load_diffraction_data, load_fluorescence_data, load_product
+from ptychodus.api.processing import RunState
+from ptychodus.api.scattering.geometry import ScatteringRegime
 
-from ptychodus.webapp.db import repositories as repo
 from ptychodus.webapp.db.base import IngestState
-from ptychodus.webapp.db.models import Campaign, DerivationEdge, Diffraction, Fluorescence, Product
-from ptychodus.webapp.db.session import SessionProvider
+from ptychodus.webapp.mcp_tools.annotations import READ_ONLY_ANNOTATIONS
 from ptychodus.webapp.mcp_tools.xraydb import create_xraydb_mcp
-from ptychodus.webapp.rendering import (
-    OptionsRead,
-    RenderParamsError,
-    build_visualization_complex,
-    build_visualization_real,
-    coerce_render_params,
-    product_to_png_bytes,
-    visualization_options,
-)
-from ptychodus.webapp.rendering.params import InvalidRenderParamError
-from ptychodus.webapp.rendering.plot import ScanPath, render_scan_paths
-from ptychodus.webapp.routers._convert import (
-    campaign_to_read,
-    diffraction_to_read,
-    fluorescence_to_read,
-    product_to_read,
-    row_label,
-)
-from ptychodus.webapp.routers.schemas import (
+from ptychodus.webapp.rendering import OptionsRead, RenderParams, coerce_render_params
+from ptychodus.webapp.rendering.schemas import PlotImageInfo, RenderedImage, RenderedImageInfo
+from ptychodus.webapp.service.errors import InvalidRequestError, ResourceNotFoundError
+from ptychodus.webapp.service.operations import operation_class_of
+from ptychodus.webapp.service.resources import ResourceService
+from ptychodus.webapp.service.schemas import (
+    CONVENTION_DESCRIPTION,
+    EROSION_DIVISOR_DESCRIPTION,
+    MAD_THRESHOLD_DESCRIPTION,
+    REFERENCE_UUID_DESCRIPTION,
+    RESAMPLE_TEST_DESCRIPTION,
+    SNR_THRESHOLD_DESCRIPTION,
     CampaignRead,
     DiffractionRead,
     FluorescenceRead,
-    LineageNode,
     LineageRead,
+    ObjectComparisonRead,
+    ObjectMetricsRead,
     Page,
+    ProbeComparisonRead,
+    ProbeMetricsRead,
+    ProbePositionsComparisonRead,
+    ProbePositionsMetricsRead,
     ProductRead,
-    StoreStats,
+    ResourceStats,
+    SpectralSNRConventionName,
+    nullable_numbers_schema,
 )
-from ptychodus.webapp.storage.layout import StoreLayout
-from ptychodus.webapp.storage.manifest import ResourceKind
+
+__all__ = ['create_mcp_server']
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_FLUORESCENCE_PIXEL_GEOMETRY = PixelGeometry(
-    width_m=LengthUnit.MICROMETER.meters_per_unit,
-    height_m=LengthUnit.MICROMETER.meters_per_unit,
-)
+_T = TypeVar('_T')
+
+# The bounds the REST routes declare with Query(...), so both surfaces refuse alike.
+_Limit = Annotated[int, Field(ge=1, le=200)]
+_Offset = Annotated[int, Field(ge=0)]
+_PlotSizePx = Annotated[int, Field(ge=128, le=2048)]
+_ReferenceUUID = Annotated[UUID, Field(description=REFERENCE_UUID_DESCRIPTION)]
+_ErosionDivisor = Annotated[int, Field(ge=1, description=EROSION_DIVISOR_DESCRIPTION)]
+_ResampleTest = Annotated[bool, Field(description=RESAMPLE_TEST_DESCRIPTION)]
+_MadThreshold = Annotated[float, Field(gt=0.0, description=MAD_THRESHOLD_DESCRIPTION)]
+_Convention = Annotated[SpectralSNRConventionName, Field(description=CONVENTION_DESCRIPTION)]
+_SNRThreshold = Annotated[float, Field(gt=0.0, description=SNR_THRESHOLD_DESCRIPTION)]
 
 
-class _Ctx:
-    provider: SessionProvider | None = None
-    layout: StoreLayout | None = None
+def _tool_error(exc: ResourceNotFoundError | InvalidRequestError) -> ToolError:
+    """The refusal as the tool states it: REST's detail message, then any choices it lists."""
+    if isinstance(exc, ResourceNotFoundError):
+        if exc.available:
+            return ToolError(f'{exc.message}; available: [{", ".join(exc.available)}]')
+
+        return ToolError(exc.message)
+
+    choices = [
+        f'{key}: [{", ".join(values)}]'
+        for key, values in (exc.detail or {}).items()
+        if key != 'error'
+    ]
+    return ToolError('; '.join([exc.message, *choices]))
 
 
-def bind_session_provider(provider: SessionProvider) -> None:
-    _Ctx.provider = provider
+async def _served(operation: Awaitable[_T]) -> _T:
+    """Await a service operation, stating its refusal as a :class:`ToolError`."""
+    try:
+        return await operation
+    except (ResourceNotFoundError, InvalidRequestError) as exc:
+        raise _tool_error(exc) from exc
 
 
-def bind_layout(layout: StoreLayout) -> None:
-    _Ctx.layout = layout
+def _tool_options(method: Callable[..., Any], title: str) -> dict[str, Any]:
+    """A tool's title, read-only annotations and description, the last from `method`.
+
+    The description is the service method's docstring followed by its operation class.
+    """
+    op_class = operation_class_of(method)
+    description = f'{inspect.getdoc(method)}\n\nOperation class: {op_class.value}.'
+    annotations = READ_ONLY_ANNOTATIONS.model_copy(update={'title': title})
+    return {'title': title, 'description': description, 'annotations': annotations}
 
 
-@asynccontextmanager
-async def _session() -> AsyncIterator[AsyncSession]:
-    if _Ctx.provider is None:
-        raise RuntimeError('SessionProvider not bound; call bind_session_provider() first')
-    async with _Ctx.provider.session_factory() as session:
-        yield session
-
-
-def _require_layout() -> StoreLayout:
-    if _Ctx.layout is None:
-        raise ToolError('StoreLayout not bound; call bind_layout() first')
-    return _Ctx.layout
-
-
-def _resolve_resource_file(kind: str, uuid: UUID, filename: str) -> Path:
-    layout = _require_layout()
-    path = layout.resource_folder(kind, uuid) / filename
-    if not path.is_file():
-        raise ToolError(f'{filename} for {kind} {uuid} not present on disk')
-    return path
-
-
-async def _ensure_row_exists(kind: str, uuid: UUID) -> None:
-    async with _session() as session:
-        row = await repo.get_row_by_kind(session, kind, uuid)
-        if row is None:
-            raise ToolError(f'{kind} {uuid} not found')
-
-
-def _coerce_render_params_or_error(
+def _render_params(
     colormap: str,
     transform: str,
     component: str | None,
@@ -115,7 +114,8 @@ def _coerce_render_params_or_error(
     value_min: float | None,
     value_max: float | None,
     clip: bool,
-):  # -> RenderParams (typing.TYPE_CHECKING avoided to keep import surface small)
+) -> RenderParams:
+    """Coerce raw render parameters, listing the valid choices REST's 400 detail lists."""
     try:
         return coerce_render_params(
             colormap=colormap,
@@ -126,309 +126,262 @@ def _coerce_render_params_or_error(
             value_max=value_max,
             clip=clip,
         )
-    except InvalidRenderParamError as exc:
-        raise ToolError(str(exc)) from exc
+    except InvalidRequestError as exc:
+        raise _tool_error(exc) from exc
 
 
-def create_mcp_server() -> FastMCP:
-    mcp = FastMCP(name='ptychodus-webapp')
+def _image_result(png_base64: str, info: BaseModel) -> ToolResult:
+    """The PNG as image content beside `info`, as JSON text and as the structured result.
 
-    @mcp.tool()
+    The text block carries the scales to a client that reads only content blocks, as
+    pydantic-ai's does whenever a result holds an image.
+    """
+    text = TextContent(type='text', text=info.model_dump_json())
+    image = ImageContent(type='image', data=png_base64, mime_type='image/png')
+    return ToolResult(content=[text, image], structured_content=info.model_dump(mode='json'))
+
+
+def _rendered_result(rendered: RenderedImage) -> ToolResult:
+    return _image_result(
+        rendered.png_base64, RenderedImageInfo.model_validate(rendered.model_dump())
+    )
+
+
+FORWARDED_USER_HEADER = 'X-Ptychodus-User'
+"""The header in which a client names the user it calls a tool for. It is the client's
+claim, logged beside the client its token names, and authorizes nothing."""
+
+
+class _CallLog(Middleware):
+    """Logs each tool call with the client its bearer token names, and the user the client
+    says it calls for."""
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[CallToolRequestParams],
+        call_next: CallNext[CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        token = get_access_token()
+        client_id = token.client_id if token is not None else '(unauthenticated)'
+        user = get_http_headers().get(FORWARDED_USER_HEADER.lower(), '')
+
+        if user:
+            if len(user) > 256 or not user.isprintable():
+                user = '(unprintable)'
+
+            logger.info('tool %s called by %s for %s', context.message.name, client_id, user)
+        else:
+            logger.info('tool %s called by %s', context.message.name, client_id)
+
+        return await call_next(context)
+
+
+def create_mcp_server(service: ResourceService, *, auth: AuthProvider | None = None) -> FastMCP:
+    """The MCP server over `service`, verifying bearer tokens with `auth` when one is given."""
+    instructions = """\
+This server reads a ptychodus storage root: the x-ray ptychography data an instrument \
+recorded and the reconstructions made from it. Every tool is read-only.
+
+Resources. Each resource has a uuid and a kind. A campaign groups diffraction datasets, \
+which hold the measured diffraction patterns, one per probe position, paired with the \
+positions by scan index. A product holds a probe (the complex illumination function, in \
+photons per pixel), an object (the complex transmission function of the sample) and the \
+probe positions, with their metadata; it is either an initial guess or a reconstruction. \
+A fluorescence dataset holds element maps. A resource's derived_from edges name the \
+resources it was made from; get_lineage walks them both ways.
+
+Runs. A resource a process produced carries a run record: state (pending, running, \
+succeeded, failed, cancelled), reason, and progress against progress_goal (epochs for a \
+reconstruction; 0 when unknown). Imported data has none. A running product's data is its \
+newest checkpoint and changes as the run advances; list tools filter by run_state.
+
+Units. Quantities are SI and their names carry the unit: _m, _eV, _s, _deg for geometric \
+angles, _rad for phases, _px for pixels. I0 is the per-position incident-flux reading.
+
+Images. Call get_visualization_options for the valid colormaps, transforms, complex \
+components and color models. A render_* tool returns a PNG with its colour scale, value \
+label and pixel size as structured content.
+
+Analysis. get_probe_metrics, get_object_metrics and get_probe_positions_metrics describe \
+one product; compare_probe, compare_object and compare_probe_positions compare a product \
+with a reference product. They read and compute on the product data, which can take \
+tens of seconds for a large product. A null statistic is one the report cannot define, \
+such as I0 on a product without it.
+
+Operation classes. Each tool's description ends with its class: instant tools read the \
+metadata cache; bounded tools also read and compute on resource data.
+
+Links. The web UI shows a resource at /ui/#<kind>/<uuid>, and a product's probe, object \
+or probe positions at /ui/#product/<uuid>/probe, /object or /positions.
+"""
+    mcp = FastMCP(
+        name='ptychodus-webapp', instructions=instructions, auth=auth, middleware=[_CallLog()]
+    )
+
+    @mcp.tool(**_tool_options(service.list_campaign, 'List campaigns'))
     async def list_campaign(
-        limit: int = 50,
-        offset: int = 0,
+        limit: _Limit = 50,
+        offset: _Offset = 0,
         sample_name: str | None = None,
-        ingest_state: str | None = None,
+        tag: str | None = None,
+        ingest_state: IngestState | None = None,
     ) -> Page[CampaignRead]:
-        """List campaigns."""
-        async with _session() as session:
-            where = []
-            if sample_name is not None:
-                where.append(Campaign.sample_name == sample_name)
-            if ingest_state is not None:
-                where.append(Campaign.ingest_state == ingest_state)
-            items, total = await repo.list_rows(
-                session, Campaign, limit=limit, offset=offset, where=where
-            )
-            return Page(
-                items=[campaign_to_read(i) for i in items],
-                total=total,
+        return await _served(
+            service.list_campaign(
                 limit=limit,
                 offset=offset,
+                sample_name=sample_name,
+                tag=tag,
+                ingest_state=ingest_state,
             )
+        )
 
-    @mcp.tool()
-    async def get_campaign(uuid: str) -> CampaignRead | None:
-        """Get a campaign by UUID."""
-        async with _session() as session:
-            row = await repo.get_row(session, Campaign, UUID(uuid))
-            return campaign_to_read(row) if row is not None else None
+    @mcp.tool(**_tool_options(service.get_campaign, 'Get a campaign'))
+    async def get_campaign(uuid: UUID) -> CampaignRead:
+        return await _served(service.get_campaign(uuid))
 
-    @mcp.tool()
+    @mcp.tool(**_tool_options(service.list_diffraction, 'List diffraction datasets'))
     async def list_diffraction(
-        limit: int = 50,
-        offset: int = 0,
-        campaign_uuid: str | None = None,
-        derived_from_uuid: str | None = None,
+        limit: _Limit = 50,
+        offset: _Offset = 0,
+        campaign_uuid: UUID | None = None,
+        derived_from_uuid: UUID | None = None,
+        ingest_state: IngestState | None = None,
+        run_state: list[RunState] | None = None,
         photon_energy_eV_min: float | None = None,  # noqa: N803
         photon_energy_eV_max: float | None = None,  # noqa: N803
         tomography_angle_deg_min: float | None = None,
         tomography_angle_deg_max: float | None = None,
         tilt_angle_deg_min: float | None = None,
         tilt_angle_deg_max: float | None = None,
-        polarization: str | None = None,
-        ingest_state: str | None = None,
+        polarization: Polarization | None = None,
     ) -> Page[DiffractionRead]:
-        """List diffraction datasets."""
-        async with _session() as session:
-            where = []
-            if campaign_uuid is not None:
-                where.append(Diffraction.campaign_uuid == UUID(campaign_uuid))
-            if ingest_state is not None:
-                where.append(Diffraction.ingest_state == ingest_state)
-            if photon_energy_eV_min is not None:
-                where.append(Diffraction.photon_energy_eV >= photon_energy_eV_min)
-            if photon_energy_eV_max is not None:
-                where.append(Diffraction.photon_energy_eV <= photon_energy_eV_max)
-            if tomography_angle_deg_min is not None:
-                where.append(Diffraction.tomography_angle_deg >= tomography_angle_deg_min)
-            if tomography_angle_deg_max is not None:
-                where.append(Diffraction.tomography_angle_deg <= tomography_angle_deg_max)
-            if tilt_angle_deg_min is not None:
-                where.append(Diffraction.tilt_angle_deg >= tilt_angle_deg_min)
-            if tilt_angle_deg_max is not None:
-                where.append(Diffraction.tilt_angle_deg <= tilt_angle_deg_max)
-            if polarization is not None:
-                try:
-                    parsed_pol = Polarization(polarization)
-                except ValueError as exc:
-                    raise ToolError(
-                        f'Unknown polarization {polarization!r}; '
-                        f'expected one of {[p.value for p in Polarization]}.'
-                    ) from exc
-                where.append(Diffraction.polarization == parsed_pol.value)
-            if derived_from_uuid is not None:
-                target = UUID(derived_from_uuid)
-                where.append(
-                    Diffraction.uuid.in_(
-                        select(DerivationEdge.source_uuid).where(
-                            DerivationEdge.target_uuid == target
-                        )
-                    )
-                )
-            items, total = await repo.list_rows(
-                session, Diffraction, limit=limit, offset=offset, where=where
+        return await _served(
+            service.list_diffraction(
+                limit=limit,
+                offset=offset,
+                campaign_uuid=campaign_uuid,
+                derived_from_uuid=derived_from_uuid,
+                ingest_state=ingest_state,
+                run_state=run_state,
+                photon_energy_eV_min=photon_energy_eV_min,
+                photon_energy_eV_max=photon_energy_eV_max,
+                tomography_angle_deg_min=tomography_angle_deg_min,
+                tomography_angle_deg_max=tomography_angle_deg_max,
+                tilt_angle_deg_min=tilt_angle_deg_min,
+                tilt_angle_deg_max=tilt_angle_deg_max,
+                polarization=polarization,
             )
-            reads = [await diffraction_to_read(session, i) for i in items]
-            return Page(items=reads, total=total, limit=limit, offset=offset)
-
-    @mcp.tool()
-    async def get_diffraction(uuid: str) -> DiffractionRead | None:
-        """Get a diffraction dataset by UUID."""
-        async with _session() as session:
-            row = await repo.get_row(session, Diffraction, UUID(uuid))
-            return await diffraction_to_read(session, row) if row is not None else None
-
-    @mcp.tool()
-    async def list_product(
-        limit: int = 50,
-        offset: int = 0,
-        derived_from_uuid: str | None = None,
-        ingest_state: str | None = None,
-        photon_energy_eV_min: float | None = None,  # noqa: N803
-        photon_energy_eV_max: float | None = None,  # noqa: N803
-    ) -> Page[ProductRead]:
-        """List reconstruction products."""
-        async with _session() as session:
-            where = []
-            if ingest_state is not None:
-                where.append(Product.ingest_state == ingest_state)
-            if photon_energy_eV_min is not None:
-                where.append(Product.photon_energy_eV >= photon_energy_eV_min)
-            if photon_energy_eV_max is not None:
-                where.append(Product.photon_energy_eV <= photon_energy_eV_max)
-            if derived_from_uuid is not None:
-                target = UUID(derived_from_uuid)
-                where.append(
-                    Product.uuid.in_(
-                        select(DerivationEdge.source_uuid).where(
-                            DerivationEdge.target_uuid == target
-                        )
-                    )
-                )
-            items, total = await repo.list_rows(
-                session, Product, limit=limit, offset=offset, where=where
-            )
-            reads = [await product_to_read(session, i) for i in items]
-            return Page(items=reads, total=total, limit=limit, offset=offset)
-
-    @mcp.tool()
-    async def get_product(uuid: str) -> ProductRead | None:
-        """Get a product by UUID."""
-        async with _session() as session:
-            row = await repo.get_row(session, Product, UUID(uuid))
-            return await product_to_read(session, row) if row is not None else None
-
-    @mcp.tool()
-    async def list_fluorescence(
-        limit: int = 50,
-        offset: int = 0,
-        derived_from_uuid: str | None = None,
-        element: str | None = None,
-        ingest_state: str | None = None,
-    ) -> Page[FluorescenceRead]:
-        """List fluorescence datasets."""
-        async with _session() as session:
-            where = []
-            if ingest_state is not None:
-                where.append(Fluorescence.ingest_state == ingest_state)
-            if derived_from_uuid is not None:
-                target = UUID(derived_from_uuid)
-                where.append(
-                    Fluorescence.uuid.in_(
-                        select(DerivationEdge.source_uuid).where(
-                            DerivationEdge.target_uuid == target
-                        )
-                    )
-                )
-            if element is not None:
-                where.append(
-                    func.instr(func.cast(Fluorescence.element_names, String), f'"{element}"') > 0
-                )
-            items, total = await repo.list_rows(
-                session, Fluorescence, limit=limit, offset=offset, where=where
-            )
-            reads = [await fluorescence_to_read(session, i) for i in items]
-            return Page(items=reads, total=total, limit=limit, offset=offset)
-
-    @mcp.tool()
-    async def get_fluorescence(uuid: str) -> FluorescenceRead | None:
-        """Get a fluorescence dataset by UUID."""
-        async with _session() as session:
-            row = await repo.get_row(session, Fluorescence, UUID(uuid))
-            return await fluorescence_to_read(session, row) if row is not None else None
-
-    @mcp.tool()
-    async def get_lineage(uuid: str) -> LineageRead | None:
-        """Walk the derivation DAG up and down from a node."""
-        from ptychodus.webapp.routers.lineage import (
-            _find_campaign,
-            _resolve_node,
-            _walk_ancestors,
-            _walk_descendants,
         )
 
-        target = UUID(uuid)
-        async with _session() as session:
-            resolved = await _resolve_node(session, target)
-            if resolved is None:
-                return None
-            kind, row = resolved
-            node = LineageNode(kind=kind, uuid=target, label=row_label(row))
-            ancestors = await _walk_ancestors(session, target)
-            descendants = await _walk_descendants(session, target)
-            campaign = await _find_campaign(session, target, ancestors)
-            return LineageRead(
-                node=node, ancestors=ancestors, descendants=descendants, campaign=campaign
+    @mcp.tool(**_tool_options(service.get_diffraction, 'Get a diffraction dataset'))
+    async def get_diffraction(uuid: UUID) -> DiffractionRead:
+        return await _served(service.get_diffraction(uuid))
+
+    @mcp.tool(**_tool_options(service.list_product, 'List products'))
+    async def list_product(
+        limit: _Limit = 50,
+        offset: _Offset = 0,
+        derived_from_uuid: UUID | None = None,
+        ingest_state: IngestState | None = None,
+        run_state: list[RunState] | None = None,
+        photon_energy_eV_min: float | None = None,  # noqa: N803
+        photon_energy_eV_max: float | None = None,  # noqa: N803
+        scattering_regime: ScatteringRegime | None = None,
+    ) -> Page[ProductRead]:
+        return await _served(
+            service.list_product(
+                limit=limit,
+                offset=offset,
+                derived_from_uuid=derived_from_uuid,
+                ingest_state=ingest_state,
+                run_state=run_state,
+                photon_energy_eV_min=photon_energy_eV_min,
+                photon_energy_eV_max=photon_energy_eV_max,
+                scattering_regime=scattering_regime,
             )
+        )
 
-    @mcp.tool()
-    async def get_store_stats() -> StoreStats:
-        """Return resource counts and invalid-row count for the store."""
-        async with _session() as session:
+    @mcp.tool(**_tool_options(service.get_product, 'Get a product'))
+    async def get_product(uuid: UUID) -> ProductRead:
+        return await _served(service.get_product(uuid))
 
-            async def _count(model):
-                return int(
-                    (await session.execute(select(func.count()).select_from(model))).scalar_one()
-                )
-
-            invalid_total = 0
-            for model in (Campaign, Diffraction, Product, Fluorescence):
-                stmt = (
-                    select(func.count())
-                    .select_from(model)
-                    .where(
-                        model.ingest_state.in_(
-                            [IngestState.INVALID, IngestState.MISSING_FILES, IngestState.ORPHANED]
-                        )
-                    )
-                )
-                invalid_total += int((await session.execute(stmt)).scalar_one())
-
-            return StoreStats(
-                campaign_count=await _count(Campaign),
-                diffraction_count=await _count(Diffraction),
-                product_count=await _count(Product),
-                fluorescence_count=await _count(Fluorescence),
-                invalid_count=invalid_total,
+    @mcp.tool(**_tool_options(service.list_fluorescence, 'List fluorescence datasets'))
+    async def list_fluorescence(
+        limit: _Limit = 50,
+        offset: _Offset = 0,
+        derived_from_uuid: UUID | None = None,
+        element: str | None = None,
+        ingest_state: IngestState | None = None,
+        run_state: list[RunState] | None = None,
+    ) -> Page[FluorescenceRead]:
+        return await _served(
+            service.list_fluorescence(
+                limit=limit,
+                offset=offset,
+                derived_from_uuid=derived_from_uuid,
+                element=element,
+                ingest_state=ingest_state,
+                run_state=run_state,
             )
+        )
 
-    @mcp.tool()
+    @mcp.tool(**_tool_options(service.get_fluorescence, 'Get a fluorescence dataset'))
+    async def get_fluorescence(uuid: UUID) -> FluorescenceRead:
+        return await _served(service.get_fluorescence(uuid))
+
+    @mcp.tool(**_tool_options(service.get_lineage, 'Get lineage'))
+    async def get_lineage(uuid: UUID) -> LineageRead:
+        return await _served(service.get_lineage(uuid))
+
+    @mcp.tool(**_tool_options(service.get_resource_stats, 'Get resource counts'))
+    async def get_resource_stats() -> ResourceStats:
+        return await _served(service.get_resource_stats())
+
+    @mcp.tool(**_tool_options(service.get_visualization_options, 'Get visualization options'))
     async def get_visualization_options() -> OptionsRead:
-        """Enumerate valid choices for colormap / transform / component / color_model."""
-        return visualization_options()
+        return await _served(service.get_visualization_options())
 
-    @mcp.tool()
+    @mcp.tool(
+        output_schema=RenderedImageInfo.model_json_schema(),
+        **_tool_options(service.render_diffraction_pattern, 'Render a diffraction pattern'),
+    )
     async def render_diffraction_pattern(
-        uuid: str,
+        uuid: UUID,
         index: int,
         colormap: str = 'gray',
         transform: str = 'identity',
         value_min: float | None = None,
         value_max: float | None = None,
         clip: bool = False,
-    ) -> MCPImage:
-        """Render a single diffraction pattern from an assembled dataset."""
-        target = UUID(uuid)
-        await _ensure_row_exists(ResourceKind.DIFFRACTION, target)
-        path = _resolve_resource_file(ResourceKind.DIFFRACTION, target, 'diffraction.h5')
-        data = load_diffraction_data(path)
-        num_patterns = data.get_patterns_shape()[0]
-        if not 0 <= index < num_patterns:
-            raise ToolError(f'pattern index {index} out of range [0, {num_patterns})')
-        params = _coerce_render_params_or_error(
-            colormap, transform, None, None, value_min, value_max, clip
-        )
-        try:
-            vp = build_visualization_real(
-                data.get_pattern(index), data.get_pixel_geometry(), params, value_label='Counts'
-            )
-        except RenderParamsError as exc:
-            raise ToolError(str(exc)) from exc
-        return MCPImage(data=product_to_png_bytes(vp), format='png')
+    ) -> ToolResult:
+        params = _render_params(colormap, transform, None, None, value_min, value_max, clip)
+        rendered = await _served(service.render_diffraction_pattern(uuid, index, params))
+        return _rendered_result(rendered)
 
-    @mcp.tool()
+    @mcp.tool(
+        output_schema=RenderedImageInfo.model_json_schema(),
+        **_tool_options(service.render_diffraction_aggregate, 'Render the mean pattern'),
+    )
     async def render_diffraction_aggregate(
-        uuid: str,
+        uuid: UUID,
         colormap: str = 'gray',
         transform: str = 'identity',
         value_min: float | None = None,
         value_max: float | None = None,
         clip: bool = False,
-    ) -> MCPImage:
-        """Render the mean pattern across an assembled diffraction dataset."""
-        target = UUID(uuid)
-        await _ensure_row_exists(ResourceKind.DIFFRACTION, target)
-        path = _resolve_resource_file(ResourceKind.DIFFRACTION, target, 'diffraction.h5')
-        data = load_diffraction_data(path)
-        params = _coerce_render_params_or_error(
-            colormap, transform, None, None, value_min, value_max, clip
-        )
-        try:
-            vp = build_visualization_real(
-                data.get_mean_pattern(),
-                data.get_pixel_geometry(),
-                params,
-                value_label='Mean Counts',
-            )
-        except RenderParamsError as exc:
-            raise ToolError(str(exc)) from exc
-        return MCPImage(data=product_to_png_bytes(vp), format='png')
+    ) -> ToolResult:
+        params = _render_params(colormap, transform, None, None, value_min, value_max, clip)
+        rendered = await _served(service.render_diffraction_aggregate(uuid, params))
+        return _rendered_result(rendered)
 
-    @mcp.tool()
+    @mcp.tool(
+        output_schema=RenderedImageInfo.model_json_schema(),
+        **_tool_options(service.render_probe, 'Render a probe mode'),
+    )
     async def render_probe(
-        uuid: str,
-        incoherent: int = 0,
+        uuid: UUID,
+        incoherent: Annotated[int, Field(ge=0)] = 0,
         colormap: str = 'gray',
         transform: str = 'identity',
         component: str | None = None,
@@ -436,33 +389,19 @@ def create_mcp_server() -> FastMCP:
         value_min: float | None = None,
         value_max: float | None = None,
         clip: bool = False,
-    ) -> MCPImage:
-        """Render a single incoherent probe mode. coherent axis is fixed at 0."""
-        target = UUID(uuid)
-        await _ensure_row_exists(ResourceKind.PRODUCT, target)
-        path = _resolve_resource_file(ResourceKind.PRODUCT, target, 'product.h5')
-        product = load_product(path)
-        probe = product.probes.get_probe_no_opr()
-        if not 0 <= incoherent < probe.num_incoherent_modes:
-            raise ToolError(
-                f'incoherent mode {incoherent} out of range [0, {probe.num_incoherent_modes})'
-            )
-        params = _coerce_render_params_or_error(
+    ) -> ToolResult:
+        params = _render_params(
             colormap, transform, component, color_model, value_min, value_max, clip
         )
-        try:
-            vp = build_visualization_complex(
-                probe.get_incoherent_mode(incoherent),
-                product.probes.get_pixel_geometry(),
-                params,
-            )
-        except RenderParamsError as exc:
-            raise ToolError(str(exc)) from exc
-        return MCPImage(data=product_to_png_bytes(vp), format='png')
+        rendered = await _served(service.render_probe(uuid, incoherent, params))
+        return _rendered_result(rendered)
 
-    @mcp.tool()
+    @mcp.tool(
+        output_schema=RenderedImageInfo.model_json_schema(),
+        **_tool_options(service.render_probe_modes, 'Render all probe modes'),
+    )
     async def render_probe_modes(
-        uuid: str,
+        uuid: UUID,
         colormap: str = 'gray',
         transform: str = 'identity',
         component: str | None = None,
@@ -470,29 +409,19 @@ def create_mcp_server() -> FastMCP:
         value_min: float | None = None,
         value_max: float | None = None,
         clip: bool = False,
-    ) -> MCPImage:
-        """Render all incoherent probe modes tiled horizontally into a single image."""
-        target = UUID(uuid)
-        await _ensure_row_exists(ResourceKind.PRODUCT, target)
-        path = _resolve_resource_file(ResourceKind.PRODUCT, target, 'product.h5')
-        product = load_product(path)
-        probe = product.probes.get_probe_no_opr()
-        params = _coerce_render_params_or_error(
+    ) -> ToolResult:
+        params = _render_params(
             colormap, transform, component, color_model, value_min, value_max, clip
         )
-        try:
-            vp = build_visualization_complex(
-                probe.get_incoherent_modes_flattened(),
-                product.probes.get_pixel_geometry(),
-                params,
-            )
-        except RenderParamsError as exc:
-            raise ToolError(str(exc)) from exc
-        return MCPImage(data=product_to_png_bytes(vp), format='png')
+        rendered = await _served(service.render_probe_modes(uuid, params))
+        return _rendered_result(rendered)
 
-    @mcp.tool()
+    @mcp.tool(
+        output_schema=RenderedImageInfo.model_json_schema(),
+        **_tool_options(service.render_object, 'Render the object'),
+    )
     async def render_object(
-        uuid: str,
+        uuid: UUID,
         colormap: str = 'gray',
         transform: str = 'identity',
         component: str | None = None,
@@ -500,28 +429,19 @@ def create_mcp_server() -> FastMCP:
         value_min: float | None = None,
         value_max: float | None = None,
         clip: bool = False,
-    ) -> MCPImage:
-        """Render the object as the product of its layers, the transmission of the whole stack."""
-        target = UUID(uuid)
-        await _ensure_row_exists(ResourceKind.PRODUCT, target)
-        path = _resolve_resource_file(ResourceKind.PRODUCT, target, 'product.h5')
-        product = load_product(path)
-        params = _coerce_render_params_or_error(
+    ) -> ToolResult:
+        params = _render_params(
             colormap, transform, component, color_model, value_min, value_max, clip
         )
-        try:
-            vp = build_visualization_complex(
-                product.object_.get_layers_flattened(),
-                product.object_.get_pixel_geometry(),
-                params,
-            )
-        except RenderParamsError as exc:
-            raise ToolError(str(exc)) from exc
-        return MCPImage(data=product_to_png_bytes(vp), format='png')
+        rendered = await _served(service.render_object(uuid, params))
+        return _rendered_result(rendered)
 
-    @mcp.tool()
+    @mcp.tool(
+        output_schema=RenderedImageInfo.model_json_schema(),
+        **_tool_options(service.render_object_layer, 'Render an object layer'),
+    )
     async def render_object_layer(
-        uuid: str,
+        uuid: UUID,
         layer: int,
         colormap: str = 'gray',
         transform: str = 'identity',
@@ -530,138 +450,142 @@ def create_mcp_server() -> FastMCP:
         value_min: float | None = None,
         value_max: float | None = None,
         clip: bool = False,
-    ) -> MCPImage:
-        """Render a single object layer as a complex-valued image."""
-        target = UUID(uuid)
-        await _ensure_row_exists(ResourceKind.PRODUCT, target)
-        path = _resolve_resource_file(ResourceKind.PRODUCT, target, 'product.h5')
-        product = load_product(path)
-        if not 0 <= layer < product.object_.num_layers:
-            raise ToolError(f'object layer {layer} out of range [0, {product.object_.num_layers})')
-        params = _coerce_render_params_or_error(
+    ) -> ToolResult:
+        params = _render_params(
             colormap, transform, component, color_model, value_min, value_max, clip
         )
-        try:
-            vp = build_visualization_complex(
-                product.object_.get_layer(layer),
-                product.object_.get_pixel_geometry(),
-                params,
-            )
-        except RenderParamsError as exc:
-            raise ToolError(str(exc)) from exc
-        return MCPImage(data=product_to_png_bytes(vp), format='png')
+        rendered = await _served(service.render_object_layer(uuid, layer, params))
+        return _rendered_result(rendered)
 
-    @mcp.tool()
-    async def render_scan_positions(
-        uuid: list[str],
+    @mcp.tool(
+        output_schema=PlotImageInfo.model_json_schema(),
+        **_tool_options(service.render_probe_positions, 'Plot probe positions'),
+    )
+    async def render_probe_positions(
+        uuid: Annotated[list[UUID], Field(min_length=1)],
         connect_path: bool = True,
-        width_px: int = 640,
-        height_px: int = 640,
-    ) -> MCPImage:
-        """Plot scan paths, one color and legend entry per product.
-
-        Pass several UUIDs to overlay them on shared axes and compare scans.
-        """
-        scans: list[ScanPath] = []
-
-        for raw_uuid in uuid:
-            target = UUID(raw_uuid)
-            await _ensure_row_exists(ResourceKind.PRODUCT, target)
-            path = _resolve_resource_file(ResourceKind.PRODUCT, target, 'product.h5')
-            product = load_product(path)
-            positions = product.probe_positions
-
-            if len(positions) == 0:
-                raise ToolError(f'product {raw_uuid} has no probe positions')
-
-            scans.append(
-                ScanPath(
-                    label=product.metadata.name or raw_uuid[:8],
-                    x_m=[p.x_m for p in positions],
-                    y_m=[p.y_m for p in positions],
-                )
+        width_px: _PlotSizePx = 640,
+        height_px: _PlotSizePx = 640,
+    ) -> ToolResult:
+        plot = await _served(
+            service.render_probe_positions(
+                uuid, connect_path=connect_path, width_px=width_px, height_px=height_px
             )
-
-        plot = render_scan_paths(
-            scans, connect_path=connect_path, width_px=width_px, height_px=height_px
         )
-        return MCPImage(data=b64decode(plot.png_base64), format='png')
+        return _image_result(plot.png_base64, PlotImageInfo.model_validate(plot.model_dump()))
 
-    async def _fluorescence_pixel_geometry(product_uuid: str | None) -> PixelGeometry:
-        if product_uuid is None:
-            return _DEFAULT_FLUORESCENCE_PIXEL_GEOMETRY
-
-        product_target = UUID(product_uuid)
-        await _ensure_row_exists(ResourceKind.PRODUCT, product_target)
-        product_path = _resolve_resource_file(ResourceKind.PRODUCT, product_target, 'product.h5')
-        return load_product(product_path).object_.get_pixel_geometry()
-
-    @mcp.tool()
+    @mcp.tool(
+        output_schema=RenderedImageInfo.model_json_schema(),
+        **_tool_options(service.render_fluorescence_summary, 'Render all element maps summed'),
+    )
     async def render_fluorescence_summary(
-        uuid: str,
-        product_uuid: str | None = None,
+        uuid: UUID,
+        product_uuid: UUID | None = None,
         colormap: str = 'gray',
         transform: str = 'identity',
         value_min: float | None = None,
         value_max: float | None = None,
         clip: bool = False,
-    ) -> MCPImage:
-        """Render the elementwise sum of every element map in a fluorescence dataset."""
-        target = UUID(uuid)
-        await _ensure_row_exists(ResourceKind.FLUORESCENCE, target)
-        path = _resolve_resource_file(ResourceKind.FLUORESCENCE, target, 'fluorescence.h5')
-        dataset = load_fluorescence_data(path)
-        if not len(dataset):
-            raise ToolError('fluorescence dataset has no element maps')
+    ) -> ToolResult:
+        params = _render_params(colormap, transform, None, None, value_min, value_max, clip)
+        rendered = await _served(service.render_fluorescence_summary(uuid, product_uuid, params))
+        return _rendered_result(rendered)
 
-        summary = numpy.sum([emap.counts_per_second for emap in dataset], axis=0)
-        pixel_geometry = await _fluorescence_pixel_geometry(product_uuid)
-        params = _coerce_render_params_or_error(
-            colormap, transform, None, None, value_min, value_max, clip
-        )
-        try:
-            vp = build_visualization_real(summary, pixel_geometry, params, value_label='counts/s')
-        except RenderParamsError as exc:
-            raise ToolError(str(exc)) from exc
-        return MCPImage(data=product_to_png_bytes(vp), format='png')
-
-    @mcp.tool()
+    @mcp.tool(
+        output_schema=RenderedImageInfo.model_json_schema(),
+        **_tool_options(service.render_fluorescence_element, 'Render an element map'),
+    )
     async def render_fluorescence_element(
-        uuid: str,
+        uuid: UUID,
         name: str,
-        product_uuid: str | None = None,
+        product_uuid: UUID | None = None,
         colormap: str = 'gray',
         transform: str = 'identity',
         value_min: float | None = None,
         value_max: float | None = None,
         clip: bool = False,
-    ) -> MCPImage:
-        """Render one element map from a fluorescence dataset."""
-        target = UUID(uuid)
-        await _ensure_row_exists(ResourceKind.FLUORESCENCE, target)
-        path = _resolve_resource_file(ResourceKind.FLUORESCENCE, target, 'fluorescence.h5')
-        dataset = load_fluorescence_data(path)
-        matches = [emap for emap in dataset if emap.name == name]
-        if not matches:
-            available = ', '.join(emap.name for emap in dataset)
-            raise ToolError(f'element {name!r} not found; available: [{available}]')
-        emap = matches[0]
-
-        pixel_geometry = await _fluorescence_pixel_geometry(product_uuid)
-
-        params = _coerce_render_params_or_error(
-            colormap, transform, None, None, value_min, value_max, clip
+    ) -> ToolResult:
+        params = _render_params(colormap, transform, None, None, value_min, value_max, clip)
+        rendered = await _served(
+            service.render_fluorescence_element(uuid, name, product_uuid, params)
         )
-        try:
-            vp = build_visualization_real(
-                emap.counts_per_second,
-                pixel_geometry,
-                params,
-                value_label=f'{emap.name} counts/s',
+        return _rendered_result(rendered)
+
+    @mcp.tool(
+        output_schema=nullable_numbers_schema(ProbeMetricsRead),
+        **_tool_options(service.get_probe_metrics, 'Get probe metrics'),
+    )
+    async def get_probe_metrics(uuid: UUID) -> ProbeMetricsRead:
+        return await _served(service.get_probe_metrics(uuid))
+
+    @mcp.tool(
+        output_schema=nullable_numbers_schema(ObjectMetricsRead),
+        **_tool_options(service.get_object_metrics, 'Get object metrics'),
+    )
+    async def get_object_metrics(
+        uuid: UUID, erosion_divisor: _ErosionDivisor = 8
+    ) -> ObjectMetricsRead:
+        return await _served(service.get_object_metrics(uuid, erosion_divisor=erosion_divisor))
+
+    @mcp.tool(
+        output_schema=nullable_numbers_schema(ProbePositionsMetricsRead),
+        **_tool_options(service.get_probe_positions_metrics, 'Get probe-position metrics'),
+    )
+    async def get_probe_positions_metrics(uuid: UUID) -> ProbePositionsMetricsRead:
+        return await _served(service.get_probe_positions_metrics(uuid))
+
+    @mcp.tool(
+        output_schema=nullable_numbers_schema(ProbeComparisonRead),
+        **_tool_options(service.compare_probe, 'Compare probes'),
+    )
+    async def compare_probe(
+        uuid: UUID,
+        reference_uuid: _ReferenceUUID,
+        erosion_divisor: _ErosionDivisor = 8,
+        mad_threshold: _MadThreshold = 4.5,
+        resample_test: _ResampleTest = True,
+    ) -> ProbeComparisonRead:
+        return await _served(
+            service.compare_probe(
+                uuid,
+                reference_uuid,
+                erosion_divisor=erosion_divisor,
+                mad_threshold=mad_threshold,
+                resample_test=resample_test,
             )
-        except RenderParamsError as exc:
-            raise ToolError(str(exc)) from exc
-        return MCPImage(data=product_to_png_bytes(vp), format='png')
+        )
+
+    @mcp.tool(
+        output_schema=nullable_numbers_schema(ObjectComparisonRead),
+        **_tool_options(service.compare_object, 'Compare objects'),
+    )
+    async def compare_object(
+        uuid: UUID,
+        reference_uuid: _ReferenceUUID,
+        convention: _Convention = 'half_split',
+        snr_threshold: _SNRThreshold = 2.0,
+        erosion_divisor: _ErosionDivisor = 8,
+        resample_test: _ResampleTest = True,
+    ) -> ObjectComparisonRead:
+        return await _served(
+            service.compare_object(
+                uuid,
+                reference_uuid,
+                convention=convention,
+                snr_threshold=snr_threshold,
+                erosion_divisor=erosion_divisor,
+                resample_test=resample_test,
+            )
+        )
+
+    @mcp.tool(
+        output_schema=nullable_numbers_schema(ProbePositionsComparisonRead),
+        **_tool_options(service.compare_probe_positions, 'Compare probe positions'),
+    )
+    async def compare_probe_positions(
+        uuid: UUID, reference_uuid: _ReferenceUUID
+    ) -> ProbePositionsComparisonRead:
+        return await _served(service.compare_probe_positions(uuid, reference_uuid))
 
     mcp.mount(create_xraydb_mcp(), namespace='xraydb')
 

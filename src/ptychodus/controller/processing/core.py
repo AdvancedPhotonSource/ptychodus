@@ -15,7 +15,6 @@ from PyQt5.QtWidgets import (
 
 from ptychodus.api.reconstruct import (
     ReconstructorLibrary,
-    SubprocessReconstructor,
     TrainableReconstructor,
 )
 from ptychodus.model.observer import Observable, Observer
@@ -51,7 +50,7 @@ class _AlgorithmComboViewController(ParameterViewController, Observer):
     """A combo box whose items change with the library that offers them.
 
     ``ComboBoxParameterViewController`` fixes its items at construction,
-    which an algorithm list cannot be: selecting another backend replaces
+    which an algorithm list cannot be: selecting another library replaces
     every choice. Kept here rather than beside that one because the shared
     module is tested and this is panel wiring.
     """
@@ -228,9 +227,9 @@ class ProcessingController(Observer):
             algorithms = list(self._processing_api.available_algorithms(library))
 
             if not algorithms:
-                # The backend is registered but its packages are not
+                # The library is registered but its packages are not
                 # installed. It is still offered, so it needs somewhere to
-                # land rather than leaving the previous backend's panel up.
+                # land rather than leaving the previous library's panel up.
                 self._empty_page[library.casefold()] = self._stacked_widget.addWidget(
                     _centered_label(f'{library} is not installed.')
                 )
@@ -365,7 +364,9 @@ class ProcessingController(Observer):
             self._product_view_controller.get_widget().setCurrentIndex(output_product_index_odd)
 
     def _load_model(self) -> None:
-        name_filter = self._processing_api.get_model_file_filter()
+        description = self._processing_api.get_model_file_description()
+        extensions = self._processing_api.get_model_file_extensions()
+        name_filter = f'{description} ({" ".join(f"*{ext}" for ext in extensions)})'
         file_path, _ = self._file_dialog_factory.get_open_file_path(
             self._view, 'Load Model', name_filters=[name_filter], selected_name_filter=name_filter
         )
@@ -436,11 +437,7 @@ class ProcessingController(Observer):
         reconstructor = self._algorithm_parameter.get_current_reconstructor()
         is_trainable = isinstance(reconstructor, TrainableReconstructor)
 
-        if isinstance(reconstructor, SubprocessReconstructor):
-            is_trainable = reconstructor.is_trainable
-
-        if is_trainable:
-            assert isinstance(reconstructor, TrainableReconstructor)
+        if isinstance(reconstructor, TrainableReconstructor):
             is_model_loaded = reconstructor.is_model_loaded()
             self._actions_view.reconstruct_button.setText('Infer')
             self._actions_view.reconstruct_button.setEnabled(is_model_loaded)

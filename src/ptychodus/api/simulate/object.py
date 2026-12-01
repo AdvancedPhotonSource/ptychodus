@@ -1,7 +1,7 @@
-"""Object (transmission function) generation functions: STXM differential phase contrast, Paganin phase retrieval, random fields, simplex/fractal noise, dead-leaves models, and Siemens star resolution targets.
+"""Object (transmission function) generation functions: STXM differential phase contrast, Paganin phase retrieval, spectral refinement, random fields, simplex/fractal noise, dead-leaves models, and Siemens star resolution targets.
 
-Also home to :class:`ObjectGenerator`, the interface an object model is offered
-through. It sits beside the functions because it is how they are reached: a generator
+Also home to :class:`ObjectGenerator`, the interface an object generator is
+offered through. It sits beside the functions because it is how they are reached: a generator
 states what it accepts and turns one set of those values into an object, and the
 functions below are what it turns them with.
 """
@@ -9,31 +9,54 @@ functions below are what it turns them with.
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
-from typing import Final
+from dataclasses import dataclass, replace
+from enum import StrEnum
+from functools import partial
+from typing import Any, Final
 import logging
 import math
 
-from scipy.fft import fft2, fftfreq, ifft2
+from scipy.fft import fft2, fftfreq, ifft2, set_workers
 from scipy.interpolate import griddata
 from scipy.ndimage import gaussian_filter
 import numpy
 from pydantic import BaseModel
 
-from ..accumulate import DiffractionMoments, compute_diffraction_moments
-from ..assemble import AssembledDiffractionData
-from ..constants import TWO_PI_J
+from ..accumulate import DiffractionMoments, compute_diffraction_moments, compute_i0_scale
+from ..assemble import AssembledDiffractionData, DetectorCorrections
+from ..constants import PI, TWO_PI
+from ..fourier import fourier_gradient
 from ..geometry import ImageExtent, PixelGeometry
-from ..interpolate import lerp
+from ..moments import compute_intensity_moments
 from ..object import Object, ObjectGeometry, ObjectGeometryProvider, resample_object_layers
-from ..patch import accumulate_probe_intensity_on, iter_probe_patches_on
+from ..patch import (
+    accumulate_probe_intensity_on,
+    iter_probe_patches_on,
+    resolve_probe_patch_bounds_on,
+)
 from ..probe import Probe, ProbeEnsemble
 from ..probe_positions import ProbePosition, ProbePositionSequence
-from ..typing import BooleanArrayType, IntegerArrayType, RealArrayType
+from ..propagate import (
+    AngularSpectrumPropagator,
+    FresnelTransformPropagator,
+    Propagator,
+    PropagatorParameters,
+    choose_propagator,
+)
+from ..spectral import (
+    FourierSandwich,
+    PropagatorSandwich,
+    ShiftedProbeStack,
+    SpectralCovariance,
+    SpectralPreprocessing,
+    measure_corrected_intensities,
+)
+from ..typing import BooleanArrayType, ComplexArrayType, IntegerArrayType, RealArrayType
 
 __all__ = [
     'ObjectGenerator',
     'STXMDPCSignals',
+    'SpectralModulus',
     'compute_stxm_dpc_signals',
     'generate_dead_leaves_object',
     'generate_fractal_noise_object',
@@ -43,9 +66,10 @@ __all__ = [
     'generate_random_object',
     'generate_siemens_star_object',
     'generate_simplex_noise_object',
+    'generate_spectral_object',
     'generate_stxm_dpc_object',
     'generate_uniform_object',
-    'interpolate_scan_values',
+    'interpolate_position_values',
     'pad_object',
 ]
 
@@ -53,7 +77,7 @@ logger = logging.getLogger(__name__)
 
 
 class ObjectGenerator(ABC):
-    """An object model, and the options it accepts.
+    """An object generator, and the options it accepts.
 
     Stateless and configured per call: a generator holds no settings of its own, so it
     costs nothing to construct and two callers can drive the same one with different
@@ -67,7 +91,7 @@ class ObjectGenerator(ABC):
 
     What it returns is raw: a single layer on the provider's object grid, unpadded, at
     whatever modulus the model produces. Padding the canvas and scaling to the sample's
-    measured transmission are separate concerns from describing a specimen, and a
+    measured transmission are separate concerns from describing a sample, and a
     generator that applied either would be applying it twice.
     """
 
@@ -121,7 +145,7 @@ class ObjectGenerator(ABC):
         return False
 
 
-def interpolate_scan_values(
+def interpolate_position_values(
     geometry: ObjectGeometry,
     positions: ProbePositionSequence,
     values: RealArrayType,
@@ -198,7 +222,7 @@ class STXMDPCSignals:
     """
 
     indexes: IntegerArrayType
-    total_counts: RealArrayType
+    detector_sums: RealArrayType
     center_of_mass_x_px: RealArrayType
     center_of_mass_y_px: RealArrayType
 
@@ -207,7 +231,7 @@ class STXMDPCSignals:
         """The per-pattern rows of accumulated diffraction moments."""
         return cls(
             indexes=moments.indexes.copy(),
-            total_counts=moments.total_counts.copy(),
+            detector_sums=moments.detector_sums.copy(),
             center_of_mass_x_px=moments.center_of_mass_x_px.copy(),
             center_of_mass_y_px=moments.center_of_mass_y_px.copy(),
         )
@@ -217,7 +241,7 @@ def compute_stxm_dpc_signals(
     assembled_data: AssembledDiffractionData,
     *,
     max_patterns_per_chunk: int = 256,
-    i0_counts_by_index: Mapping[int, float] | None = None,
+    i0_by_index: Mapping[int, float] | None = None,
 ) -> STXMDPCSignals:
     """Measure each pattern's transmitted total and its intensity centroid.
 
@@ -234,9 +258,9 @@ def compute_stxm_dpc_signals(
 
     The total sums the whole inpainted frame; it is the absorption signal. Summing only
     the good pixels instead would let a beam that walks across a dead region with the
-    sample's phase gradient read as absorption. *i0_counts_by_index* holds the I0
+    sample's phase gradient read as absorption. *i0_by_index* holds the I0
     readings keyed by scan index, as
-    :meth:`ptychodus.api.probe_positions.ProbePositionSequence.get_probe_photon_counts_by_index`
+    :meth:`ptychodus.api.probe_positions.ProbePositionSequence.get_i0_by_index`
     gives them; each total is then scaled by ``mean(I0) / I0_j`` so beam decay does not
     read as absorption, and a reading at or below zero cannot correct anything and leaves
     its total unscaled.
@@ -273,42 +297,42 @@ def compute_stxm_dpc_signals(
         empty = numpy.zeros(0, dtype=numpy.float64)
         return STXMDPCSignals(
             indexes=indexes.copy(),
-            total_counts=empty,
+            detector_sums=empty,
             center_of_mass_x_px=empty.copy(),
             center_of_mass_y_px=empty.copy(),
         )
 
-    if i0_counts_by_index:
+    if i0_by_index:
         moments = moments.normalize_by_i0(
-            numpy.fromiter(i0_counts_by_index.keys(), dtype=numpy.intp),
-            numpy.fromiter(i0_counts_by_index.values(), dtype=numpy.float64),
+            numpy.fromiter(i0_by_index.keys(), dtype=numpy.intp),
+            numpy.fromiter(i0_by_index.values(), dtype=numpy.float64),
         )
 
     return STXMDPCSignals.from_moments(moments)
 
 
-def _pair_signals_with_positions(
-    signals: STXMDPCSignals, probe_positions: Iterable[ProbePosition]
+def _pair_indexes_with_positions(
+    indexes: IntegerArrayType, probe_positions: Iterable[ProbePosition], *, what: str
 ) -> tuple[BooleanArrayType, ProbePositionSequence]:
-    """The signals a position pairs with, and those positions, in signal order.
+    """The *indexes* a position pairs with, and those positions, in index order.
 
-    Signals pair with positions by index: duplicate positions average, a signal between
-    positions takes an interpolated one, and a signal outside the range of position
-    indexes is left out.
+    Rows pair with positions by index: duplicate positions average, a row between
+    positions takes an interpolated one, and a row outside the range of position
+    indexes is left out. *what* names the rows in messages.
 
     Raises:
-        ValueError: when no position pairs with any signal.
+        ValueError: when no position pairs with any index.
     """
     paired, paired_positions = ProbePositionSequence(list(probe_positions)).interpolate_at_indexes(
-        signals.indexes
+        indexes
     )
     num_skipped = int(numpy.count_nonzero(~paired))
 
     if num_skipped > 0:
-        logger.debug(f'Skipping {num_skipped} STXM-DPC signals outside the position indexes.')
+        logger.debug(f'Skipping {num_skipped} {what}s outside the position indexes.')
 
     if not paired.any():
-        raise ValueError('No probe position pairs with any STXM-DPC signal index!')
+        raise ValueError(f'No probe position pairs with any {what} index!')
 
     return paired, paired_positions
 
@@ -333,17 +357,12 @@ def _compute_probe_shadow_gradient(
     Derivatives are spectral, which a far-field probe supports because it is periodic on
     its FFT grid by construction.
     """
-    probe_geometry = probes.get_geometry()
     pixel_geometry = probes.get_pixel_geometry()
-    kx = 2 * numpy.pi * fftfreq(probe_geometry.width_px, d=pixel_geometry.width_m)
-    ky = 2 * numpy.pi * fftfreq(probe_geometry.height_px, d=pixel_geometry.height_m)
     shadow = numpy.zeros((len(positions), 2))
 
     for index, patch in enumerate(iter_probe_patches_on(probes, positions, geometry)):
         modes = patch.modes
-        spectrum = fft2(modes)
-        d_dx = numpy.asarray(ifft2(1j * kx[numpy.newaxis, numpy.newaxis, :] * spectrum))
-        d_dy = numpy.asarray(ifft2(1j * ky[numpy.newaxis, :, numpy.newaxis] * spectrum))
+        d_dy, d_dx = fourier_gradient(modes, pixel_geometry)
         conjugate = numpy.conj(modes)
         local = transmission[patch.bounds.y_slice, patch.bounds.x_slice]
         weight = numpy.sum(local * numpy.sum(numpy.square(numpy.abs(modes)), axis=0))
@@ -383,8 +402,8 @@ def _integrate_gradient(
             [-gradient_y[::-1, :], -gradient_y[::-1, ::-1]],
         ]
     )
-    kx = 2 * numpy.pi * fftfreq(2 * width_px, d=pixel_geometry.width_m)
-    ky = 2 * numpy.pi * fftfreq(2 * height_px, d=pixel_geometry.height_m)
+    kx = TWO_PI * fftfreq(2 * width_px, d=pixel_geometry.width_m)
+    ky = TWO_PI * fftfreq(2 * height_px, d=pixel_geometry.height_m)
     KY, KX = numpy.meshgrid(ky, kx, indexing='ij')  # noqa: N806
     denominator = numpy.square(KX) + numpy.square(KY) + regularization_per_m2
     denominator[0, 0] = 1.0
@@ -408,14 +427,14 @@ def generate_stxm_dpc_object(
 ) -> Object:
     """Generate a coarse complex object from far-field data by STXM differential phase contrast.
 
-    The amplitude is the STXM one: per-position totals mapped onto the object grid. With
+    The amplitude is the STXM one: per-position detector sums mapped onto the object grid. With
     *incident_photon_count*, the unattenuated incident photon count, they are divided by it, so the
     modulus is the sample's amplitude transmission. Without it they are divided by their
     mean over the supported region, a dimensionless contrast map that a position
     recording the unobstructed beam brings to unit modulus once a caller scales it to the
     sample's mean opacity.
 
-    The totals and the gradients are mapped by :func:`interpolate_scan_values`, linearly
+    The detector sums and the gradients are mapped by :func:`interpolate_position_values`, linearly
     between the positions. A given `probe`, whose incoherent modes are summed, sets the
     supported region -- where the gradient is integrated and the transmission is
     referenced -- to its illumination rather than the hull of the positions.
@@ -502,10 +521,12 @@ def generate_stxm_dpc_object(
             f'The incident photon count must be positive, not {incident_photon_count}!'
         )
 
-    paired, positions = _pair_signals_with_positions(signals, probe_positions)
+    paired, positions = _pair_indexes_with_positions(
+        signals.indexes, probe_positions, what='STXM-DPC signal'
+    )
     probes = None if probe is None else ProbeEnsemble.from_probe(probe)
 
-    total_counts = signals.total_counts[paired]
+    detector_sums = signals.detector_sums[paired]
     centroid_x_px = signals.center_of_mass_x_px[paired]
     centroid_y_px = signals.center_of_mass_y_px[paired]
     finite = numpy.isfinite(centroid_x_px) & numpy.isfinite(centroid_y_px)
@@ -516,14 +537,14 @@ def generate_stxm_dpc_object(
         deviation_x_px[finite] = centroid_x_px[finite] - numpy.mean(centroid_x_px[finite])
         deviation_y_px[finite] = centroid_y_px[finite] - numpy.mean(centroid_y_px[finite])
 
-    radians_per_px_x = 2 * numpy.pi / (detector_extent.width_px * geometry.pixel_width_m)
-    radians_per_px_y = 2 * numpy.pi / (detector_extent.height_px * geometry.pixel_height_m)
-    grids, scanned = interpolate_scan_values(
+    radians_per_px_x = TWO_PI / (detector_extent.width_px * geometry.pixel_width_m)
+    radians_per_px_y = TWO_PI / (detector_extent.height_px * geometry.pixel_height_m)
+    grids, scanned = interpolate_position_values(
         geometry,
         positions,
         numpy.column_stack(
             (
-                total_counts,
+                detector_sums,
                 radians_per_px_x * deviation_x_px,
                 radians_per_px_y * deviation_y_px,
             )
@@ -543,13 +564,13 @@ def generate_stxm_dpc_object(
     if probes is not None and correct_shadow:
         shadow = _compute_probe_shadow_gradient(transmission, probes, positions, geometry)
         shadow -= numpy.mean(shadow, axis=0)
-        shadow_grids, _ = interpolate_scan_values(geometry, positions, shadow, probes=probes)
+        shadow_grids, _ = interpolate_position_values(geometry, positions, shadow, probes=probes)
         gradient_x = gradient_x - shadow_grids[0]
         gradient_y = gradient_y - shadow_grids[1]
 
     if regularization_fov_fraction > 0.0:
         cutoff_wavelength_m = regularization_fov_fraction * max(geometry.width_m, geometry.height_m)
-        regularization_per_m2 = (2 * numpy.pi / cutoff_wavelength_m) ** 2
+        regularization_per_m2 = (TWO_PI / cutoff_wavelength_m) ** 2
     else:
         regularization_per_m2 = 0.0
 
@@ -588,7 +609,7 @@ def generate_paganin_object(
     """Generate a complex object via Paganin single-material phase retrieval on an STXM-like intensity image.
 
     See D. Paganin et al., J. Microsc. 206, 33 (2002). The intensity image
-    I(x,y) is the per-position totals of `signals`, mapped onto the object grid as
+    I(x,y) is the per-position detector sums of `signals`, mapped onto the object grid as
     :func:`generate_stxm_dpc_object` maps them, and normalized by its mean over the
     supported region -- the illumination of a given `probe`, or the hull of the
     positions -- to approximate I/I_0. It is then low-pass filtered to recover the projected thickness
@@ -606,11 +627,13 @@ def generate_paganin_object(
     if delta_over_beta <= 0.0:
         raise ValueError('delta/beta ratio must be strictly positive!')
 
-    paired, positions = _pair_signals_with_positions(signals, probe_positions)
-    grids, scanned = interpolate_scan_values(
+    paired, positions = _pair_indexes_with_positions(
+        signals.indexes, probe_positions, what='STXM-DPC signal'
+    )
+    grids, scanned = interpolate_position_values(
         geometry,
         positions,
-        signals.total_counts[paired],
+        signals.detector_sums[paired],
         probes=None if probe is None else ProbeEnsemble.from_probe(probe),
     )
     intensity = grids[0]
@@ -620,18 +643,26 @@ def generate_paganin_object(
         raise ValueError('Mean STXM intensity must be positive!')
 
     intensity_normalized = intensity / mean_intensity
+    # Mirrored to twice its size, the image is even and periodic, so the FFT filter
+    # carries no edge across to the opposite one.
+    extended = numpy.block(
+        [
+            [intensity_normalized, intensity_normalized[:, ::-1]],
+            [intensity_normalized[::-1, :], intensity_normalized[::-1, ::-1]],
+        ]
+    )
 
     pixel_geometry = geometry.get_pixel_geometry()
-    kx = 2 * numpy.pi * fftfreq(geometry.width_px, d=pixel_geometry.width_m)
-    ky = 2 * numpy.pi * fftfreq(geometry.height_px, d=pixel_geometry.height_m)
+    kx = TWO_PI * fftfreq(2 * geometry.width_px, d=pixel_geometry.width_m)
+    ky = TWO_PI * fftfreq(2 * geometry.height_px, d=pixel_geometry.height_m)
     KY, KX = numpy.meshgrid(ky, kx, indexing='ij')  # noqa: N806
     K2 = numpy.square(KX) + numpy.square(KY)  # noqa: N806
 
     filter_denominator = (
-        1.0 + delta_over_beta * propagation_distance_m * photon_wavelength_m * K2 / (4 * numpy.pi)
+        1.0 + delta_over_beta * propagation_distance_m * photon_wavelength_m * K2 / (4 * PI)
     )
-    filtered = numpy.real(numpy.asarray(ifft2(fft2(intensity_normalized) / filter_denominator)))
-    filtered = numpy.clip(filtered, small_value, None)
+    filtered = numpy.real(numpy.asarray(ifft2(fft2(extended) / filter_denominator)))
+    filtered = numpy.clip(filtered[: geometry.height_px, : geometry.width_px], small_value, None)
 
     exponent = 0.5 * (1.0 + 1j * delta_over_beta)
     array = numpy.power(filtered.astype(complex), exponent)[numpy.newaxis, :, :]
@@ -643,16 +674,520 @@ def generate_paganin_object(
     )
 
 
+class SpectralModulus(StrEnum):
+    """Where :func:`generate_spectral_object` takes the estimate's modulus from."""
+
+    START = 'start'
+    """The start's, smoothed over the probe's RMS radius; uniform without a start."""
+    ESTIMATE = 'estimate'
+    """The refinement's own, which also measures how strongly the sample scatters."""
+    REFERENCE = 'reference'
+    """The refinement's own divided pixel by pixel by the same refinement of an empty
+    object, which cancels how unevenly the probe positions sample the canvas; L. Valzania,
+    J. Dong and S. Gigan, Opt. Lett. 46, 1357 (2021), Appendix E."""
+
+
+def _build_propagator_pair(
+    parameters: PropagatorParameters, *, far_field: bool
+) -> tuple[Propagator, Propagator]:
+    """The detector propagator of the multislice forward model, and its adjoint.
+
+    Far field is the Fresnel transform onto the reciprocal grid; near field is the
+    propagator :func:`ptychodus.api.propagate.choose_propagator` samples correctly. The
+    adjoint is the same propagator over the negated distance: the exact inverse of a
+    single-FFT propagator, which is unitary, and the conjugate transfer function of the
+    angular spectrum, which is its adjoint with or without the evanescent cutoff.
+    """
+    backward_parameters = replace(
+        parameters, propagation_distance_m=-parameters.propagation_distance_m
+    )
+
+    if far_field:
+        return FresnelTransformPropagator(parameters), FresnelTransformPropagator(
+            backward_parameters
+        )
+
+    forward, _ = choose_propagator(parameters)
+
+    if isinstance(forward, AngularSpectrumPropagator):
+        return forward, AngularSpectrumPropagator(backward_parameters)
+
+    return forward, FresnelTransformPropagator(backward_parameters)
+
+
+def _correlate(a: RealArrayType, b: RealArrayType) -> float:
+    """Pearson's correlation of *a* and *b*; zero when either is constant."""
+    a = a - numpy.mean(a)
+    b = b - numpy.mean(b)
+    denominator = float(numpy.linalg.norm(a) * numpy.linalg.norm(b))
+    return float(numpy.sum(a * b)) / denominator if denominator > 0.0 else 0.0
+
+
+def _predict_empty_intensities(
+    chunk: slice, *, probes: ShiftedProbeStack, sandwich: PropagatorSandwich | FourierSandwich
+) -> RealArrayType:
+    """``sum_k |D P_jk|^2`` for the placements in *chunk*: the patterns of an empty object."""
+    return sandwich.predict_intensities(probes.get(chunk))
+
+
+class _SpectralRefinement:
+    """Power-method steps with ``Z + shift I``, each finalized as the estimate is returned.
+
+    With a *reference* operator, the refinement of an empty object steps in lockstep from
+    the support, and the estimate's modulus is divided by its; with a *start_modulus*,
+    the estimate takes that modulus and keeps only its phase.
+    """
+
+    def __init__(
+        self,
+        covariance: SpectralCovariance,
+        *,
+        reference: SpectralCovariance | None,
+        shift: float,
+        support: BooleanArrayType,
+        start_modulus: RealArrayType | None,
+        reference_floor: float,
+    ) -> None:
+        self._covariance = covariance
+        self._reference = reference
+        self._shift = shift
+        self._support = support
+        self._start_modulus = start_modulus
+        self._reference_floor = reference_floor
+
+    def _step(self, covariance: SpectralCovariance, vector: ComplexArrayType) -> ComplexArrayType:
+        product = covariance.matvec(vector) + self._shift * vector
+        return product / numpy.linalg.norm(product)
+
+    def finalize(
+        self, vector: ComplexArrayType, reference_vector: ComplexArrayType | None
+    ) -> ComplexArrayType:
+        """The canvas the generator returns for *vector*: its modulus replaced or divided as
+        configured, its phase fixed so the sum over the support is real and positive, unit
+        mean modulus over the support and one beyond it.
+
+        Raises:
+            ValueError: if the estimate vanishes on the support.
+        """
+        estimate = vector.reshape(self._support.shape)
+
+        if self._start_modulus is not None:
+            estimate = self._start_modulus * numpy.exp(1j * numpy.angle(estimate))
+        elif reference_vector is not None:
+            reference_modulus = numpy.abs(reference_vector.reshape(self._support.shape))
+            floor = self._reference_floor * float(reference_modulus[self._support].max())
+            estimate = estimate / numpy.maximum(reference_modulus, floor)
+
+        supported_sum = numpy.sum(estimate[self._support])
+
+        if abs(supported_sum) > 0.0:
+            estimate = estimate * (abs(supported_sum) / supported_sum)
+
+        mean_modulus = float(numpy.mean(numpy.abs(estimate[self._support])))
+
+        if not mean_modulus > 0.0:
+            raise ValueError('The spectral estimate vanishes on the illuminated region!')
+
+        return numpy.where(self._support, estimate / mean_modulus, 1.0 + 0.0j)
+
+    def run(
+        self, start: ComplexArrayType, *, num_iterations: int, stop_when_residual_rises: bool
+    ) -> ComplexArrayType:
+        """The finalized estimate after *num_iterations* steps from *start*, or, when
+        *stop_when_residual_rises*, after the step whose amplitude residual is lowest before
+        the first that does not lower it; never before the first step."""
+        vector = start / numpy.linalg.norm(start)
+        reference_vector: ComplexArrayType | None = (
+            None
+            if self._reference is None
+            else self._support.ravel().astype(numpy.complex128)
+            / math.sqrt(numpy.count_nonzero(self._support))
+        )
+        best: ComplexArrayType | None = None
+        best_iteration = 0
+        best_residual = math.inf
+        residuals: list[float] = []
+
+        for iteration in range(1, num_iterations + 1):
+            vector = self._step(self._covariance, vector)
+
+            if self._reference is not None and reference_vector is not None:
+                reference_vector = self._step(self._reference, reference_vector)
+
+            estimate = self.finalize(vector, reference_vector)
+
+            if not stop_when_residual_rises:
+                best, best_iteration = estimate, iteration
+                continue
+
+            residual = self._covariance.measure_amplitude_residual(estimate)
+            residuals.append(residual)
+
+            if best is None or residual < best_residual:
+                best, best_iteration, best_residual = estimate, iteration, residual
+            else:
+                break
+
+        if best is None:
+            raise ValueError('The refinement needs at least one iteration!')
+
+        if stop_when_residual_rises:
+            logger.debug(f'Spectral amplitude residuals {residuals}.')
+            logger.info(
+                f'Spectral refinement stopped after {best_iteration} of {num_iterations}'
+                f' iterations at amplitude residual {best_residual:.4g}.'
+            )
+
+        return best
+
+
+def _compute_rms_radius_px(probe_modes: ComplexArrayType) -> float:
+    """The RMS radius of the probe's summed intensity about its centroid, in pixels.
+
+    Raises:
+        ValueError: if the probe carries no intensity.
+    """
+    intensity = numpy.sum(numpy.square(numpy.abs(probe_modes)), axis=0)
+    moments = compute_intensity_moments(intensity)
+
+    if moments.total <= 0.0:
+        raise ValueError('Probe carries no intensity!')
+
+    return math.sqrt(float(moments.covariance_xx_px2 + moments.covariance_yy_px2))
+
+
+def generate_spectral_object(
+    geometry: ObjectGeometry,
+    assembled_data: AssembledDiffractionData,
+    probe_positions: Iterable[ProbePosition],
+    *,
+    probe: Probe,
+    photon_wavelength_m: float,
+    propagation_distance_m: float,
+    far_field: bool,
+    start: Object | None = None,
+    num_iterations: int = 3,
+    stop_when_residual_rises: bool = False,
+    preprocessing: SpectralPreprocessing = SpectralPreprocessing.IDENTITY,
+    lower_bound: float = 0.25,
+    threshold_fraction: float = 0.2,
+    modulus: SpectralModulus = SpectralModulus.START,
+    i0_by_index: Mapping[int, float] | None = None,
+    support_fraction: float = 0.05,
+    reference_floor: float = 1e-6,
+    max_patterns_per_chunk: int = 64,
+    max_cached_bytes: int = 1 << 30,
+    workers: int = -1,
+    min_probe_consistency: float = 0.5,
+) -> Object:
+    """Generate a complex object by spectral refinement of *start* with every pixel of the patterns.
+
+    The refinement takes power-method steps with ``Z + sigma I``, where
+
+        Z = sum_j sum_k S_jk^H diag(T(y_j)) S_jk,    S_jk psi = D(P_jk * psi[patch_j]),
+
+    ``P_jk`` is incoherent mode ``k`` of the `probe`, placed at position ``j`` as the
+    multislice forward model places it, ``D`` the detector propagator and ``T`` the
+    `preprocessing` of the normalized intensities ``y_j``. The shift ``sigma`` is
+    ``lower_bound`` times the peak summed illumination for
+    :attr:`SpectralPreprocessing.OPTIMAL`, whose weights are no lower than
+    ``-lower_bound``, and zero otherwise: it makes ``Z + sigma I`` positive semidefinite
+    without changing its eigenvectors, so the steps follow the largest eigenvalues rather
+    than the most negative. ``Z`` is the operator of L. Valzania, J. Dong and S. Gigan,
+    Opt. Lett. 46, 1357 (2021), Appendix C (reference code
+    https://github.com/comediaLKB/ptychography-spectral), applied matrix-free: a forward
+    pass, a weight and an adjoint pass per pattern, batched over `max_patterns_per_chunk`
+    patterns at once. A Fresnel-transform ``D`` needs one FFT pair per pattern and mode,
+    its quadratic phases folded into the probe and the weights.
+
+    With `stop_when_residual_rises`, as the paper stops, each step's estimate -- finalized
+    as it would be returned -- is scored by its amplitude residual
+    (:meth:`~ptychodus.api.spectral.SpectralCovariance.measure_amplitude_residual`), and
+    the steps stop at the first that does not lower it, or after `num_iterations`; the
+    estimate with the lowest residual is returned, never before the first step. Without
+    it, exactly `num_iterations` steps are taken.
+
+    The spectral estimate proper is ``Z``'s leading eigenvector, and on measured data it
+    is the wrong target. With a focused probe on a canvas many probe widths across,
+    ``Z`` acts locally and its leading eigenvalues lie within about a percent of each
+    other; each of their eigenvectors concentrates on a different patch of the most
+    strongly scattering features, and its modulus measures scattering strength rather
+    than transmission. A few steps from a start spread over the whole field resolve the
+    local structure, whose gaps are large, before the global competition, whose gaps are
+    small, can concentrate the estimate; every further step sharpens detail where the
+    probe is right and amplifies its error where it is not, which the residual measures.
+    `start`, an object on *geometry*'s canvas such as the STXM-DPC estimate, supplies
+    the low-resolution object; without one the steps start from the illuminated region,
+    uniformly.
+
+    The estimate's phase is the refinement's. Its modulus is the start's smoothed over
+    the probe's RMS radius with :attr:`SpectralModulus.START`, which keeps the
+    low-resolution transmission the start measured and drops detail finer than the
+    probe that a noisy start carries, and uniform without a start; with
+    :attr:`SpectralModulus.ESTIMATE` it is the refinement's own, which carries an
+    absorbing sample's transmission but also the scattering-strength bias above. With
+    :attr:`SpectralModulus.REFERENCE` it is the refinement's own divided pixel by pixel
+    by that of the same number of steps on an empty object, whose patterns are
+    ``sum_k |D P_jk|^2``, from the illuminated region, uniformly (the paper's Appendix
+    E). That cancels how unevenly the positions sample the canvas, not the start's own
+    modulus, and not the scattering-strength bias; the divisor is floored at
+    `reference_floor` of its peak over the support.
+
+    The intensities are corrected for any detector background or flat field the data
+    still carries, as ``(pattern - background) / flat_field`` clipped at zero, and their
+    bad pixels widened by the pixels those maps make unusable take zero weight, so a gap
+    or masked beamstop leaves ``Z`` exactly. With `i0_by_index`, keyed by scan
+    index, each pattern is scaled by ``mean(I0) / I0_j`` as
+    :func:`ptychodus.api.accumulate.compute_i0_scale` gives it. The stack is then divided
+    by its mean over every good pixel of every pattern, the normalization under which
+    W. Luo, W. Alghamdi and Y. M. Lu, IEEE Trans. Signal Process. 67, 2347 (2019), find
+    ``1 - 1/y`` uniformly optimal; the absorption contrast between positions survives,
+    which dividing each pattern by its own mean would discard.
+
+    :attr:`SpectralPreprocessing.IDENTITY` weights every pixel by its intensity, so the
+    dark field, where the detail finer than the probe is recorded, takes part.
+    :attr:`SpectralPreprocessing.OPTIMAL` floors every intensity below ``1 / (1 +
+    lower_bound)`` of the mean at ``-lower_bound``, the shot-noise-limited and zero
+    counts of a photon-counting detector among them.
+    :attr:`SpectralPreprocessing.THRESHOLD` sets the brightest `threshold_fraction` of
+    good pixels to one, found over a float32 copy of every good pixel, the one temporary
+    the size of the data. Patterns pair with positions by index; one outside the range
+    of position indexes is left out. The estimate is only as good as the probe it
+    assumes, its defocus above all; a warning is logged when the correlation over the
+    good pixels between the mean corrected pattern and the far-field intensity the probe
+    alone predicts, ``sum_k |D P_k|^2``, falls below `min_probe_consistency`.
+
+    The phase is fixed so the sum over the support -- where the summed illumination
+    reaches `support_fraction` of its peak -- is real and positive, and the modulus is
+    scaled to a mean of one there; pixels beyond the support are one.
+
+    Up to `max_cached_bytes`, what every product reuses is computed once and kept: the
+    weights first, at four bytes a detector pixel, then the empty object's weights for
+    :attr:`SpectralModulus.REFERENCE`, then the probe shifted onto every position, at
+    eight a pixel and mode; each pattern's waves are single precision, and the products
+    accumulate in double. What does not fit is recomputed for each chunk
+    of every product, which changes the cost but not the result. `workers` is the number
+    of FFT threads, as :func:`scipy.fft.set_workers` takes it.
+
+    Raises:
+        ValueError: if a tunable is out of range, the probe's pixels differ from the
+            object's or its extent from the patterns', the start is not on the canvas,
+            no position pairs with any pattern, or the good pixels hold no signal.
+    """
+    if num_iterations < 1:
+        raise ValueError('The refinement needs at least one iteration!')
+
+    if not 0.0 <= lower_bound <= 1.0:
+        raise ValueError('The lower bound must lie in [0, 1]!')
+
+    if not 0.0 < threshold_fraction <= 1.0:
+        raise ValueError('The threshold fraction must lie in (0, 1]!')
+
+    if not 0.0 < support_fraction <= 1.0:
+        raise ValueError('Support fraction must lie in (0, 1]!')
+
+    if not 0.0 < reference_floor < 1.0:
+        raise ValueError('The reference floor must lie in (0, 1)!')
+
+    if max_patterns_per_chunk < 1:
+        raise ValueError('Chunks must hold at least one pattern!')
+
+    if max_cached_bytes < 0:
+        raise ValueError('The cache budget must be non-negative!')
+
+    if far_field and propagation_distance_m == 0.0:
+        raise ValueError('Far-field propagation requires a nonzero distance!')
+
+    pixel_geometry = geometry.get_pixel_geometry()
+    probe_pixel_geometry = probe.get_pixel_geometry()
+
+    if not (
+        math.isclose(probe_pixel_geometry.width_m, pixel_geometry.width_m, rel_tol=1e-6)
+        and math.isclose(probe_pixel_geometry.height_m, pixel_geometry.height_m, rel_tol=1e-6)
+    ):
+        raise ValueError(
+            f'Probe pixels ({probe_pixel_geometry}) differ from object pixels'
+            f' ({pixel_geometry}); resample the probe onto the object grid first.'
+        )
+
+    canvas_shape = (geometry.height_px, geometry.width_px)
+    start_array = None if start is None else start.get_layers_flattened()
+
+    if start_array is not None and start_array.shape != canvas_shape:
+        raise ValueError(
+            f'The {start_array.shape} start is not on the {canvas_shape} object canvas!'
+        )
+
+    patterns = assembled_data.get_patterns()
+    modes = probe.get_array()
+    probe_extent_px = modes.shape[-2:]
+
+    if patterns.shape[-2:] != probe_extent_px:
+        raise ValueError(
+            f'Patterns of shape {patterns.shape[-2:]} do not match the {probe_extent_px} probe!'
+        )
+
+    indexes = numpy.asarray(assembled_data.get_indexes())
+    paired, positions = _pair_indexes_with_positions(
+        indexes, probe_positions, what='diffraction pattern'
+    )
+    pattern_rows = numpy.flatnonzero(paired)
+    chunks = [
+        slice(begin, min(begin + max_patterns_per_chunk, pattern_rows.size))
+        for begin in range(0, pattern_rows.size, max_patterns_per_chunk)
+    ]
+
+    probe_ensemble = ProbeEnsemble.from_probe(probe)
+    patch_bounds = resolve_probe_patch_bounds_on(probe_ensemble.get_geometry(), positions, geometry)
+    illumination = accumulate_probe_intensity_on(probe_ensemble, positions, geometry)
+    peak = float(illumination.max())
+
+    if not peak > 0.0:
+        raise ValueError('The probe illuminates nothing on the object canvas!')
+
+    support = illumination >= support_fraction * peak
+
+    corrections = DetectorCorrections(
+        background=assembled_data.get_background(),
+        flat_field=assembled_data.get_flat_field(),
+        subtract_background=True,
+        divide_flat_field=True,
+    )
+    good_pixels = numpy.logical_not(
+        corrections.apply_to_bad_pixels(assembled_data.get_bad_pixels())
+    )
+    i0_scale = (
+        compute_i0_scale(
+            indexes[pattern_rows],
+            numpy.fromiter(i0_by_index.keys(), dtype=numpy.intp),
+            numpy.fromiter(i0_by_index.values(), dtype=numpy.float64),
+        )
+        if i0_by_index
+        else numpy.ones(pattern_rows.size)
+    )
+    forward, backward = _build_propagator_pair(
+        PropagatorParameters(
+            wavelength_m=photon_wavelength_m,
+            width_px=probe_extent_px[1],
+            height_px=probe_extent_px[0],
+            pixel_width_m=probe_pixel_geometry.width_m,
+            pixel_height_m=probe_pixel_geometry.height_m,
+            propagation_distance_m=propagation_distance_m,
+        ),
+        far_field=far_field,
+    )
+    sandwich = (
+        FourierSandwich(forward)
+        if isinstance(forward, FresnelTransformPropagator)
+        else PropagatorSandwich(forward, backward)
+    )
+
+    # The cache holds the weights first, then the empty object's, then the shifted probes.
+    weight_bytes = (
+        pattern_rows.size * math.prod(probe_extent_px) * numpy.dtype(numpy.float32).itemsize
+    )
+    budget = max_cached_bytes
+    caches_weights = weight_bytes <= budget
+    budget -= weight_bytes if caches_weights else 0
+    caches_reference_weights = modulus is SpectralModulus.REFERENCE and weight_bytes <= budget
+    budget -= weight_bytes if caches_reference_weights else 0
+    covariance_options: dict[str, Any] = dict(
+        chunks=chunks,
+        bounds=patch_bounds,
+        geometry=geometry,
+        sandwich=sandwich,
+        good_pixels=good_pixels,
+        preprocessing=preprocessing,
+        lower_bound=lower_bound,
+        threshold_fraction=threshold_fraction,
+    )
+
+    with set_workers(workers):
+        probes = ShiftedProbeStack(
+            modes,
+            patch_bounds,
+            chunks,
+            prepare=sandwich.prepare_probes,
+            cached=pattern_rows.size * modes.size * numpy.dtype(numpy.complex64).itemsize <= budget,
+        )
+        covariance = SpectralCovariance(
+            intensities=partial(
+                measure_corrected_intensities,
+                patterns=patterns,
+                pattern_rows=pattern_rows,
+                corrections=corrections,
+                i0_scale=i0_scale,
+            ),
+            probes=probes,
+            cache_weights=caches_weights,
+            **covariance_options,
+        )
+        reference = (
+            SpectralCovariance(
+                intensities=partial(_predict_empty_intensities, probes=probes, sandwich=sandwich),
+                probes=probes,
+                cache_weights=caches_reference_weights,
+                **covariance_options,
+            )
+            if modulus is SpectralModulus.REFERENCE
+            else None
+        )
+        refinement = _SpectralRefinement(
+            covariance,
+            reference=reference,
+            # The optimal weights are no lower than -lower_bound and D^H D is at most the
+            # identity, so Z is no lower than -lower_bound times the peak illumination.
+            shift=lower_bound * peak if preprocessing == SpectralPreprocessing.OPTIMAL else 0.0,
+            support=support,
+            start_modulus=(
+                (
+                    numpy.ones(canvas_shape)
+                    if start_array is None
+                    else gaussian_filter(numpy.abs(start_array), _compute_rms_radius_px(modes))
+                )
+                if modulus is SpectralModulus.START
+                else None
+            ),
+            reference_floor=reference_floor,
+        )
+        array = refinement.run(
+            (
+                support.astype(numpy.complex128)
+                if start_array is None
+                else start_array.astype(numpy.complex128)
+            ).ravel(),
+            num_iterations=num_iterations,
+            stop_when_residual_rises=stop_when_residual_rises,
+        )
+        predicted = numpy.sum(numpy.square(numpy.abs(forward.propagate(modes))), axis=0)
+
+    consistency = _correlate(covariance.mean_pattern[good_pixels], predicted[good_pixels])
+    logger.debug(f'The probe predicts the mean pattern with correlation {consistency:.3f}.')
+
+    if consistency < min_probe_consistency:
+        logger.warning(
+            f'The probe predicts the mean diffraction pattern poorly (correlation'
+            f' {consistency:.2f}), so the spectral refinement follows its errors; an'
+            ' average-pattern probe at the measured defocus reproduces it.'
+        )
+
+    return Object(
+        array=array[numpy.newaxis, :, :].astype(complex),
+        pixel_geometry=pixel_geometry,
+        center=geometry.get_center(),
+    )
+
+
 def generate_uniform_object(geometry: ObjectGeometry, *, amplitude: float = 1.0) -> Object:
     """Generate a featureless object of uniform *amplitude* and zero phase.
 
-    The starting guess for a reconstruction that asserts nothing about the structure of
+    The initial guess for a reconstruction that asserts nothing about the structure of
     the sample, as distinct from :func:`generate_random_object` with its deviations set
     to zero -- which computes the same array, but reads as though the result were random.
 
     The default is a transparent sample. An amplitude below one asserts uniform
     absorption instead, which is what a measured mean transmission states: the exit wave
-    then predicts the pattern totals the detector recorded rather than the unobstructed
+    then predicts the detector sums the detector recorded rather than the unobstructed
     beam.
     """
     array = numpy.full((1, geometry.height_px, geometry.width_px), amplitude, dtype=complex)
@@ -670,14 +1205,14 @@ def generate_random_object(
     *,
     amplitude_mean: float,
     amplitude_deviation: float,
-    phase_mean_tr: float,
-    phase_deviation_tr: float,
+    phase_mean_rad: float,
+    phase_deviation_rad: float,
     blur_deviation_px: float,
 ) -> Object:
     """Generate a random complex object from Gaussian amplitude and phase distributions, with optional Gaussian blur.
 
-    Phase is in turns, as the ``_tr`` suffixes say: the array is
-    ``amplitude * exp(2*pi*j * phase)``, so a `phase_mean_tr` of 0.5 is half a turn.
+    Phase is in radians, as the ``_rad`` suffixes say: the array is
+    ``amplitude * exp(1j * phase)``, so a `phase_mean_rad` of pi is half a cycle.
     """
     object_shape = (1, geometry.height_px, geometry.width_px)
 
@@ -687,8 +1222,8 @@ def generate_random_object(
         object_shape,
     )
     phase = rng.normal(
-        phase_mean_tr,
-        phase_deviation_tr,
+        phase_mean_rad,
+        phase_deviation_rad,
         object_shape,
     )
 
@@ -697,7 +1232,7 @@ def generate_random_object(
         amplitude = gaussian_filter(amplitude, sigma=blur_deviation_px)
         phase = gaussian_filter(phase, sigma=blur_deviation_px)
 
-    array = amplitude * numpy.exp(TWO_PI_J * phase)
+    array = amplitude * numpy.exp(1j * phase)
 
     return Object(
         array=array.astype('complex'),
@@ -709,7 +1244,12 @@ def generate_random_object(
 def generate_gaussian_random_field_object(
     rng: numpy.random.Generator, geometry: ObjectGeometry, *, correlation_length_px: float
 ) -> Object:
-    """Generate a complex-valued Gaussian random field via spectral synthesis."""
+    """Generate a complex-valued Gaussian random field via spectral synthesis.
+
+    The field has zero mean, and its real and imaginary parts each have unit variance
+    whatever the canvas size: the power spectrum is scaled to unit mean and the inverse
+    transform is orthonormal, so the variance is the spectrum's mean.
+    """
     # white noise in Fourier space
     object_shape = (1, geometry.height_px, geometry.width_px)
     noise = rng.normal(size=object_shape) + 1j * rng.normal(size=object_shape)
@@ -721,11 +1261,15 @@ def generate_gaussian_random_field_object(
     K2 = numpy.square(KX) + numpy.square(KY)  # noqa: N806
 
     # power spectrum: Gaussian envelope to control correlation length
-    power_spectrum = numpy.exp(-0.5 * (2 * numpy.pi * correlation_length_px) ** 2 * K2)
+    power_spectrum = numpy.exp(-0.5 * (TWO_PI * correlation_length_px) ** 2 * K2)
     power_spectrum[0, 0] = 0  # zero mean
+    mean_power = numpy.mean(power_spectrum)
+
+    if mean_power > 0.0:
+        power_spectrum /= mean_power
 
     # shape noise with power spectrum and back-transform
-    field = numpy.asarray(ifft2(noise * numpy.sqrt(power_spectrum)))
+    field = numpy.asarray(ifft2(noise * numpy.sqrt(power_spectrum), norm='ortho'))
 
     return Object(
         array=field,
@@ -802,7 +1346,7 @@ def _generate_simplex_noise(
     grad_shape_y = numpy.ceil(geometry_coefficient * height_px).astype(int) + 1
     grad_shape = grad_shape_y, grad_shape_x
     logger.debug(f'{geometry_coefficient=} {grad_shape=}')
-    angle_rad = 2 * numpy.pi * rng.uniform(size=grad_shape)
+    angle_rad = TWO_PI * rng.uniform(size=grad_shape)
     vertex_grad_x = numpy.cos(angle_rad)
     vertex_grad_y = numpy.sin(angle_rad)
 
@@ -905,6 +1449,260 @@ def generate_fractal_noise_object(
     )
 
 
+def _integrate_power_law(lower: float, upper: float, exponent: float) -> float:
+    """Return the integral of ``r**-exponent`` over ``[lower, upper]``."""
+    if math.isclose(exponent, 1.0):
+        return math.log(upper / lower)
+
+    power = 1.0 - exponent
+    return (upper**power - lower**power) / power
+
+
+def _sample_truncated_power_law(
+    rng: numpy.random.Generator, lower: float, upper: float, exponent: float, size: int
+) -> RealArrayType:
+    """Draw *size* values with density proportional to ``r**-exponent`` on ``[lower, upper]``.
+
+    Inverse-CDF sampling, valid for any real exponent; an exponent of one is log-uniform.
+    """
+    uniform = rng.uniform(size=size)
+
+    if math.isclose(exponent, 1.0):
+        return lower * numpy.power(upper / lower, uniform)
+
+    power = 1.0 - exponent
+    lower_power = lower**power
+    upper_power = upper**power
+    return numpy.power(lower_power + uniform * (upper_power - lower_power), 1.0 / power)
+
+
+def _sample_window_leaves(
+    rng: numpy.random.Generator,
+    lower: float,
+    upper: float,
+    exponent: float,
+    width: float,
+    height: float,
+    size: int,
+) -> tuple[RealArrayType, RealArrayType, RealArrayType]:
+    """Draw *size* leaves of a Poisson dead-leaves process that can reach a window.
+
+    The window is ``[0, width) x [0, height)`` and leaf radii have density proportional to
+    ``r**-exponent`` on ``[lower, upper]``. A leaf of radius r is kept when its center
+    lies in the window widened by r, so the kept radii have density proportional to
+    ``r**-exponent * (width + 2r) * (height + 2r)``: a three-term mixture of truncated
+    power laws, sampled exactly. The centers are then uniform in the widened window.
+
+    Returns:
+        The center x, center y and radius of each leaf.
+    """
+    weights = numpy.array(
+        [
+            width * height * _integrate_power_law(lower, upper, exponent),
+            2.0 * (width + height) * _integrate_power_law(lower, upper, exponent - 1.0),
+            4.0 * _integrate_power_law(lower, upper, exponent - 2.0),
+        ]
+    )
+    component = rng.choice(len(weights), size=size, p=weights / weights.sum())
+    radius: RealArrayType = numpy.empty(size)
+
+    for degree in range(len(weights)):
+        is_component = component == degree
+        radius[is_component] = _sample_truncated_power_law(
+            rng, lower, upper, exponent - degree, int(numpy.count_nonzero(is_component))
+        )
+
+    center_x = rng.uniform(-radius, width + radius)
+    center_y = rng.uniform(-radius, height + radius)
+    return center_x, center_y, radius
+
+
+def _propose_leaf_hitting_points(
+    rng: numpy.random.Generator,
+    points_x: RealArrayType,
+    points_y: RealArrayType,
+    lower: float,
+    upper: float,
+    exponent: float,
+) -> tuple[float, float, float, BooleanArrayType, int]:
+    """Draw the next leaf of a Poisson dead-leaves process that covers one of the points.
+
+    Karp-Luby-Madras union sampling: a radius weighted by leaf area, a point chosen
+    uniformly, and a center uniform in the disk of that radius about it propose a leaf
+    with density proportional to ``p(r) * k``, where k counts the points it covers.
+    Accepting with probability ``1 / k`` leaves exactly the process's leaves that cover
+    at least one point, so no draw is ever spent on a leaf that covers none.
+
+    Returns:
+        The accepted leaf's center x, center y and radius, the mask of the points it
+        covers (never empty), and the number of proposals it took.
+    """
+    num_proposals = 0
+
+    while True:
+        num_proposals += 1
+        radius = float(_sample_truncated_power_law(rng, lower, upper, exponent - 2.0, 1)[0])
+        anchor = int(rng.integers(len(points_x)))
+        distance = radius * math.sqrt(rng.uniform())
+        angle = TWO_PI * rng.uniform()
+        center_x = float(points_x[anchor]) + distance * math.cos(angle)
+        center_y = float(points_y[anchor]) + distance * math.sin(angle)
+        is_covered = numpy.hypot(points_x - center_x, points_y - center_y) <= radius
+        num_covered = int(numpy.count_nonzero(is_covered))
+
+        # num_covered is zero only when rounding puts the anchor just outside the disk
+        if num_covered > 0 and rng.uniform() * num_covered < 1.0:
+            return center_x, center_y, radius, is_covered, num_proposals
+
+
+@dataclass(frozen=True)
+class _LeafMarks:
+    """The transmission each leaf carries: uniform phase, amplitude uniform in intensity."""
+
+    amplitude_lower: float
+    amplitude_upper: float
+    phase_lower_rad: float
+    phase_upper_rad: float
+
+    def draw(self, rng: numpy.random.Generator, size: int) -> ComplexArrayType:
+        phase_rad = rng.uniform(self.phase_lower_rad, self.phase_upper_rad, size=size)
+        amplitude = numpy.sqrt(
+            rng.uniform(self.amplitude_lower**2, self.amplitude_upper**2, size=size)
+        )
+        return amplitude * numpy.exp(1j * phase_rad)
+
+
+class _DeadLeavesCanvas:
+    """A dead-leaves field painted front to back onto jittered pixel subsamples.
+
+    Coordinates are in pixel widths, with y scaled by the pixel aspect ratio so leaves are
+    disks in physical space. Each pixel holds a stratified n x n grid of subsamples, one
+    uniformly jittered point per cell. A leaf lies beneath every leaf painted before it,
+    so it claims only subsamples still uncovered, and a pixel's value is the mean
+    transmission of its subsamples. The field is complete, and exact, once every
+    subsample is claimed.
+    """
+
+    _BATCH_SIZE: Final[int] = 1024
+    _TAIL_SIZE: Final[int] = 2048
+    """Uncovered subsamples at which painting switches to drawing only leaves that cover one."""
+
+    def __init__(
+        self,
+        rng: numpy.random.Generator,
+        *,
+        width_px: int,
+        height_px: int,
+        aspect: float,
+        num_subsamples_per_axis: int,
+    ) -> None:
+        num_subsamples = num_subsamples_per_axis**2
+        shape = (height_px, width_px, num_subsamples)
+        cell_y, cell_x = numpy.divmod(numpy.arange(num_subsamples), num_subsamples_per_axis)
+        jitter = rng.uniform(size=(2, *shape))
+
+        self._width_px = width_px
+        self._height_px = height_px
+        self._aspect = aspect
+        self._num_subsamples = num_subsamples
+        self._offset_x: RealArrayType = ((cell_x + jitter[0]) / num_subsamples_per_axis).astype(
+            numpy.float32
+        )
+        self._offset_y: RealArrayType = ((cell_y + jitter[1]) / num_subsamples_per_axis).astype(
+            numpy.float32
+        )
+        self._is_uncovered: BooleanArrayType = numpy.ones(shape, dtype=bool)
+        self._num_uncovered = self._is_uncovered.size
+        self._pixel_sum: ComplexArrayType = numpy.zeros((height_px, width_px), dtype=complex)
+        self.num_leaves = 0
+        self.num_tail_leaves = 0
+        self.num_tail_proposals = 0
+
+    def fill(
+        self,
+        rng: numpy.random.Generator,
+        marks: _LeafMarks,
+        *,
+        radius_lower_px: float,
+        radius_upper_px: float,
+        radius_exponent: float,
+    ) -> None:
+        """Paint leaves until every subsample is covered."""
+        width = float(self._width_px)
+        height = self._height_px * self._aspect
+
+        while self._num_uncovered > self._TAIL_SIZE:
+            centers_x, centers_y, radii = _sample_window_leaves(
+                rng,
+                radius_lower_px,
+                radius_upper_px,
+                radius_exponent,
+                width,
+                height,
+                self._BATCH_SIZE,
+            )
+            values = marks.draw(rng, self._BATCH_SIZE)
+
+            for center_x, center_y, radius, value in zip(centers_x, centers_y, radii, values):
+                self._paint(float(center_x), float(center_y), float(radius), complex(value))
+                self.num_leaves += 1
+
+                if self._num_uncovered <= self._TAIL_SIZE:
+                    break
+
+        rows, columns, subsamples = numpy.nonzero(self._is_uncovered)
+        points_x = columns + self._offset_x[rows, columns, subsamples]
+        points_y = (rows + self._offset_y[rows, columns, subsamples]) * self._aspect
+        pixel_indexes = rows * self._width_px + columns
+        flat_pixel_sum = self._pixel_sum.reshape(-1)
+
+        while points_x.size > 0:
+            _, _, _, is_covered, num_proposals = _propose_leaf_hitting_points(
+                rng, points_x, points_y, radius_lower_px, radius_upper_px, radius_exponent
+            )
+            value = marks.draw(rng, 1)[0]
+            numpy.add.at(flat_pixel_sum, pixel_indexes[is_covered], value)
+            is_kept = ~is_covered
+            points_x = points_x[is_kept]
+            points_y = points_y[is_kept]
+            pixel_indexes = pixel_indexes[is_kept]
+            self.num_leaves += 1
+            self.num_tail_leaves += 1
+            self.num_tail_proposals += num_proposals
+
+        self._is_uncovered[...] = False
+        self._num_uncovered = 0
+
+    def _paint(self, center_x: float, center_y: float, radius: float, value: complex) -> None:
+        """Lay one leaf beneath those already painted, within its clipped bounding box."""
+        column_start = max(math.floor(center_x - radius), 0)
+        column_stop = min(math.floor(center_x + radius) + 1, self._width_px)
+        row_start = max(math.floor((center_y - radius) / self._aspect), 0)
+        row_stop = min(math.floor((center_y + radius) / self._aspect) + 1, self._height_px)
+
+        if column_start >= column_stop or row_start >= row_stop:
+            return
+
+        box = (slice(row_start, row_stop), slice(column_start, column_stop))
+        is_uncovered = self._is_uncovered[box]
+
+        if not is_uncovered.any():
+            return
+
+        dx = numpy.arange(column_start, column_stop)[None, :, None] + self._offset_x[box]
+        dx -= center_x
+        dy = (numpy.arange(row_start, row_stop)[:, None, None] + self._offset_y[box]) * self._aspect
+        dy -= center_y
+        is_claimed = is_uncovered & (dx * dx + dy * dy <= radius * radius)
+        num_claimed = numpy.count_nonzero(is_claimed, axis=-1)
+        self._pixel_sum[box] += value * num_claimed
+        is_uncovered &= ~is_claimed
+        self._num_uncovered -= int(num_claimed.sum())
+
+    def to_array(self) -> ComplexArrayType:
+        return self._pixel_sum / self._num_subsamples
+
+
 def generate_dead_leaves_object(
     rng: numpy.random.Generator,
     geometry: ObjectGeometry,
@@ -914,18 +1712,29 @@ def generate_dead_leaves_object(
     leaf_radius_power_law_exponent: float,
     leaf_amplitude_lower: float,
     leaf_amplitude_upper: float,
-    leaf_phase_lower_tr: float,
-    leaf_phase_upper_tr: float,
+    leaf_phase_lower_rad: float,
+    leaf_phase_upper_rad: float,
+    num_subsamples_per_axis: int = 4,
 ) -> Object:
-    """Generate a complex object by layering randomly-sized and positioned disks (dead-leaves model)."""
-    # TODO consider using Poisson disk sampling or CVT for sample positions
-    # TODO include pixel aspect ratio in sample position calculation
-    _sample_positions = [
-        (1.0 / 3, 1.0 / 3),
-        (1.0 / 3, 2.0 / 3),
-        (2.0 / 3, 1.0 / 3),
-        (2.0 / 3, 2.0 / 3),
-    ]
+    """Generate a complex object from the stationary dead-leaves model.
+
+    Leaves are disks dropped by a Poisson process, each hiding whatever lies beneath it.
+    Radii have density proportional to ``r**-leaf_radius_power_law_exponent`` on
+    ``[leaf_radius_lower_px, leaf_radius_upper_px]``, in pixel widths, and an exponent of
+    three makes the field scale invariant. Leaves are circular in physical space, also on
+    non-square pixels. Each leaf's transmission has a phase uniform on ``[leaf_phase_lower_rad,
+    leaf_phase_upper_rad)`` and an amplitude whose square is uniform on
+    ``[leaf_amplitude_lower**2, leaf_amplitude_upper**2)``.
+
+    The sample is exact, not an approximation that improves with more leaves: leaves are
+    painted front to back, so the field seen through the window is final as soon as the
+    window is covered, and once few points remain uncovered only leaves that cover one
+    are drawn. Each pixel is the mean transmission over ``num_subsamples_per_axis**2``
+    stratified, jittered points, the box-filtered sample of the continuous field. Memory
+    grows as about ``9 * num_subsamples_per_axis**2`` bytes per pixel.
+    """
+    if leaf_radius_lower_px <= 0.0:
+        raise ValueError('leaf_radius_lower_px must be strictly positive')
 
     if leaf_radius_lower_px >= leaf_radius_upper_px:
         raise ValueError('leaf_radius_lower_px must be less than leaf_radius_upper_px')
@@ -933,87 +1742,65 @@ def generate_dead_leaves_object(
     if leaf_amplitude_lower >= leaf_amplitude_upper:
         raise ValueError('leaf_amplitude_lower must be less than leaf_amplitude_upper')
 
-    if leaf_phase_lower_tr >= leaf_phase_upper_tr:
-        raise ValueError('leaf_phase_lower_tr must be less than leaf_phase_upper_tr')
+    if leaf_phase_lower_rad >= leaf_phase_upper_rad:
+        raise ValueError('leaf_phase_lower_rad must be less than leaf_phase_upper_rad')
 
-    object_shape = (geometry.height_px, geometry.width_px)
-    is_covered = numpy.zeros(object_shape, dtype=bool)
-    amplitude: RealArrayType = numpy.zeros(object_shape, dtype=float)
-    phase_tr: RealArrayType = numpy.zeros(object_shape, dtype=float)
+    if num_subsamples_per_axis < 1:
+        raise ValueError('num_subsamples_per_axis must be at least one')
 
-    position_y_px, position_x_px = numpy.indices(object_shape)
-    num_covered_pixels = 0
-
-    beta = 1.0 - leaf_radius_power_law_exponent
-    coef = numpy.power(leaf_radius_upper_px / leaf_radius_lower_px, beta) - 1.0
-
-    for leaf in range(100000):  # large value eliminates possiblity of infinite loop
-        leaf_radius_px = leaf_radius_lower_px * numpy.power(1.0 + rng.uniform() * coef, 1.0 / beta)
-        leaf_position_x_px = rng.uniform(-leaf_radius_px, geometry.width_px + leaf_radius_px)
-        leaf_position_y_px = rng.uniform(-leaf_radius_px, geometry.height_px + leaf_radius_px)
-        leaf_phase_tr = rng.uniform(
-            leaf_phase_lower_tr,
-            leaf_phase_upper_tr,
-            size=(1, 1),
-        )
-        leaf_amplitude = numpy.sqrt(
-            rng.uniform(
-                leaf_amplitude_lower**2,
-                leaf_amplitude_upper**2,
-                size=(1, 1),
-            )
-        )
-
-        leaf_counts = numpy.zeros_like(is_covered, dtype=int)
-        dx = position_x_px - leaf_position_x_px
-        dy = position_y_px - leaf_position_y_px
-
-        # multi-sample anti-aliasing
-        for u_y, u_x in _sample_positions:
-            sample_distance_px = numpy.hypot(dy + u_y, dx + u_x)
-            leaf_counts[sample_distance_px <= leaf_radius_px] += 1
-
-        num_samples = len(_sample_positions)
-        leaf_coverage = leaf_counts / num_samples
-        amplitude = lerp(amplitude, leaf_amplitude, leaf_coverage)
-        phase_tr = lerp(phase_tr, leaf_phase_tr, leaf_coverage)
-
-        is_covered |= leaf_counts == num_samples
-        num_covered_pixels = int(numpy.count_nonzero(is_covered))
-
-        covered_pct = 100 * num_covered_pixels / is_covered.size
-        logger.info(f'leaves = {leaf}, covered = {covered_pct:.2f}%')
-
-        if num_covered_pixels == is_covered.size:
-            break
-
-    array = amplitude * numpy.exp(TWO_PI_J * phase_tr)
+    pixel_geometry = geometry.get_pixel_geometry()
+    canvas = _DeadLeavesCanvas(
+        rng,
+        width_px=geometry.width_px,
+        height_px=geometry.height_px,
+        aspect=pixel_geometry.height_m / pixel_geometry.width_m,
+        num_subsamples_per_axis=num_subsamples_per_axis,
+    )
+    canvas.fill(
+        rng,
+        _LeafMarks(
+            amplitude_lower=leaf_amplitude_lower,
+            amplitude_upper=leaf_amplitude_upper,
+            phase_lower_rad=leaf_phase_lower_rad,
+            phase_upper_rad=leaf_phase_upper_rad,
+        ),
+        radius_lower_px=leaf_radius_lower_px,
+        radius_upper_px=leaf_radius_upper_px,
+        radius_exponent=leaf_radius_power_law_exponent,
+    )
+    logger.debug(
+        f'Dead leaves: {canvas.num_leaves} leaves, the last {canvas.num_tail_leaves} '
+        f'from {canvas.num_tail_proposals} proposals.'
+    )
 
     return Object(
-        array=array.astype('complex'),
-        pixel_geometry=geometry.get_pixel_geometry(),
+        array=canvas.to_array(),
+        pixel_geometry=pixel_geometry,
         center=geometry.get_center(),
     )
 
 
 def generate_siemens_star_object(
+    rng: numpy.random.Generator,
     geometry: ObjectGeometry,
     *,
     num_spokes: int,
     outer_radius_fraction: float,
     spoke_amplitude: float,
     background_amplitude: float,
-    spoke_phase_tr: float,
-    background_phase_tr: float,
+    spoke_phase_rad: float,
+    background_phase_rad: float,
+    num_subsamples_per_axis: int = 4,
 ) -> Object:
     """Generate a Siemens star resolution target with alternating angular wedges.
 
-    ``2 * num_spokes`` wedges alternate between the spoke and background
-    values inside a disk of radius
-    ``outer_radius_fraction * min(width_px, height_px) / 2`` centered on the
-    canvas; pixels outside the disk take the background values. Amplitude and
-    phase are averaged over a 4-point sub-pixel pattern to soften wedge edges
-    and the singular center.
+    ``2 * num_spokes`` wedges alternate between the spoke and background values inside a
+    disk whose radius is ``outer_radius_fraction`` of the canvas's smaller physical
+    half-extent, centered on the canvas; outside the disk is background. The star is
+    circular in physical space, also on non-square pixels. Each pixel is the mean
+    transmission over ``num_subsamples_per_axis**2`` stratified points, one uniformly
+    jittered point per cell, so edges and the singular center are box filtered without
+    a fixed sampling pattern; the result is reproducible for a given *rng*.
     """
     if num_spokes < 2:
         raise ValueError('num_spokes must be at least 2!')
@@ -1021,42 +1808,34 @@ def generate_siemens_star_object(
     if outer_radius_fraction <= 0.0:
         raise ValueError('outer_radius_fraction must be strictly positive!')
 
-    _sample_positions = [
-        (1.0 / 3, 1.0 / 3),
-        (1.0 / 3, 2.0 / 3),
-        (2.0 / 3, 1.0 / 3),
-        (2.0 / 3, 2.0 / 3),
-    ]
+    if num_subsamples_per_axis < 1:
+        raise ValueError('num_subsamples_per_axis must be at least one!')
 
-    height_px = geometry.height_px
-    width_px = geometry.width_px
-    outer_radius_px = outer_radius_fraction * min(width_px, height_px) / 2.0
-    center_y_px = height_px / 2.0
-    center_x_px = width_px / 2.0
+    pixel_geometry = geometry.get_pixel_geometry()
+    aspect = pixel_geometry.height_m / pixel_geometry.width_m
+    width = float(geometry.width_px)
+    height = geometry.height_px * aspect
+    outer_radius = outer_radius_fraction * min(width, height) / 2.0
+    spoke_value = spoke_amplitude * numpy.exp(1j * spoke_phase_rad)
+    background_value = background_amplitude * numpy.exp(1j * background_phase_rad)
 
-    position_y_px, position_x_px = numpy.indices((height_px, width_px)).astype(float)
-    amplitude = numpy.zeros((height_px, width_px), dtype=float)
-    phase_tr = numpy.zeros((height_px, width_px), dtype=float)
+    shape = (geometry.height_px, geometry.width_px)
+    rows, columns = numpy.indices(shape, dtype=float)
+    pixel_sum: ComplexArrayType = numpy.zeros(shape, dtype=complex)
 
-    for u_y, u_x in _sample_positions:
-        dy = position_y_px + u_y - center_y_px
-        dx = position_x_px + u_x - center_x_px
-        radius_px = numpy.hypot(dy, dx)
-        angle = numpy.mod(numpy.arctan2(dy, dx), 2.0 * numpy.pi)
-        wedge_index = numpy.floor(angle * num_spokes / numpy.pi).astype(int)
-        is_spoke = (radius_px <= outer_radius_px) & (wedge_index % 2 == 0)
-        amplitude += numpy.where(is_spoke, spoke_amplitude, background_amplitude)
-        phase_tr += numpy.where(is_spoke, spoke_phase_tr, background_phase_tr)
-
-    num_samples = len(_sample_positions)
-    amplitude /= num_samples
-    phase_tr /= num_samples
-
-    array = amplitude * numpy.exp(TWO_PI_J * phase_tr)
+    for cell in range(num_subsamples_per_axis**2):
+        cell_y, cell_x = divmod(cell, num_subsamples_per_axis)
+        jitter = rng.uniform(size=(2, *shape))
+        dx = columns + (cell_x + jitter[0]) / num_subsamples_per_axis - 0.5 * width
+        dy = (rows + (cell_y + jitter[1]) / num_subsamples_per_axis) * aspect - 0.5 * height
+        angle = numpy.mod(numpy.arctan2(dy, dx), TWO_PI)
+        wedge_index = numpy.floor(angle * num_spokes / PI).astype(int)
+        is_spoke = (numpy.hypot(dx, dy) <= outer_radius) & (wedge_index % 2 == 0)
+        pixel_sum += numpy.where(is_spoke, spoke_value, background_value)
 
     return Object(
-        array=array[numpy.newaxis, :, :].astype('complex'),
-        pixel_geometry=geometry.get_pixel_geometry(),
+        array=pixel_sum[numpy.newaxis] / num_subsamples_per_axis**2,
+        pixel_geometry=pixel_geometry,
         center=geometry.get_center(),
     )
 
@@ -1075,11 +1854,14 @@ def generate_layers(object_: Object, layer_spacing_m: Sequence[float]) -> Object
 
 
 def pad_object(object_: Object, pad_x: int, pad_y: int) -> Object:
-    """Return a zero-padded copy of *object_* with *pad_x* / *pad_y* pixels added on each side."""
+    """Return a copy of *object_* with *pad_x* / *pad_y* pixels of vacuum added on each side.
+
+    Vacuum (unit transmission) is the only fill that leaves the layer product unchanged.
+    """
     pad_width = [(0, 0), (pad_y, pad_y), (pad_x, pad_x)]
 
     return Object(
-        array=numpy.pad(object_.get_array(), pad_width),
+        array=numpy.pad(object_.get_array(), pad_width, constant_values=1.0),
         pixel_geometry=object_.get_pixel_geometry(),
         center=object_.get_center(),
         layer_spacing_m=object_.layer_spacing_m,

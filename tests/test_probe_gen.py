@@ -11,7 +11,14 @@ from pydantic import ValidationError
 from ptychodus.api.accumulate import compute_diffraction_moments
 from ptychodus.api.assemble import AssembledDiffractionData
 from ptychodus.api.diffraction import DetectorBackground
-from ptychodus.api.geometry import HermiteMode, ImageExtent, LegendreMode, PixelGeometry
+from ptychodus.api.geometry import (
+    HermiteMode,
+    ImageExtent,
+    LegendreMode,
+    PixelGeometry,
+    ZernikeMode,
+)
+from ptychodus.api.moments import compute_intensity_moments
 from ptychodus.api.probe import Probe, ProbeGeometry
 from ptychodus.api.simulate.probe import (
     apply_defocus_phase,
@@ -36,6 +43,10 @@ from ptychodus.api.simulate.probe import (
     RandomPhaseRampStrategy,
     generate_incoherent_probe_modes,
     generate_rectangular_probe,
+    generate_zernike_probe,
+    generate_super_gaussian_probe,
+    remove_defocus_phase,
+    to_reconstruction_frame,
 )
 from ptychodus.api.propagate import (
     AngularSpectrumPropagator,
@@ -44,6 +55,7 @@ from ptychodus.api.propagate import (
     PropagatorParameters,
     intensity,
 )
+from ptychodus.api.constants import PI
 
 
 PIXEL_GEOMETRY = PixelGeometry(width_m=1e-8, height_m=1e-8)
@@ -594,7 +606,7 @@ class TestGenerateAveragePatternProbe:
 
         from_moments = generate_average_pattern_probe(
             _sample_plane_geometry(),
-            moments.mean_pattern(),
+            moments.inpainted_mean_pattern(),
             detector_pixel_geometry=data.get_pixel_geometry(),
             bad_pixels=moments.bad_pixels,
             photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
@@ -619,6 +631,17 @@ class TestGenerateAveragePatternProbe:
                 _assembled_data(patterns),
                 photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
                 detector_distance_m=0.0,
+            )
+
+    def test_a_mean_without_signal_raises(self) -> None:
+        """A crop that misses the beam would otherwise give an all-zero probe."""
+        patterns = numpy.zeros((2, _BACKPROP_NUM_PX, _BACKPROP_NUM_PX))
+        with pytest.raises(ValueError, match='holds no signal'):
+            _average_pattern_probe(
+                _sample_plane_geometry(),
+                _assembled_data(patterns),
+                photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
+                detector_distance_m=_BACKPROP_DISTANCE_M,
             )
 
 
@@ -1234,15 +1257,16 @@ class TestApplyDefocusPhase:
             flat, photon_wavelength_m=_DEFOCUS_WAVELENGTH_M, defocus_distance_m=1.0e-3
         ).get_array()[0]
 
-        x_m = (numpy.arange(width_px) - (width_px - 1) / 2) * pixel_width_m
-        y_m = (numpy.arange(height_px) - (height_px - 1) / 2) * pixel_height_m
+        x_m = (numpy.arange(width_px) - width_px // 2) * pixel_width_m
+        y_m = (numpy.arange(height_px) - height_px // 2) * pixel_height_m
         r2_m2 = numpy.square(x_m[numpy.newaxis, :]) + numpy.square(y_m[:, numpy.newaxis])
-        expected = numpy.exp(1j * numpy.pi * r2_m2 / (_DEFOCUS_WAVELENGTH_M * 1.0e-3))
+        expected = numpy.exp(1j * PI * r2_m2 / (_DEFOCUS_WAVELENGTH_M * 1.0e-3))
         numpy.testing.assert_allclose(defocused, expected, atol=1e-12)
 
-    def test_centers_the_curvature_between_the_middle_pixels(self) -> None:
-        """Centered anywhere but (N - 1) / 2, the curvature would add a tilt and lose
-        the point symmetry of the grid."""
+    def test_centers_the_curvature_on_the_beam_axis(self) -> None:
+        """Centered on pixel N // 2, the curvature is point-symmetric about that pixel:
+        a reflection about it, which leaves the first row and column in place, leaves
+        the phase unchanged. Centered anywhere else it would add a tilt."""
         flat = Probe(
             array=numpy.ones((16, 20), dtype=complex),
             pixel_geometry=PixelGeometry(width_m=1.0e-8, height_m=1.5e-8),
@@ -1251,8 +1275,9 @@ class TestApplyDefocusPhase:
         defocused = apply_defocus_phase(
             flat, photon_wavelength_m=_DEFOCUS_WAVELENGTH_M, defocus_distance_m=1.0e-3
         ).get_array()
+        reflected = numpy.roll(defocused[..., ::-1, ::-1], shift=(1, 1), axis=(-2, -1))
 
-        numpy.testing.assert_allclose(defocused, defocused[..., ::-1, ::-1], rtol=1e-12)
+        numpy.testing.assert_allclose(defocused, reflected, rtol=1e-12)
 
     @staticmethod
     def _defocus_rectangle(
@@ -1468,7 +1493,7 @@ class TestKirkpatrickBaezMirror:
             {'acceptance_length_m': -0.1},
             {'acceptance_length_m': math.inf},
             {'grazing_angle_rad': 0.0},
-            {'grazing_angle_rad': 0.5 * math.pi},
+            {'grazing_angle_rad': 0.5 * PI},
             {'grazing_angle_rad': 2.0},
             {'focus_distance_m': 0.0},
             {'focus_distance_m': math.nan},
@@ -1601,6 +1626,7 @@ class TestGenerateKbMirrorProbe:
         # At its own waist each axis reaches the uniform-slit limit for its aperture.
         expected_m = _SINC_FWHM_FACTOR * _KB_WAVELENGTH_M / (2.0 * 1.5e-3)
 
+        # Read off a grid whose pitch is a tenth of the focus, the FWHM is a few % off.
         assert min(widths_x) == pytest.approx(expected_m, rel=0.08)
         assert min(widths_y) == pytest.approx(expected_m, rel=0.08)
 
@@ -1827,7 +1853,148 @@ class TestGenerateKbMirrorProbe:
             / half_aperture_m
         )
 
-        assert measured == pytest.approx(expected, rel=0.02)
+        # A first-order figure error tilts the wavefront, which shifts the focus exactly; the
+        # interpolated peaks land 2e-8 apart from it, so the bound leaves FFT roundoff room.
+        assert measured == pytest.approx(expected, rel=1e-7)
+
+
+_EQUIVALENT_FRAME_DEFOCUS_M = 100e-6
+_EQUIVALENT_FRAME_DETECTOR_DISTANCE_M = 1.0
+
+
+def _fzp_probe_at_defocus(*, equivalent: bool) -> Probe:
+    probe = generate_fresnel_zone_plate_probe(
+        _fzp_probe_geometry(),
+        _FZP_ZONE_PLATE,
+        photon_wavelength_m=_FZP_WAVELENGTH_M,
+        defocus_distance_m=_EQUIVALENT_FRAME_DEFOCUS_M,
+    )
+    return to_reconstruction_frame(
+        probe,
+        far_field=not equivalent,
+        photon_wavelength_m=_FZP_WAVELENGTH_M,
+        defocus_distance_m=_EQUIVALENT_FRAME_DEFOCUS_M,
+    )
+
+
+def _kb_probe_at_defocus(*, equivalent: bool) -> Probe:
+    probe = generate_kb_mirror_probe(
+        _kb_probe_geometry(),
+        _kb_mirrors(),
+        photon_wavelength_m=_KB_WAVELENGTH_M,
+        defocus_distance_m=_EQUIVALENT_FRAME_DEFOCUS_M,
+    )
+    return to_reconstruction_frame(
+        probe,
+        far_field=not equivalent,
+        photon_wavelength_m=_KB_WAVELENGTH_M,
+        defocus_distance_m=_EQUIVALENT_FRAME_DEFOCUS_M,
+    )
+
+
+def _detector_intensity(probe: Probe, *, wavelength_m: float, distance_m: float) -> numpy.ndarray:
+    """The intensity a single-step Fresnel transform carries *probe* to over *distance_m*."""
+    pixel_geometry = probe.get_pixel_geometry()
+    parameters = PropagatorParameters(
+        wavelength_m=wavelength_m,
+        width_px=probe.width_px,
+        height_px=probe.height_px,
+        pixel_width_m=pixel_geometry.width_m,
+        pixel_height_m=pixel_geometry.height_m,
+        propagation_distance_m=distance_m,
+    )
+    return intensity(FresnelTransformPropagator(parameters).propagate(probe.get_array()[0]))
+
+
+class TestEquivalentFrame:
+    """A focused probe with its focus curvature removed obeys the Fresnel scaling theorem.
+
+    The detector `z_d` past an object sampled `z` past the focus records, at pitch
+    `lambda z_d / (N dx)`, the same intensity the equivalent probe carried over
+    `z_d / M` records at a pitch M times finer, where `M = (z + z_d) / z`. Those are
+    index for index the same grid, so the two intensities agree pixel for pixel. A wrong
+    sign, or a curvature centred anywhere but where the propagator centres its grid,
+    breaks the agreement.
+    """
+
+    _MAGNIFICATION = (
+        _EQUIVALENT_FRAME_DEFOCUS_M + _EQUIVALENT_FRAME_DETECTOR_DISTANCE_M
+    ) / _EQUIVALENT_FRAME_DEFOCUS_M
+
+    @pytest.mark.parametrize(
+        ('generate', 'wavelength_m'),
+        [(_fzp_probe_at_defocus, _FZP_WAVELENGTH_M), (_kb_probe_at_defocus, _KB_WAVELENGTH_M)],
+        ids=['zone_plate', 'kb_mirrors'],
+    )
+    def test_the_cone_beam_and_its_equivalent_record_the_same_hologram(
+        self, generate: Any, wavelength_m: float
+    ) -> None:
+        lab = _detector_intensity(
+            generate(equivalent=False),
+            wavelength_m=wavelength_m,
+            distance_m=_EQUIVALENT_FRAME_DETECTOR_DISTANCE_M,
+        )
+        equivalent = _detector_intensity(
+            generate(equivalent=True),
+            wavelength_m=wavelength_m,
+            distance_m=_EQUIVALENT_FRAME_DETECTOR_DISTANCE_M / self._MAGNIFICATION,
+        )
+
+        numpy.testing.assert_allclose(equivalent, lab, rtol=0.0, atol=1e-9 * lab.max())
+
+    def test_the_curvature_removed_is_centred_where_the_propagator_centres_its_grid(
+        self,
+    ) -> None:
+        curved = _fzp_probe_at_defocus(equivalent=False).get_array()[0]
+        flat = _fzp_probe_at_defocus(equivalent=True).get_array()[0]
+        x_m = _FZP_PROBE_PITCH_M * (numpy.arange(_FZP_NUM_PX) - _FZP_NUM_PX // 2)
+        radius2_m2 = numpy.square(x_m)[:, numpy.newaxis] + numpy.square(x_m)[numpy.newaxis, :]
+        sphere = numpy.exp(1j * PI * radius2_m2 / (_FZP_WAVELENGTH_M * _EQUIVALENT_FRAME_DEFOCUS_M))
+
+        numpy.testing.assert_allclose(flat * sphere, curved, rtol=1e-12, atol=1e-12)
+
+    def test_at_the_focus_there_is_nothing_to_remove(self) -> None:
+        probe = generate_fresnel_zone_plate_probe(
+            _fzp_probe_geometry(),
+            _FZP_ZONE_PLATE,
+            photon_wavelength_m=_FZP_WAVELENGTH_M,
+            defocus_distance_m=0.0,
+        )
+
+        removed = remove_defocus_phase(
+            probe, photon_wavelength_m=_FZP_WAVELENGTH_M, defocus_distance_m=0.0
+        )
+
+        assert removed is probe
+
+    @pytest.mark.parametrize('defocus_m', [1.0e-4, -3.0e-5])
+    def test_removing_inverts_applying(self, defocus_m: float) -> None:
+        rng = numpy.random.default_rng(3)
+        probe = Probe(
+            array=rng.standard_normal((2, 16, 20)) + 1j * rng.standard_normal((2, 16, 20)),
+            pixel_geometry=PixelGeometry(width_m=1.0e-8, height_m=1.5e-8),
+        )
+
+        round_trip = remove_defocus_phase(
+            apply_defocus_phase(
+                probe, photon_wavelength_m=_FZP_WAVELENGTH_M, defocus_distance_m=defocus_m
+            ),
+            photon_wavelength_m=_FZP_WAVELENGTH_M,
+            defocus_distance_m=defocus_m,
+        )
+
+        numpy.testing.assert_allclose(round_trip.get_array(), probe.get_array(), atol=1e-12)
+
+    def test_far_field_keeps_the_physical_probe(self) -> None:
+        probe = _fzp_probe_at_defocus(equivalent=False)
+        unchanged = to_reconstruction_frame(
+            probe,
+            far_field=True,
+            photon_wavelength_m=_FZP_WAVELENGTH_M,
+            defocus_distance_m=_EQUIVALENT_FRAME_DEFOCUS_M,
+        )
+
+        assert unchanged is probe
 
 
 class TestGenerateMirrorFigureError:
@@ -2439,3 +2606,67 @@ class TestGramSchmidt:
 
         assert numpy.linalg.norm(result[3]) == 0.0
         assert numpy.count_nonzero(numpy.linalg.norm(result, axis=1)) == 3
+
+
+def _axis_test_geometry(size_px: int) -> ProbeGeometry:
+    return ProbeGeometry(
+        width_px=size_px, height_px=size_px, pixel_width_m=1.0e-8, pixel_height_m=1.0e-8
+    )
+
+
+_SYMMETRIC_GENERATORS: dict[str, Any] = {
+    'disk': lambda g: generate_disk_probe(g, radius_m=3.0e-8),
+    'rectangular': lambda g: generate_rectangular_probe(g, width_m=5.0e-8, height_m=3.0e-8),
+    'super_gaussian': lambda g: generate_super_gaussian_probe(
+        g, annular_radius_m=0.0, fwhm_m=4.0e-8, order_parameter=2.0
+    ),
+    'zernike': lambda g: generate_zernike_probe(g, [ZernikeMode(1.0, 0, 0)], radius_m=4.0e-8),
+    'hermite_gauss': lambda g: generate_hermite_gauss_probe(
+        g, [HermiteMode(1.0, 0, 0)], beam_waist_x_m=3.0e-8, beam_waist_y_m=3.0e-8
+    ),
+}
+
+
+@pytest.mark.parametrize('size_px', [16, 17])
+@pytest.mark.parametrize('name', list(_SYMMETRIC_GENERATORS))
+def test_every_generated_probe_is_centered_on_the_beam_axis(name: str, size_px: int) -> None:
+    """Pixel N // 2, the FFT origin, on even and odd grids alike.
+
+    An even grid holds one more pixel before the axis than after it, so the tail a
+    Gaussian truncates there pulls its centroid by about 1e-6 px; a compact aperture
+    fits inside and is exact.
+    """
+    probe = _SYMMETRIC_GENERATORS[name](_axis_test_geometry(size_px))
+
+    moments = compute_intensity_moments(numpy.abs(probe.get_array()[0]) ** 2)
+
+    assert float(moments.centroid_x_px) == pytest.approx(0.0, abs=1e-5)
+    assert float(moments.centroid_y_px) == pytest.approx(0.0, abs=1e-5)
+
+
+@pytest.mark.parametrize('size_px', [16, 17])
+def test_a_zernike_piston_fills_the_disk_through_the_beam_axis(size_px: int) -> None:
+    """Pixel N // 2 sits at radius zero, the centre of the disk, not outside it."""
+    probe = generate_zernike_probe(
+        _axis_test_geometry(size_px), [ZernikeMode(1.0, 0, 0)], radius_m=4.0e-8
+    )
+    centre = size_px // 2
+
+    window = probe.get_array()[0, centre - 2 : centre + 3, centre - 2 : centre + 3]
+
+    numpy.testing.assert_array_equal(window, numpy.ones((5, 5)))
+
+
+def test_the_zone_plate_focus_is_on_the_beam_axis() -> None:
+    """The focal peak, which side lobes reaching the window's edge cannot move."""
+    probe = generate_fresnel_zone_plate_probe(
+        _fzp_probe_geometry(),
+        _FZP_ZONE_PLATE,
+        photon_wavelength_m=_FZP_WAVELENGTH_M,
+        defocus_distance_m=0.0,
+    )
+    intensity = numpy.abs(probe.get_array()[0]) ** 2
+
+    peak = numpy.unravel_index(numpy.argmax(intensity), intensity.shape)
+
+    assert peak == (_FZP_NUM_PX // 2, _FZP_NUM_PX // 2)

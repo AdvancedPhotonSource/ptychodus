@@ -27,15 +27,26 @@ def _console_scripts() -> list[tuple[str, str, str]]:
     return sorted(entries)
 
 
+# Reconstruct with whichever library an options document names, so they must load on an
+# install that has none.
+_ANY_LIBRARY_MODULES = frozenset(
+    {'ptychodus.cli.reconstruct_prepared', 'ptychodus.cli.reconstruct_subprocess'}
+)
+
+
 @pytest.mark.parametrize(('command', 'module', 'function'), _console_scripts())
 def test_entry_point_imports_and_exposes_its_callable(
     command: str, module: str, function: str
 ) -> None:
-    if module.startswith('ptychodus.webapp'):
-        pytest.importorskip('fastapi')
+    # Each service's cli.py imports its pydantic-settings configuration at module scope.
+    if module.startswith(('ptychodus.webapp', 'ptychodus.agent')):
+        pytest.importorskip('pydantic_settings')
 
-    if module.startswith('ptychodus.cli.reconstruct_'):
+    if module.startswith('ptychodus.cli.reconstruct_') and module not in _ANY_LIBRARY_MODULES:
         pytest.importorskip('ptychi')
+
+    if module == 'ptychodus.cli.stream':
+        pytest.importorskip('pvapy')
 
     imported = importlib.import_module(module)
     assert callable(getattr(imported, function)), f'{command} -> {module}:{function}'
@@ -45,11 +56,15 @@ def test_entry_point_imports_and_exposes_its_callable(
 def test_entry_point_prints_help_and_exits_zero(
     command: str, module: str, function: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if module.startswith('ptychodus.webapp'):
-        pytest.importorskip('fastapi')
+    # Each service's cli.py imports its pydantic-settings configuration at module scope.
+    if module.startswith(('ptychodus.webapp', 'ptychodus.agent')):
+        pytest.importorskip('pydantic_settings')
 
-    if module.startswith('ptychodus.cli.reconstruct_'):
+    if module.startswith('ptychodus.cli.reconstruct_') and module not in _ANY_LIBRARY_MODULES:
         pytest.importorskip('ptychi')
+
+    if module == 'ptychodus.cli.stream':
+        pytest.importorskip('pvapy')
 
     if module == 'ptychodus.__main__':
         pytest.skip('builds a QApplication rather than only a parser')

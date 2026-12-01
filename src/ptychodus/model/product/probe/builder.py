@@ -15,7 +15,6 @@ from ptychodus.api.simulate.probe import (
     generate_coherent_probe_modes,
     generate_incoherent_probe_modes,
     rescale_probe_intensity,
-    resolve_defocus_distance_m,
 )
 from ptychodus.api.probe import (
     OPRWeightPolicy,
@@ -145,12 +144,10 @@ class ProbeEnsembleBuilder(ParameterGroup):
         """
         return False
 
-    def _estimate_extent(
-        self, geometry_provider: ProbeGeometryProvider, defocus_distance_m: float
-    ) -> ProbeExtent | None:
+    def _estimate_extent(self, geometry_provider: ProbeGeometryProvider) -> ProbeExtent | None:
         """The probe extent the product's mean pattern implies, or None where it cannot say.
 
-        The defocus is resolved against the product's focus, as the build resolves it.
+        Measured at the product's defocus, the one the probe is built at.
         """
         moments = geometry_provider.get_diffraction_moments()
 
@@ -166,15 +163,13 @@ class ProbeEnsembleBuilder(ParameterGroup):
             return None
 
         try:
-            # The moments' mean frame is already corrected for the background and flat
+            # The moments' mean pattern is already corrected for the background and flat
             # field, and their mask includes the pixels those maps leave unusable.
             return estimate_probe_extent(
-                moments.mean_frame,
+                moments.mean_pattern,
                 geometry_provider.get_probe_geometry(),
                 photon_wavelength_m=geometry_provider.photon_wavelength_m,
-                defocus_distance_m=resolve_defocus_distance_m(
-                    geometry_provider, defocus_distance_m
-                ),
+                defocus_distance_m=geometry_provider.defocus_distance_m,
                 bad_pixels=moments.bad_pixels,
             )
         except ValueError as exc:
@@ -293,15 +288,15 @@ class ProbeEnsembleBuilder(ParameterGroup):
         start whose weights already fit comes through untouched.
 
         An override supplied for a single ingest takes precedence and applies even when
-        the counts agree, which is what lets a caller ask for a fresh basis on a scan of
-        the same size.
+        the counts agree, which is what lets a caller ask for a fresh basis on probe positions of
+        the same count.
         """
         weights = probe_seq.get_opr_weights_or_none()
 
         if weights is None:
             return probe_seq
 
-        num_positions = geometry_provider.num_scan_points
+        num_positions = geometry_provider.num_probe_positions
 
         if num_positions < 1:
             # No probe positions bound yet; the observer chain re-runs the build.
@@ -365,7 +360,7 @@ class ProbeEnsembleBuilder(ParameterGroup):
 
             return probe_seq
 
-        probe = probe_seq.get_probe_no_opr()
+        probe = probe_seq.get_mean_probe()
         num_imodes_actual = probe.num_incoherent_modes
 
         if num_imodes_actual < num_imodes_requested:
@@ -386,7 +381,7 @@ class ProbeEnsembleBuilder(ParameterGroup):
                 self._rng,
                 probe,
                 num_cmodes=num_cmodes_requested,
-                num_positions=geometry_provider.num_scan_points,
+                num_positions=geometry_provider.num_probe_positions,
             )
         else:
             probe_seq = ProbeEnsemble.from_probe(probe)
@@ -417,9 +412,9 @@ The first entry is what an unrecognized stored name falls back to.
 class FromMemoryProbeBuilder(ProbeEnsembleBuilder):
     """A probe that has already been conditioned.
 
-    Two things produce these. Reconstruction output, which `ProcessingTaskMonitor`
-    re-assigns to the output product item on every reconstructor iteration (see
-    `model/processing/monitor.py`), and products loaded from HDF5/NPZ, whose probe
+    Two things produce these. A reconstruction, which `ProcessingTaskMonitor`
+    re-assigns to its product item on every reconstructor iteration (see
+    `model/processing/monitor.py`), and products loaded from a product file, whose probe
     was conditioned before it was saved. In both cases the incoherent and coherent
     (OPR) mode structure is already what the reconstructor solved for, so
     re-running the mode generators would be catastrophic rather than merely lossy:
@@ -434,9 +429,9 @@ class FromMemoryProbeBuilder(ProbeEnsembleBuilder):
     on them.
 
     Reconciling the OPR weights is the one step that still runs, because a probe
-    copied onto a scan of a different size is unusable until its weight rows are
+    copied onto probe positions of a different count is unusable until its weight rows are
     resolved. It runs no generator and is a strict no-op whenever the row count
-    already matches, which it always does for reconstruction output.
+    already matches, which it always does for a reconstruction.
 
     An *editable* builder runs the expand-only conditioning after all, so modes can be
     added to a result. Only :meth:`make_editable` makes one, starting the mode counts at
@@ -482,12 +477,12 @@ class FromMemoryProbeBuilder(ProbeEnsembleBuilder):
         return builder
 
     def _build_raw(self, geometry_provider: ProbeGeometryProvider) -> ProbeEnsemble:
-        probe_geometry = geometry_provider.get_probe_geometry()
-
+        # Consult the provider only for what the probe lacks: a product loaded without
+        # its diffraction data carries its own sampling, and the provider cannot answer.
         try:
             pixel_geometry = self._probe.get_pixel_geometry()
         except ValueError:
-            pixel_geometry = probe_geometry.get_pixel_geometry()
+            pixel_geometry = geometry_provider.get_probe_geometry().get_pixel_geometry()
 
         # TODO regrid probe as needed based on probe geometry from file/provider
         return self._conform_opr_weights(

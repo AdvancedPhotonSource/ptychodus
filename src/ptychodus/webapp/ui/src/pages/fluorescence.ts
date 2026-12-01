@@ -2,10 +2,11 @@ import { api, type FluorescenceRead, type RenderParams, type RenderedImage } fro
 import { createDownloadBar } from '../components/download_bar.js';
 import { createImagePanel } from '../components/image_panel.js';
 import { createTree, type TreeNode } from '../components/tree.js';
-import { MISSING, fmt, fmtBytes, ingestRowState, infoText } from '../format.js';
+import { MISSING, fmt, fmtBytes, ingestRowState, infoText, withRunBadge } from '../format.js';
 import { buildPageLayout, infoLabel } from '../layout.js';
+import { findLinked, showLink } from '../routes.js';
 
-export async function mountFluorescence(root: HTMLElement): Promise<void> {
+export async function mountFluorescence(root: HTMLElement, uuid: string | null): Promise<void> {
   const { page, left, right, setActiveTab } = buildPageLayout('fluorescence');
   root.replaceChildren(page);
 
@@ -30,8 +31,12 @@ export async function mountFluorescence(root: HTMLElement): Promise<void> {
     return;
   }
 
+  const found = await findLinked(items, uuid, api.getFluorescence);
+  items = found.items;
+  if (found.error !== null) image.setError(found.error);
+
   if (items.length === 0) {
-    left.replaceChildren(emptyBlock('No fluorescence datasets in store.'));
+    left.replaceChildren(emptyBlock('No fluorescence datasets in the storage root.'));
     return;
   }
 
@@ -57,6 +62,7 @@ export async function mountFluorescence(root: HTMLElement): Promise<void> {
           .catch((err: Error) => image.setError(err));
       };
       setActiveTab('right');
+      showLink('fluorescence', f.uuid);
       downloadHost.replaceChildren(
         createDownloadBar(api.fluorescenceFileUrl(f.uuid), `${label}.h5`)
       );
@@ -66,7 +72,7 @@ export async function mountFluorescence(root: HTMLElement): Promise<void> {
 
     return {
       id: `flu:${f.uuid}`,
-      label,
+      label: withRunBadge(label, f),
       state,
       cells: [
         productName(f),
@@ -74,7 +80,7 @@ export async function mountFluorescence(root: HTMLElement): Promise<void> {
         fmt(f.element_counts.reduce((a, b) => a + b, 0)),
         fmtBytes(f.nbytes),
       ],
-      // Selecting the dataset shows every element map summed, as the desktop does.
+      // Selecting the dataset shows every element map summed, as the GUI does.
       onSelect: () =>
         show('all elements', (q) => api.fluorescenceSummaryImage(f.uuid, product, q)),
       children: f.element_names.map((name, i) => ({
@@ -89,6 +95,8 @@ export async function mountFluorescence(root: HTMLElement): Promise<void> {
   });
   tree.setNodes(nodes);
   left.appendChild(infoLabel(infoText('Datasets', total, items.map((f) => f.nbytes))));
+
+  if (found.linked !== null) tree.activate(`flu:${found.linked.uuid}`);
 }
 
 function errorBlock(err: Error): HTMLElement {
@@ -113,7 +121,7 @@ function productOf(f: FluorescenceRead): string | undefined {
   return f.derived_from.find((e) => e.kind === 'product')?.uuid;
 }
 
-/** That product by name, as the desktop's Product column shows it. */
+/** That product by name, as the GUI's Product column shows it. */
 function productName(f: FluorescenceRead): string {
   const edge = f.derived_from.find((e) => e.kind === 'product');
   if (edge === undefined) return MISSING;

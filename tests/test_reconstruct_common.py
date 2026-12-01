@@ -1,6 +1,6 @@
 """Rank-guarding and cancellation of the shared reconstruction body.
 
-``save_assembled_diffraction`` and ``run_reconstruction`` write four artifacts between them,
+``save_assembled_diffraction`` and ``run_reconstruction`` write four files between them,
 each with a truncating open. Under a multi-process launch every rank runs the same
 reconstruction and ends up holding the same product, so without a guard every rank would
 write the same paths concurrently. These tests pin down that the writes happen exactly once,
@@ -15,7 +15,9 @@ or build a real process group; both are stubbed at the one function that reports
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+from collections.abc import Callable, Sequence
 from typing import Any, Iterator
 
 import logging
@@ -26,38 +28,57 @@ import pytest
 
 pytest.importorskip('ptychi')
 
-from ptychodus.api.assemble import AssembledDiffractionData, CropSuggestion, DetectorCorrections
+from ptychodus.api.accumulate import AssemblyMomentAccumulator
+from ptychodus.api.assemble import (
+    AssembledDiffractionData,
+    CropSuggestion,
+    DetectorCorrections,
+    assemble_dataset,
+)
+from ptychodus.api.diffraction import (
+    DiffractionDatasetLayoutNode,
+    DiffractionMetadata,
+    SimpleDiffractionArray,
+    SimpleDiffractionDataset,
+)
 from ptychodus.api.diffraction import BeamCenter, CropRegion
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
 from ptychodus.api.preprocess.diffraction import FilterValuesStep, SignalRadius
 from ptychodus.api.preprocess.noise import RobustStatistics
 from ptychodus.api.object import Object, ObjectCenter
+from ptychodus.api.defocus import AutofocusEstimate, ParallaxEstimate
 from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
-from ptychodus.api.reconstruct import PositionIndexFilter, ReconstructInput, ReconstructOutput
-from ptychi.api import LSQMLOptions
+from ptychodus.api.plugins import PluginRegistry
+from ptychodus.api.reconstruct import (
+    PositionIndexFilter,
+    ReconstructInput,
+    ReconstructOutput,
+    Reconstructor,
+)
+from pydantic import BaseModel
 
 # Deliberately imported at module scope: this file already does
 # ``pytest.importorskip('ptychi')`` above.
+from ptychodus.cli import CancellationToken, install_signal_handlers  # noqa: E402
 from ptychodus.cli import _reconstruct_common  # noqa: E402
 from ptychodus.cli._reconstruct_common import resolve_crop_region  # noqa: E402
 from ptychodus.cli._reconstruct_common import (  # noqa: E402
-    CancellationToken,
-    install_signal_handlers,
+    default_reconstruction,
+    estimate_focus_object_distance_m,
+    estimate_incident_beam_from_assembled_data,
+    find_options_document,
+    invalid_count_threshold,
     is_main_process,
-    load_ptychi_options,
     pair_patterns_with_positions,
+    read_reconstruction,
+    require_near_field_focus_object_distance_m,
     resolve_flag,
-    resolve_focus_object_distance_m,
-    resolve_ptychi_options_file,
+    resolve_stated_focus_object_distance_m,
+    ResolvedReconstruction,
     run_reconstruction,
     save_assembled_diffraction,
-    save_ptychi_options,
-)
-from ptychodus.plugins.ptychi.task import (  # noqa: E402
-    dump_task_options,
-    dump_task_options_yaml,
 )
 
 
@@ -80,6 +101,62 @@ PROBE_WIDTH_PX = 8
 NUM_PATTERNS = 3
 NUM_EPOCHS = 4
 NUM_SYNC_EPOCHS = 2
+
+
+class _FakeOptions(BaseModel):
+    num_epochs: int = NUM_EPOCHS
+    num_sync_epochs: int = NUM_SYNC_EPOCHS
+
+
+class _FakeReconstructor(Reconstructor):
+    """Yields every `num_sync_epochs` epochs, calling `on_epoch` first, as a reconstructor would.
+
+    With `progress_values` it yields those progress values instead, in order.
+    """
+
+    def __init__(
+        self,
+        *,
+        on_epoch: Callable[[int], None] | None = None,
+        empty: bool = False,
+        progress_values: Sequence[int] | None = None,
+    ) -> None:
+        self._on_epoch = on_epoch
+        self._empty = empty
+        self._progress_values = progress_values
+        self.sync_points: list[int] = []
+
+    @property
+    def name(self) -> str:
+        return 'Fake'
+
+    def get_default_options(self) -> BaseModel:
+        return _FakeOptions()
+
+    def reconstruct(
+        self, input_: ReconstructInput, *, options: BaseModel
+    ) -> Iterator[ReconstructOutput]:
+        assert isinstance(options, _FakeOptions)
+
+        if self._empty:
+            return
+
+        progress_values = self._progress_values or range(
+            options.num_sync_epochs, options.num_epochs + 1, options.num_sync_epochs
+        )
+
+        for epoch in progress_values:
+            if self._on_epoch is not None:
+                self._on_epoch(epoch)
+
+            self.sync_points.append(epoch)
+            yield ReconstructOutput(
+                product=input_.product, progress=epoch, progress_goal=options.num_epochs
+            )
+
+
+def _resolved(reconstructor: _FakeReconstructor) -> ResolvedReconstruction:
+    return ResolvedReconstruction('Fake', reconstructor, _FakeOptions())
 
 
 def _make_reconstruct_input() -> ReconstructInput:
@@ -139,11 +216,10 @@ def _set_rank(
     a plain `srun` job is ever in. Without it the group answers instead.
     """
     if rank_variable is None:
-        # Resolved by a function-local import at call time, so patching the source works.
-        monkeypatch.setattr('ptychi.parallel.get_rank', lambda: rank)
+        monkeypatch.setattr(_reconstruct_common, '_group_rank', lambda: rank)
     else:
-        # No process group, so pty-chi reports 0 for every process.
-        monkeypatch.setattr('ptychi.parallel.get_rank', lambda: 0)
+        # No process group, so the group reports 0 for every process.
+        monkeypatch.setattr(_reconstruct_common, '_group_rank', lambda: 0)
         monkeypatch.setenv(rank_variable, str(rank))
 
 
@@ -154,46 +230,23 @@ def _run(
     *,
     rank_variable: str | None = None,
 ) -> Product:
-    """Run the tail with pty-chi stubbed out, as if on `rank`."""
-    reconstruct_input = _make_reconstruct_input()
-    sync_points: list[int] = []
-
-    def fake_reconstruct(
-        parameters: ReconstructInput,
-        task_options: object,
-        num_sync_epochs: int,
-    ) -> Iterator[ReconstructOutput]:
-        # Mirror the real generator's cadence so the checkpoint count is realistic.
-        for epoch in range(num_sync_epochs, NUM_EPOCHS + 1, num_sync_epochs):
-            sync_points.append(epoch)
-            yield ReconstructOutput(product=parameters.product, progress=epoch)
-
-    monkeypatch.setattr(_reconstruct_common, 'reconstruct_with_ptychi', fake_reconstruct)
+    """Run the tail with a stub reconstructor, as if on `rank`."""
+    reconstructor = _FakeReconstructor()
     _set_rank(monkeypatch, rank, rank_variable=rank_variable)
 
-    options = LSQMLOptions()
-    options.reconstructor_options.num_epochs = NUM_EPOCHS
-    options.object_options.pixel_size_m = PIXEL_M
-
     product = run_reconstruction(
-        logging.getLogger('test'),
-        reconstruct_input,
-        options,
-        tmp_path,
-        num_sync_epochs=NUM_SYNC_EPOCHS,
+        logging.getLogger('test'), _resolved(reconstructor), _make_reconstruct_input(), tmp_path
     )
 
-    assert sync_points, 'the reconstruction generator was never iterated'
+    assert reconstructor.sync_points, 'the reconstruction generator was never iterated'
     assert product is not None
     return product
 
 
-def test_main_process_writes_every_artifact(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_main_process_writes_every_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _run(monkeypatch, tmp_path, rank=0)
 
-    assert (tmp_path / 'ptychi_options.yaml').is_file()
+    assert (tmp_path / 'reconstruct_options.yaml').is_file()
     assert (tmp_path / 'product.h5').is_file()
     # One checkpoint per sync point: epochs 2 and 4 at a stride of 2.
     assert sorted(p.name for p in tmp_path.glob('product.0*.h5')) == [
@@ -223,7 +276,7 @@ def test_product_is_returned_on_every_rank(
 def test_secondary_process_writes_nothing_before_the_group_exists(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # The first artifact is written before the reconstruction task is built, so there is
+    # The first file is written before the reconstruction task is built, so there is
     # no process group yet and pty-chi reports rank 0 everywhere. Without consulting the
     # launcher's environment too, every rank would write the same paths at once.
     _run(monkeypatch, tmp_path, rank=1, rank_variable='RANK')
@@ -236,7 +289,7 @@ def test_main_process_writes_when_rank_comes_from_the_environment(
 ) -> None:
     _run(monkeypatch, tmp_path, rank=0, rank_variable='RANK')
 
-    assert (tmp_path / 'ptychi_options.yaml').is_file()
+    assert (tmp_path / 'reconstruct_options.yaml').is_file()
     assert (tmp_path / 'product.h5').is_file()
 
 
@@ -251,12 +304,10 @@ def test_srun_secondary_task_writes_nothing(
     assert list(tmp_path.iterdir()) == []
 
 
-def test_srun_main_task_writes_every_artifact(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_srun_main_task_writes_every_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _run(monkeypatch, tmp_path, rank=0, rank_variable='SLURM_PROCID')
 
-    assert (tmp_path / 'ptychi_options.yaml').is_file()
+    assert (tmp_path / 'reconstruct_options.yaml').is_file()
     assert (tmp_path / 'product.h5').is_file()
 
 
@@ -267,7 +318,7 @@ def test_an_unreadable_rank_variable_still_writes(
 ) -> None:
     # Something in the environment claims a rank it cannot state. Refusing to write the
     # run's output is the worse of the two readings, so it is ignored.
-    monkeypatch.setattr('ptychi.parallel.get_rank', lambda: 0)
+    monkeypatch.setattr(_reconstruct_common, '_group_rank', lambda: 0)
     monkeypatch.setenv(rank_variable, value)
 
     assert is_main_process()
@@ -278,7 +329,7 @@ def test_rank_is_taken_from_the_first_variable_that_parses(
 ) -> None:
     # A job launched through srun under torchrun sets both. RANK is the one that tracks
     # the process group pty-chi will build, so it wins.
-    monkeypatch.setattr('ptychi.parallel.get_rank', lambda: 0)
+    monkeypatch.setattr(_reconstruct_common, '_group_rank', lambda: 0)
     monkeypatch.setenv('RANK', '0')
     monkeypatch.setenv('SLURM_PROCID', '1')
 
@@ -312,7 +363,7 @@ def test_save_assembled_diffraction_writes_once_on_the_main_process(
 def test_save_assembled_diffraction_writes_nothing_on_a_secondary_rank(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rank_variable: str | None
 ) -> None:
-    # The largest artifact of the run, and a truncating write: concurrent ranks writing
+    # The largest file of the run, and a truncating write: concurrent ranks writing
     # the same path corrupt it.
     _set_rank(monkeypatch, 1, rank_variable=rank_variable)
     output_directory = tmp_path / 'out'
@@ -378,32 +429,18 @@ def _run_with_cancellation(
     if cancel_before_start:
         cancellation.cancel('TEST')
 
-    def fake_reconstruct(
-        parameters: ReconstructInput,
-        task_options: object,
-        num_sync_epochs: int,
-    ) -> Iterator[ReconstructOutput]:
-        for epoch in range(num_sync_epochs, NUM_EPOCHS + 1, num_sync_epochs):
-            if epoch == cancel_at_epoch:
-                # As a signal arriving mid-chunk would: the flag is already up by the
-                # time this epoch's output reaches the loop.
-                cancellation.cancel('SIGTERM')
+    def cancel_on(epoch: int) -> None:
+        if epoch == cancel_at_epoch:
+            # As a signal arriving mid-chunk would: the flag is already up by the time this
+            # epoch's output reaches the loop.
+            cancellation.cancel('SIGTERM')
 
-            yield ReconstructOutput(product=parameters.product, progress=epoch)
-
-    monkeypatch.setattr(_reconstruct_common, 'reconstruct_with_ptychi', fake_reconstruct)
     _set_rank(monkeypatch, 0, rank_variable=None)
-
-    options = LSQMLOptions()
-    options.reconstructor_options.num_epochs = NUM_EPOCHS
-    options.object_options.pixel_size_m = PIXEL_M
-
     product = run_reconstruction(
         logging.getLogger('test'),
+        _resolved(_FakeReconstructor(on_epoch=cancel_on)),
         reconstruct_input,
-        options,
         tmp_path,
-        num_sync_epochs=NUM_SYNC_EPOCHS,
         cancellation=cancellation,
         on_sync=lambda output, checkpoint: syncs.append((output.progress, checkpoint)),
     )
@@ -447,26 +484,14 @@ def test_an_uncancelled_run_that_produces_nothing_still_raises(
 ) -> None:
     # The cancelled empty run is expected; the uncancelled one is a reconstructor fault and
     # must stay loud.
-    def fake_reconstruct(
-        parameters: ReconstructInput,
-        task_options: object,
-        num_sync_epochs: int,
-    ) -> Iterator[ReconstructOutput]:
-        return iter(())
-
-    monkeypatch.setattr(_reconstruct_common, 'reconstruct_with_ptychi', fake_reconstruct)
     _set_rank(monkeypatch, 0, rank_variable=None)
-
-    options = LSQMLOptions()
-    options.object_options.pixel_size_m = PIXEL_M
 
     with pytest.raises(RuntimeError):
         run_reconstruction(
             logging.getLogger('test'),
+            _resolved(_FakeReconstructor(empty=True)),
             _make_reconstruct_input(),
-            options,
             tmp_path,
-            num_sync_epochs=NUM_SYNC_EPOCHS,
         )
 
 
@@ -486,32 +511,89 @@ def test_the_sync_hook_reports_no_checkpoint_on_a_secondary_rank(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     # A rank that writes nothing must say so rather than name a path it did not create.
-    reconstruct_input = _make_reconstruct_input()
     syncs: list[tuple[int, Path | None]] = []
-
-    def fake_reconstruct(
-        parameters: ReconstructInput,
-        task_options: object,
-        num_sync_epochs: int,
-    ) -> Iterator[ReconstructOutput]:
-        yield ReconstructOutput(product=parameters.product, progress=num_sync_epochs)
-
-    monkeypatch.setattr(_reconstruct_common, 'reconstruct_with_ptychi', fake_reconstruct)
     _set_rank(monkeypatch, 1, rank_variable=None)
-
-    options = LSQMLOptions()
-    options.object_options.pixel_size_m = PIXEL_M
 
     run_reconstruction(
         logging.getLogger('test'),
-        reconstruct_input,
-        options,
+        _resolved(_FakeReconstructor()),
+        _make_reconstruct_input(),
         tmp_path,
-        num_sync_epochs=NUM_SYNC_EPOCHS,
         on_sync=lambda output, checkpoint: syncs.append((output.progress, checkpoint)),
     )
 
-    assert syncs == [(NUM_SYNC_EPOCHS, None)]
+    assert [checkpoint for _, checkpoint in syncs] == [None, None]
+
+
+def _run_with_progress(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    progress_values: Sequence[int],
+    *,
+    published_progress: int | None = None,
+) -> list[tuple[int, Path | None]]:
+    """Run the tail on the main process yielding `progress_values`; report the sync hook's view."""
+    syncs: list[tuple[int, Path | None]] = []
+    _set_rank(monkeypatch, 0, rank_variable=None)
+    run_reconstruction(
+        logging.getLogger('test'),
+        _resolved(_FakeReconstructor(progress_values=progress_values)),
+        _make_reconstruct_input(),
+        tmp_path,
+        on_sync=lambda output, checkpoint: syncs.append((output.progress, checkpoint)),
+        published_progress=published_progress,
+    )
+    return syncs
+
+
+def test_a_published_run_resource_is_never_rewritten(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A run resource publishes its options document and a copy of the input product as
+    # checkpoint 0 before the run starts, and readers may already hold either. Rewriting
+    # one with a truncating open would pull it out from under them.
+    published = {'product.000000.h5': b'input product', 'reconstruct_options.yaml': b'options'}
+
+    for name, content in published.items():
+        (tmp_path / name).write_bytes(content)
+
+    syncs = _run_with_progress(monkeypatch, tmp_path, [0, 2, 2, 4], published_progress=0)
+
+    for name, content in published.items():
+        assert (tmp_path / name).read_bytes() == content
+
+    assert sorted(p.name for p in tmp_path.glob('product.*.h5')) == [
+        'product.000000.h5',
+        'product.000002.h5',
+        'product.000004.h5',
+    ]
+    assert (tmp_path / 'product.h5').is_file()
+    assert [(progress, None if c is None else c.name) for progress, c in syncs] == [
+        (0, None),
+        (2, 'product.000002.h5'),
+        (2, None),
+        (4, 'product.000004.h5'),
+    ]
+
+
+def test_an_output_that_does_not_advance_keeps_its_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The fake yields the same product every time, so the bytes on disk cannot show a
+    # rewrite; count the saves instead.
+    saved: list[str] = []
+    save_product = _reconstruct_common.save_product
+
+    def spy(file_path: Path, product: Product) -> None:
+        saved.append(file_path.name)
+        save_product(file_path, product)
+
+    monkeypatch.setattr(_reconstruct_common, 'save_product', spy)
+    syncs = _run_with_progress(monkeypatch, tmp_path, [2, 2, 4])
+
+    assert saved == ['product.000002.h5', 'product.000004.h5', 'product.h5']
+    assert [checkpoint is None for _, checkpoint in syncs] == [False, True, False]
+    assert (tmp_path / 'reconstruct_options.yaml').is_file()
 
 
 def test_a_run_with_no_token_never_touches_the_collective(
@@ -608,81 +690,32 @@ def test_the_cancel_callback_runs_once(monkeypatch: pytest.MonkeyPatch) -> None:
     assert token.reason == 'SIGTERM'
 
 
-def test_load_ptychi_options_builds_a_fresh_object_each_time() -> None:
-    # The per-scan loop edits the options it is handed, and a shared object would carry
-    # one projection's edits into the next.
-    first = load_ptychi_options(None)
-    first.reconstructor_options.num_epochs = 11
-
-    assert load_ptychi_options(None).reconstructor_options.num_epochs != 11
-
-
-@pytest.mark.parametrize('suffix', ['.yaml', '.yml', '.json'])
-def test_load_ptychi_options_round_trips_a_file(tmp_path: Path, suffix: str) -> None:
-    """The encoding follows the suffix, and either one survives the round trip."""
-    options = LSQMLOptions()
-    options.reconstructor_options.num_epochs = 7
-    options_file = (tmp_path / 'ptychi_options').with_suffix(suffix)
-    dump = dump_task_options if suffix == '.json' else dump_task_options_yaml
-    options_file.write_text(dump(options))
-
-    assert load_ptychi_options(options_file).reconstructor_options.num_epochs == 7
-
-
-def test_load_ptychi_options_reads_an_unsuffixed_file_as_json(tmp_path: Path) -> None:
-    """A name carrying no suffix is the JSON the drivers have always accepted."""
-    options = LSQMLOptions()
-    options.reconstructor_options.num_epochs = 3
-    options_file = tmp_path / 'options'
-    options_file.write_text(dump_task_options(options))
-
-    assert load_ptychi_options(options_file).reconstructor_options.num_epochs == 3
-
-
-@pytest.mark.parametrize('dump', [dump_task_options, dump_task_options_yaml])
-def test_load_ptychi_options_reads_stdin_for_a_dash(
-    monkeypatch: pytest.MonkeyPatch, dump: object
-) -> None:
-    """Stdin has no suffix to go by, so both encodings have to be accepted."""
-    import io
-
-    options = LSQMLOptions()
-    options.reconstructor_options.num_epochs = 5
-    monkeypatch.setattr('sys.stdin', io.StringIO(dump(options)))  # type: ignore[operator]
-
-    loaded = load_ptychi_options(_reconstruct_common._STDIN_ARGUMENT)
-
-    assert loaded.reconstructor_options.num_epochs == 5
-
-
-# --- prepared directories ----------------------------------------------------------------
+# --- options documents --------------------------------------------------------------------
 #
 # A prepared directory is read by both ptychodus-reconstruct and the subprocess driver, so
-# how its options file is chosen, how its options are written, and what pairing reports are
-# pinned here once.
+# how its options document is chosen, read and written is pinned here once.
 
 
 def test_an_explicit_options_file_wins(tmp_path: Path) -> None:
-    (tmp_path / 'ptychi_options.yaml').write_text('{}')
-    chosen = tmp_path / 'elsewhere.json'
+    (tmp_path / 'reconstruct_options.yaml').write_text('{}')
+    chosen = tmp_path / 'elsewhere.yaml'
 
-    assert resolve_ptychi_options_file(logging.getLogger('test'), chosen, tmp_path) == chosen
+    assert find_options_document(chosen, tmp_path) == chosen
 
 
 def test_the_stdin_sentinel_is_passed_through(tmp_path: Path) -> None:
     # ``-`` is not a path to probe for; resolving it against the input directory would
     # turn an in-memory handoff into a missing file.
-    (tmp_path / 'ptychi_options.yaml').write_text('{}')
-    stdin = _reconstruct_common._STDIN_ARGUMENT
+    (tmp_path / 'reconstruct_options.yaml').write_text('{}')
 
-    assert resolve_ptychi_options_file(logging.getLogger('test'), stdin, tmp_path) == stdin
+    assert find_options_document(Path('-'), tmp_path) == Path('-')
 
 
 def test_the_staged_options_are_used_when_present(tmp_path: Path) -> None:
-    staged = tmp_path / 'ptychi_options.yaml'
+    staged = tmp_path / 'reconstruct_options.yaml'
     staged.write_text('{}')
 
-    assert resolve_ptychi_options_file(logging.getLogger('test'), None, tmp_path) == staged
+    assert find_options_document(None, tmp_path) == staged
 
 
 def test_a_missing_staged_options_file_falls_back_rather_than_failing(
@@ -690,46 +723,69 @@ def test_a_missing_staged_options_file_falls_back_rather_than_failing(
 ) -> None:
     # A directory staged by hand carries no options, and an error would make that ordinary
     # invocation the failing one.
-    with caplog.at_level('WARNING', logger='test'):
-        assert resolve_ptychi_options_file(logging.getLogger('test'), None, tmp_path) is None
+    with caplog.at_level('WARNING'):
+        assert find_options_document(None, tmp_path) is None
 
     assert any('stock options' in record.getMessage() for record in caplog.records)
 
 
 def test_the_stock_fallback_follows_the_propagation_regime() -> None:
-    assert type(load_ptychi_options(None, far_field=True)).__name__ == 'LSQMLOptions'
-    assert type(load_ptychi_options(None, far_field=False)).__name__ == 'BHOptions'
+    libraries = PluginRegistry.load_plugins().reconstructor_libraries
+
+    far = default_reconstruction(libraries, far_field=True)
+    near = default_reconstruction(libraries, far_field=False)
+
+    assert far.selectors() == {'library': 'PtyChi', 'algorithm': 'LSQML'}
+    assert near.selectors() == {'library': 'PtyChi', 'algorithm': 'BH'}
 
 
-def test_saved_options_are_aligned_and_read_back(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _set_rank(monkeypatch, 0, rank_variable=None)
-    options = LSQMLOptions()
-    options.reconstructor_options.num_epochs = 9
+def test_the_default_is_a_fresh_object_each_time() -> None:
+    # The per-scan loop edits the options it is handed, and a shared object would carry
+    # one projection's edits into the next.
+    libraries = PluginRegistry.load_plugins().reconstructor_libraries
+    first = default_reconstruction(libraries, far_field=True).options
+    first.task.reconstructor_options.num_epochs = 11  # type: ignore[attr-defined]
 
-    aligned = save_ptychi_options(
-        logging.getLogger('test'), options, _make_reconstruct_input().product, tmp_path
-    )
-    loaded = load_ptychi_options(tmp_path / 'ptychi_options.yaml')
-
-    # The pixel size comes from the product, not from the options handed in.
-    assert aligned.object_options.pixel_size_m == pytest.approx(PIXEL_M)
-    assert loaded.object_options.pixel_size_m == pytest.approx(PIXEL_M)
-    assert loaded.reconstructor_options.num_epochs == 9
+    second = default_reconstruction(libraries, far_field=True).options
+    assert second.task.reconstructor_options.num_epochs != 11  # type: ignore[attr-defined]
 
 
-def test_saved_options_are_aligned_but_not_written_on_a_secondary_rank(
+def test_a_written_document_reads_back_as_the_same_run(tmp_path: Path) -> None:
+    libraries = PluginRegistry.load_plugins().reconstructor_libraries
+    resolved = default_reconstruction(libraries, far_field=False)
+    resolved.options.task.reconstructor_options.num_epochs = 9  # type: ignore[attr-defined]
+    options_file = tmp_path / 'reconstruct_options.yaml'
+    options_file.write_text(resolved.dump())
+
+    loaded = read_reconstruction(libraries, options_file)
+
+    assert loaded.selectors() == resolved.selectors()
+    assert type(loaded.options) is type(resolved.options)
+    assert loaded.options.task.reconstructor_options.num_epochs == 9  # type: ignore[attr-defined]
+
+
+def test_a_document_naming_an_unknown_library_is_refused(tmp_path: Path) -> None:
+    options_file = tmp_path / 'options.yaml'
+    options_file.write_text('library: NoSuchLibrary\nalgorithm: X\n')
+
+    with pytest.raises(ValueError, match='NoSuchLibrary'):
+        read_reconstruction(PluginRegistry.load_plugins().reconstructor_libraries, options_file)
+
+
+def test_the_options_are_written_once_on_the_main_process(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _set_rank(monkeypatch, 1, rank_variable=None)
-
-    aligned = save_ptychi_options(
-        logging.getLogger('test'), LSQMLOptions(), _make_reconstruct_input().product, tmp_path
+    _reconstruct_common.save_reconstruct_options(
+        logging.getLogger('test'), _resolved(_FakeReconstructor()), tmp_path
     )
+    assert not (tmp_path / 'reconstruct_options.yaml').exists()
 
-    assert aligned.object_options.pixel_size_m == pytest.approx(PIXEL_M)
-    assert not (tmp_path / 'ptychi_options.yaml').exists()
+    _set_rank(monkeypatch, 0, rank_variable=None)
+    _reconstruct_common.save_reconstruct_options(
+        logging.getLogger('test'), _resolved(_FakeReconstructor()), tmp_path
+    )
+    assert (tmp_path / 'reconstruct_options.yaml').read_text().startswith('library: Fake\n')
 
 
 def _product_with_positions(num_positions: int) -> Product:
@@ -825,9 +881,15 @@ def _resolve(dataset: _FakeDataset, **kwargs: object) -> CropRegion | None:
     return resolve_crop_region(logging.getLogger('test'), dataset, **defaults)  # type: ignore[arg-type]
 
 
-def test_no_crop_requested_reads_the_whole_frame() -> None:
+def test_a_full_extent_reads_the_whole_frame_without_summarizing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    summarize = _CountingSummarize()
+    monkeypatch.setattr(_reconstruct_common, 'summarize_dataset', summarize)
     dataset = _FakeDataset(ImageExtent(width_px=512, height_px=512))
-    assert _resolve(dataset) is None
+
+    assert _resolve(dataset, crop_extent_px='full') is None
+    assert summarize.num_calls == 0
 
 
 def test_a_crop_matching_the_detector_reads_the_whole_frame() -> None:
@@ -1041,8 +1103,107 @@ def test_an_auto_extent_without_signal_is_an_error_naming_the_flag(
     monkeypatch.setattr(_reconstruct_common, 'suggest_crop_region', _FakeSuggest(0))
     dataset = _FakeDataset(ImageExtent(width_px=512, height_px=512), BeamCenter(x_px=256, y_px=256))
 
-    with pytest.raises(ValueError, match='noise floor.*Give --crop-extent-px explicitly'):
+    with pytest.raises(ValueError, match='noise floor.*--crop-extent-px.*"full"'):
         _resolve(dataset, crop_extent_px='auto')
+
+
+def test_an_omitted_extent_without_signal_reads_the_whole_frame(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Nobody asked for a crop, so failing to size one must not fail the run."""
+    monkeypatch.setattr(_reconstruct_common, 'summarize_dataset', _CountingSummarize())
+    monkeypatch.setattr(_reconstruct_common, 'suggest_crop_region', _FakeSuggest(0))
+    dataset = _FakeDataset(ImageExtent(width_px=512, height_px=512), BeamCenter(x_px=256, y_px=256))
+
+    with caplog.at_level(logging.WARNING):
+        assert _resolve(dataset) is None
+
+    assert 'Reading the whole detector frame: No signal' in caplog.text
+
+
+def test_an_omitted_extent_is_estimated(monkeypatch: pytest.MonkeyPatch) -> None:
+    suggest = _FakeSuggest(20)
+    monkeypatch.setattr(_reconstruct_common, 'summarize_dataset', _CountingSummarize())
+    monkeypatch.setattr(_reconstruct_common, 'suggest_crop_region', suggest)
+    dataset = _FakeDataset(ImageExtent(width_px=512, height_px=512), BeamCenter(x_px=200, y_px=300))
+
+    region = _resolve(dataset)
+
+    assert len(suggest.calls) == 1
+    assert region == CropRegion.from_center_extent(
+        BeamCenter(x_px=200, y_px=300), ImageExtent(width_px=64, height_px=64)
+    )
+
+
+def test_an_omitted_extent_takes_the_warm_start_extent_without_summarizing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    summarize = _CountingSummarize()
+    monkeypatch.setattr(_reconstruct_common, 'summarize_dataset', summarize)
+    dataset = _FakeDataset(ImageExtent(width_px=512, height_px=512), BeamCenter(x_px=200, y_px=300))
+
+    region = _resolve(dataset, warm_start_extent=ImageExtent(width_px=96, height_px=96))
+
+    assert summarize.num_calls == 0
+    assert region == CropRegion.from_center_extent(
+        BeamCenter(x_px=200, y_px=300), ImageExtent(width_px=96, height_px=96)
+    )
+
+
+def test_a_warm_start_extent_need_not_be_square() -> None:
+    dataset = _FakeDataset(ImageExtent(width_px=512, height_px=512), BeamCenter(x_px=256, y_px=256))
+
+    region = _resolve(dataset, warm_start_extent=ImageExtent(width_px=128, height_px=64))
+
+    assert region is not None
+    assert (region.width_px, region.height_px) == (128, 64)
+
+
+def test_a_warm_start_without_a_recorded_center_summarizes_once_for_the_center(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    summarize = _CountingSummarize()
+    suggest = _FakeSuggest(20)
+    monkeypatch.setattr(_reconstruct_common, 'summarize_dataset', summarize)
+    monkeypatch.setattr(_reconstruct_common, 'suggest_crop_region', suggest)
+    monkeypatch.setattr(
+        _reconstruct_common, 'estimate_beam_center', lambda pattern: BeamCenter(x_px=256, y_px=256)
+    )
+    dataset = _FakeDataset(ImageExtent(width_px=512, height_px=512), beam_center=None)
+
+    region = _resolve(dataset, warm_start_extent=ImageExtent(width_px=96, height_px=96))
+
+    assert summarize.num_calls == 1
+    assert suggest.calls == []
+    assert region == CropRegion.from_center_extent(
+        BeamCenter(x_px=256, y_px=256), ImageExtent(width_px=96, height_px=96)
+    )
+
+
+def test_an_explicit_auto_extent_overrides_the_warm_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    suggest = _FakeSuggest(20)
+    monkeypatch.setattr(_reconstruct_common, 'summarize_dataset', _CountingSummarize())
+    monkeypatch.setattr(_reconstruct_common, 'suggest_crop_region', suggest)
+    dataset = _FakeDataset(ImageExtent(width_px=512, height_px=512), BeamCenter(x_px=256, y_px=256))
+
+    region = _resolve(
+        dataset, crop_extent_px='auto', warm_start_extent=ImageExtent(width_px=96, height_px=96)
+    )
+
+    assert len(suggest.calls) == 1
+    assert region is not None
+    assert region.width_px == 64
+
+
+def test_an_explicit_extent_overrides_the_warm_start() -> None:
+    dataset = _FakeDataset(ImageExtent(width_px=512, height_px=512), BeamCenter(x_px=256, y_px=256))
+
+    region = _resolve(
+        dataset, crop_extent_px=32, warm_start_extent=ImageExtent(width_px=96, height_px=96)
+    )
+
+    assert region is not None
+    assert region.width_px == 32
 
 
 class TestResolveFlag:
@@ -1067,51 +1228,273 @@ class TestResolveFlag:
         assert 'built-in default' in caplog.text
 
 
-class TestResolveFocusObjectDistance:
-    """The focus is stated in two frames; the resolver reconciles them."""
+class TestResolveStatedFocusObjectDistance:
+    """The focus is stated explicitly or recorded by the file; nothing presets it."""
 
-    def test_derives_the_negated_defocus(self) -> None:
-        # A probe sampled 800 um past its focus puts the focus 800 um upstream.
-        resolved = resolve_focus_object_distance_m(logging.getLogger(), None, None, 800.0e-6)
+    def test_an_explicit_value_beats_the_file(self) -> None:
+        resolved = resolve_stated_focus_object_distance_m(logging.getLogger(), -9.0e-4, -21.873e-3)
 
-        assert resolved == pytest.approx(-800.0e-6)
+        assert resolved == pytest.approx(-9.0e-4)
 
-    def test_a_zero_defocus_derives_the_no_optic_sentinel(self) -> None:
-        assert resolve_focus_object_distance_m(logging.getLogger(), None, None, 0.0) == 0.0
-
-    def test_the_file_beats_the_derivation(self) -> None:
-        resolved = resolve_focus_object_distance_m(logging.getLogger(), None, -21.873e-3, 800.0e-6)
+    def test_the_file_states_it_otherwise(self) -> None:
+        resolved = resolve_stated_focus_object_distance_m(logging.getLogger(), None, -21.873e-3)
 
         assert resolved == pytest.approx(-21.873e-3)
 
-    def test_an_explicit_value_beats_both(self) -> None:
-        resolved = resolve_focus_object_distance_m(
-            logging.getLogger(), -9.0e-4, -21.873e-3, 800.0e-6
+    def test_an_explicit_zero_is_a_statement(self) -> None:
+        assert resolve_stated_focus_object_distance_m(logging.getLogger(), 0.0, -21.873e-3) == 0.0
+
+    def test_with_neither_nothing_is_stated(self) -> None:
+        assert resolve_stated_focus_object_distance_m(logging.getLogger(), None, None) is None
+
+    def test_the_log_names_the_source(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.INFO):
+            resolve_stated_focus_object_distance_m(
+                logging.getLogger(), -9.0e-4, None, source='metadata_overrides.focus'
+            )
+
+        assert 'metadata_overrides.focus' in caplog.text
+
+
+class TestRequireNearFieldFocusObjectDistance:
+    """Near field has no estimate, so its focus must be stated."""
+
+    @pytest.mark.parametrize('stated', [-9.0e-4, 0.0])
+    def test_a_stated_focus_passes(self, stated: float) -> None:
+        assert require_near_field_focus_object_distance_m(stated, source='--x') == stated
+
+    def test_an_unstated_focus_is_refused_naming_where_to_state_it(self) -> None:
+        with pytest.raises(ValueError, match='--focus-object-distance-m'):
+            require_near_field_focus_object_distance_m(None, source='--focus-object-distance-m')
+
+
+# The estimate is patched below, so its inputs are never read.
+_UNREAD: Any = None
+
+
+_KEPT = AutofocusEstimate(
+    defocus_distance_m=2.0e-3,
+    candidates_m=(),
+    residuals=(),
+    num_patterns=0,
+    kept_initial=True,
+    on_edge=False,
+)
+
+
+def _estimate_with(
+    monkeypatch: pytest.MonkeyPatch,
+    estimate: ParallaxEstimate | None | Exception,
+    refined: AutofocusEstimate | Exception = _KEPT,
+    *,
+    autofocus: bool = True,
+) -> float:
+    def fake(*args: object, **kwargs: object) -> ParallaxEstimate | None:
+        if isinstance(estimate, Exception):
+            raise estimate
+
+        return estimate
+
+    def fake_autofocus(*args: object, **kwargs: object) -> AutofocusEstimate:
+        if isinstance(refined, Exception):
+            raise refined
+
+        return refined
+
+    monkeypatch.setattr(_reconstruct_common, 'estimate_defocus_from_assembled_data', fake)
+    monkeypatch.setattr(_reconstruct_common, 'estimate_defocus_by_autofocus', fake_autofocus)
+    return estimate_focus_object_distance_m(
+        logging.getLogger(),
+        _UNREAD,
+        _UNREAD,
+        _UNREAD,
+        _UNREAD,
+        photon_wavelength_m=1.0e-10,
+        detector_distance_m=2.0,
+        source='--focus-object-distance-m',
+        autofocus=autofocus,
+    )
+
+
+_RESOLVED = ParallaxEstimate(
+    defocus_distance_m=2.0e-3, standard_error_m=1.0e-5, depth_of_focus_m=1.0e-4, num_bins=9
+)
+
+
+class TestEstimateFocusObjectDistance:
+    """A resolved parallax sets the focus; anything less leaves it at zero, and says so."""
+
+    def test_a_resolved_defocus_sets_the_negated_focus(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Autofocus keeps it here, as it does near focus."""
+        assert _estimate_with(monkeypatch, _RESOLVED) == pytest.approx(-2.0e-3)
+
+    def test_autofocus_refines_a_resolved_defocus(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        refined = replace(_KEPT, defocus_distance_m=2.6e-3, num_patterns=100, kept_initial=False)
+
+        assert _estimate_with(monkeypatch, _RESOLVED, refined) == pytest.approx(-2.6e-3)
+
+    def test_a_failed_autofocus_keeps_the_parallax_defocus(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING):
+            focus_m = _estimate_with(monkeypatch, _RESOLVED, ValueError('no position pairs'))
+
+        assert focus_m == pytest.approx(-2.0e-3)
+        assert 'Autofocus failed' in caplog.text
+
+    def test_without_autofocus_the_parallax_defocus_is_applied(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        unused = AssertionError('autofocus is not asked for')
+
+        assert _estimate_with(monkeypatch, _RESOLVED, unused, autofocus=False) == pytest.approx(
+            -2.0e-3
         )
 
-        assert resolved == pytest.approx(-9.0e-4)
+    def test_an_edge_minimum_is_applied_with_a_remedy(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        refined = replace(_KEPT, defocus_distance_m=6.0e-3, kept_initial=False, on_edge=True)
 
-    def test_an_explicit_value_agreeing_with_the_defocus_is_quiet(
-        self, caplog: pytest.LogCaptureFixture
+        with caplog.at_level(logging.WARNING):
+            assert _estimate_with(monkeypatch, _RESOLVED, refined) == pytest.approx(-6.0e-3)
+
+        assert 'outermost candidate' in caplog.text
+        assert '--focus-object-distance-m' in caplog.text
+
+    @pytest.mark.parametrize(
+        'estimate',
+        [
+            # Half a depth of focus: indistinguishable from the focus.
+            ParallaxEstimate(
+                defocus_distance_m=5.0e-5,
+                standard_error_m=1.0e-6,
+                depth_of_focus_m=1.0e-4,
+                num_bins=9,
+            ),
+            None,
+            ValueError('too few bright-field bins'),
+        ],
+        ids=['unresolved', 'none', 'refused'],
+    )
+    def test_anything_less_is_zero_with_a_remedy(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        estimate: ParallaxEstimate | None | Exception,
     ) -> None:
         with caplog.at_level(logging.WARNING):
-            resolve_focus_object_distance_m(logging.getLogger(), -800.0e-6, None, 800.0e-6)
+            assert _estimate_with(monkeypatch, estimate) == 0.0
 
-        assert not caplog.records
-
-    def test_an_explicit_value_disagreeing_warns_but_is_honored(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        with caplog.at_level(logging.WARNING):
-            resolved = resolve_focus_object_distance_m(logging.getLogger(), -9.0e-4, None, 800.0e-6)
-
-        assert resolved == pytest.approx(-9.0e-4)
-        assert len(caplog.records) == 1
+        assert '--focus-object-distance-m' in caplog.text
 
 
-class TestOptionsFallbackFollowsTheRegime:
-    def test_far_field_falls_back_to_lsqml(self) -> None:
-        assert type(load_ptychi_options(None)).__name__ == 'LSQMLOptions'
+def test_the_beam_estimate_takes_the_moments_accumulated_during_assembly(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The estimate agrees with one pass, also after a filter drops a pattern."""
+    rng = numpy.random.default_rng(3)
+    patterns = rng.poisson(50.0, size=(6, 16, 16)).astype(numpy.uint32)
+    arrays = [
+        SimpleDiffractionArray('a', numpy.arange(3), patterns[:3]),
+        SimpleDiffractionArray('b', numpy.arange(3, 6), patterns[3:]),
+    ]
+    metadata = DiffractionMetadata(
+        num_patterns_per_array=[3, 3],
+        pattern_dtype=numpy.dtype(numpy.uint32),
+        detector_extent=ImageExtent(width_px=16, height_px=16),
+        detector_pixel_geometry=PixelGeometry(width_m=PIXEL_M, height_m=PIXEL_M),
+    )
+    dataset = SimpleDiffractionDataset(metadata, DiffractionDatasetLayoutNode.create_root(), arrays)
+    positions = ProbePositionSequence(
+        [ProbePosition(index=i, x_m=0.0, y_m=0.0, i0=100.0 - i) for i in range(6)]
+    )
+    assembly_moments = AssemblyMomentAccumulator()
+    assembled = assemble_dataset(dataset, on_array_assembled=assembly_moments.add_assembled)
+    keep = assembled.get_indexes() != 4
+    filtered = AssembledDiffractionData(
+        assembled.get_indexes()[keep],
+        assembled.get_patterns()[keep],
+        assembled.get_pixel_geometry(),
+        assembled.get_bad_pixels(),
+    )
 
-    def test_near_field_falls_back_to_bh(self) -> None:
-        assert type(load_ptychi_options(None, far_field=False)).__name__ == 'BHOptions'
+    with caplog.at_level(logging.INFO):
+        accumulated = estimate_incident_beam_from_assembled_data(
+            filtered, positions, assembly_moments=assembly_moments, i0_photons_per_count=0.6
+        )
+
+    one_pass = estimate_incident_beam_from_assembled_data(
+        filtered, positions, i0_photons_per_count=0.6
+    )
+
+    assert 'accumulated during assembly' in caplog.text
+    assert accumulated.incident_photon_count == pytest.approx(one_pass.incident_photon_count)
+    assert accumulated.mean_amplitude_transmission == pytest.approx(
+        one_pass.mean_amplitude_transmission
+    )
+    numpy.testing.assert_array_equal(accumulated.moments.indexes, [0, 1, 2, 3, 5])
+
+
+class TestInvalidCountThreshold:
+    """The invalid-pixel marker: the instrument's for a named dtype, else the dtype maximum."""
+
+    def test_an_instrument_marker_wins_for_its_dtype(self) -> None:
+        assert invalid_count_threshold(numpy.dtype('uint16'), {'uint16': 4095}) == 4095
+
+    def test_other_dtypes_keep_their_maximum(self) -> None:
+        threshold = invalid_count_threshold(numpy.dtype('uint32'), {'uint16': 4095})
+
+        assert threshold == numpy.iinfo(numpy.uint32).max
+
+    def test_without_a_marker_it_is_the_dtype_maximum(self) -> None:
+        assert invalid_count_threshold(numpy.dtype('uint16')) == 65535
+
+    def test_float_data_has_no_marker(self) -> None:
+        assert invalid_count_threshold(numpy.dtype('float32')) is None
+
+
+def test_printing_another_librarys_options_takes_its_only_algorithm(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # pty-chi's LSQML is the fallback only for pty-chi; naming another library alone must
+    # not ask it for an algorithm it does not have.
+    pytest.importorskip('cdtools')
+    import argparse
+
+    import yaml
+
+    parser = argparse.ArgumentParser()
+    _reconstruct_common.add_print_options_argument(parser)
+
+    with pytest.raises(SystemExit) as caught:
+        parser.parse_args(['--print-options', 'cdtools'])
+
+    assert caught.value.code == 0
+    document = yaml.safe_load(capsys.readouterr().out)
+    assert (document['library'], document['algorithm']) == ('cdtools', 'FancyPtycho')
+
+
+def test_an_nccl_flag_lives_on_the_ranks_default_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A library puts each rank on its own GPU through torch's default device, while the
+    # current device stays cuda:0 everywhere. A flag there would have every rank but the
+    # first build a second communicator its peers never join, hanging the run.
+    import torch
+
+    devices: list[object] = []
+    real_tensor = torch.tensor
+
+    def recording_tensor(data: object, **kwargs: Any) -> torch.Tensor:
+        devices.append(kwargs.pop('device', None))
+        return real_tensor(data, **kwargs)
+
+    monkeypatch.setattr('torch.distributed.is_initialized', lambda: True)
+    monkeypatch.setattr('torch.distributed.get_backend', lambda: 'nccl')
+    monkeypatch.setattr('torch.distributed.all_reduce', lambda tensor, op=None: None)
+    monkeypatch.setattr(torch, 'get_default_device', lambda: torch.device('cuda', 1))
+    monkeypatch.setattr(torch, 'tensor', recording_tensor)
+
+    assert not _reconstruct_common._agree_on_cancellation(CancellationToken())
+    assert devices == [torch.device('cuda', 1)]

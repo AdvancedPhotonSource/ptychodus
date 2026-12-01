@@ -20,7 +20,7 @@ Run the `check-layers` skill after wiring to confirm you haven't accidentally in
 
 ### 1. Settings
 
-Create `src/ptychodus/model/<feature>/settings.py`. Follow the pattern in [src/ptychodus/model/analysis/settings.py](../../src/ptychodus/model/analysis/settings.py):
+Create `src/ptychodus/model/<feature>/settings.py`. Follow the pattern in [src/ptychodus/model/analysis/settings.py](../../../src/ptychodus/model/analysis/settings.py):
 
 ```python
 from ..observer import Observable, Observer
@@ -45,9 +45,9 @@ class <Feature>Settings(Observable, Observer):
             self.notify_observers()
 ```
 
-**Two idioms exist; this is the one to use.** A hand-written `*Settings` class, which builds its own group and names its own keys, backs every subsystem except the reconstructor backends. Those are migrating to the other idiom: the backend returns a nested pydantic object from `Reconstructor.get_default_options()` describing what it accepts, and `model/processing/` generates the live parameters, the INI keys and the display text from it. That path is reached only through `ProcessingParameterStore`, so a new `*Core` cannot use it — write the class above.
+**Write the hand-written class above.** It backs every subsystem and is what a new `*Core` writes. Options a plugin declares in a pydantic model that ptychodus owns go through `model/declared.py` (`describe`/`declare_in`/`restore`), as the generators do; CLAUDE.md's Settings section describes all three idioms.
 
-What the new idiom is worth copying for is its discipline: a parameter states its bounds and its display text where it is declared, not in the controller that renders it. A hand-written class can do the first half today by passing `minimum=` and `maximum=`, and should.
+What the declared idiom is worth copying for is its discipline: a parameter states its bounds and its display text where it is declared, not in the controller that renders it. A hand-written class can do the first half today by passing `minimum=` and `maximum=`, and should.
 
 Preserve unit suffixes on physical quantities (e.g. `probe_energy_eV`, `pixel_width_m`) — CLAUDE.md notes these are accepted via `# noqa: N815` and reviewers expect them.
 
@@ -66,11 +66,11 @@ class <Feature>Core:
         # ... construct sub-components, wire observers
 ```
 
-For an example that composes many sub-components + `VisualizationEngine`s, see [src/ptychodus/model/analysis/core.py](../../src/ptychodus/model/analysis/core.py).
+For an example that composes many sub-components + `VisualizationEngine`s, see [src/ptychodus/model/analysis/core.py](../../../src/ptychodus/model/analysis/core.py).
 
 ### 3. Compose in ModelCore
 
-In [src/ptychodus/model/core.py](../../src/ptychodus/model/core.py), import your `<Feature>Core` and construct it in `ModelCore.__init__` in the correct dependency order — after everything it needs, before anything that needs it. `ModelCore` is the single composition root; do not construct components anywhere else.
+In [src/ptychodus/model/core.py](../../../src/ptychodus/model/core.py), import your `<Feature>Core` and construct it in `ModelCore.__init__` in the correct dependency order — after everything it needs, before anything that needs it. `ModelCore` is the single composition root; do not construct components anywhere else.
 
 ### 4. View
 
@@ -94,7 +94,7 @@ self.file_reader_parameter = PluginChooserParameter(file_reader_chooser, self.se
 
 A category the feature only looks plugins up in, with no selection, takes the read-only `PluginCatalog` from `api/plugins.py` instead of a chooser.
 
-`PluginChooserParameter` in [src/ptychodus/model/plugins.py](../../src/ptychodus/model/plugins.py) owns the two-way binding and the translation between the two name spaces: its own value space is display names, while the settings parameter stores the canonical simple name. The chooser itself holds no settings.
+`PluginChooserParameter` in [src/ptychodus/model/plugins.py](../../../src/ptychodus/model/plugins.py) owns the two-way binding and the translation between the two name spaces: its own value space is display names, while the settings parameter stores the canonical simple name. The chooser itself holds no settings.
 
 ## Verify
 

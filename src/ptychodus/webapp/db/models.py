@@ -35,6 +35,17 @@ def _updated_ts() -> Mapped[datetime]:
     )
 
 
+class RunColumns:
+    """The manifest's ``run`` record, for the kinds a process produces; all null without one."""
+
+    run_state: Mapped[str | None] = mapped_column(String, nullable=True)
+    run_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    run_progress: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    run_progress_goal: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    run_command: Mapped[str | None] = mapped_column(String, nullable=True)
+    run_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class Campaign(Base):
     __tablename__ = 'campaign'
 
@@ -63,7 +74,7 @@ class Campaign(Base):
     )
 
 
-class Diffraction(Base):
+class Diffraction(RunColumns, Base):
     __tablename__ = 'diffraction'
 
     uuid: Mapped[UUID] = mapped_column(Uuid(as_uuid=True, native_uuid=False), primary_key=True)
@@ -115,10 +126,11 @@ class Diffraction(Base):
         Index('ix_diffraction_tomography_angle_deg', 'tomography_angle_deg'),
         Index('ix_diffraction_tilt_angle_deg', 'tilt_angle_deg'),
         Index('ix_diffraction_ingest_state', 'ingest_state'),
+        Index('ix_diffraction_run_state', 'run_state'),
     )
 
 
-class Product(Base):
+class Product(RunColumns, Base):
     __tablename__ = 'product'
 
     uuid: Mapped[UUID] = mapped_column(Uuid(as_uuid=True, native_uuid=False), primary_key=True)
@@ -137,6 +149,11 @@ class Product(Base):
     tomography_angle_deg: Mapped[float | None] = mapped_column(Float, nullable=True)
     tilt_angle_deg: Mapped[float | None] = mapped_column(Float, nullable=True)
     polarization: Mapped[str | None] = mapped_column(String, nullable=True)
+    two_theta_deg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    detector_gamma_deg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    incidence_angle_deg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Derived from the angles at ingest, so it can be filtered on.
+    scattering_regime: Mapped[str | None] = mapped_column(String, nullable=True)
     object_layers: Mapped[int | None] = mapped_column(Integer, nullable=True)
     object_height_px: Mapped[int | None] = mapped_column(Integer, nullable=True)
     object_width_px: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -148,14 +165,14 @@ class Product(Base):
     probe_pixel_width_m: Mapped[float | None] = mapped_column(Float, nullable=True)
     probe_pixel_height_m: Mapped[float | None] = mapped_column(Float, nullable=True)
     probe_coherence: Mapped[float | None] = mapped_column(Float, nullable=True)
-    num_scan_points: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    num_probe_positions: Mapped[int | None] = mapped_column(Integer, nullable=True)
     num_loss_epochs: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    scan_length_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    probe_path_length_m: Mapped[float | None] = mapped_column(Float, nullable=True)
     probe_dtype: Mapped[str | None] = mapped_column(String, nullable=True)
     object_dtype: Mapped[str | None] = mapped_column(String, nullable=True)
     probe_nbytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     object_nbytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    scan_nbytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    probe_positions_nbytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Per-mode and per-layer, so JSON rather than a column each: the counts vary
     # per product and nothing queries them.
     probe_mode_relative_power: Mapped[list[float]] = mapped_column(
@@ -178,11 +195,13 @@ class Product(Base):
 
     __table_args__ = (
         Index('ix_product_photon_energy_eV', 'photon_energy_eV'),
+        Index('ix_product_scattering_regime', 'scattering_regime'),
         Index('ix_product_ingest_state', 'ingest_state'),
+        Index('ix_product_run_state', 'run_state'),
     )
 
 
-class Fluorescence(Base):
+class Fluorescence(RunColumns, Base):
     __tablename__ = 'fluorescence'
 
     uuid: Mapped[UUID] = mapped_column(Uuid(as_uuid=True, native_uuid=False), primary_key=True)
@@ -210,7 +229,10 @@ class Fluorescence(Base):
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = _updated_ts()
 
-    __table_args__ = (Index('ix_fluorescence_ingest_state', 'ingest_state'),)
+    __table_args__ = (
+        Index('ix_fluorescence_ingest_state', 'ingest_state'),
+        Index('ix_fluorescence_run_state', 'run_state'),
+    )
 
 
 class DerivationEdge(Base):

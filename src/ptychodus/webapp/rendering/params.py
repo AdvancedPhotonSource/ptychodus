@@ -17,15 +17,16 @@ from ptychodus.api.visualize import (
 )
 
 from ptychodus.webapp.rendering.schemas import OptionsRead
+from ptychodus.webapp.service.errors import InvalidRequestError
 
 E = TypeVar('E', bound=Enum)
 
 
-class InvalidRenderParamError(ValueError):
+class InvalidRenderParamError(InvalidRequestError):
     """Raised when a raw render-param string cannot be coerced to its enum / colormap."""
 
     def __init__(self, message: str, detail: dict[str, Any]) -> None:
-        super().__init__(message)
+        super().__init__(message, detail=detail)
         self.detail = detail
 
 
@@ -130,9 +131,9 @@ RenderParamsDep = Annotated[RenderParams, Depends(render_params_dep)]
 
 
 def visualization_options() -> OptionsRead:
-    """Every choice the render parameters accept, ordered as the desktop lists them.
+    """Every choice the render parameters accept, ordered as the GUI lists them.
 
-    The desktop keeps each list sorted by its display name, so these are too.
+    The GUI keeps each list sorted by its display name, so these are too.
     """
     transforms = sorted(ScalarTransformation, key=lambda member: member.display_name)
     components = sorted(ComplexComponent, key=lambda member: member.display_name)

@@ -1,5 +1,6 @@
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Final
 import logging
 
 try:
@@ -15,6 +16,7 @@ except ModuleNotFoundError:
 import h5py
 import numpy
 
+from ptychodus.api.assemble import AssembledDiffractionData
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
 from ptychodus.api.diffraction import (
     CropRegion,
@@ -26,11 +28,41 @@ from ptychodus.api.diffraction import (
     DiffractionIndexes,
     DiffractionMetadata,
     DiffractionPatterns,
+    SimpleDiffractionArray,
     SimpleDiffractionDataset,
 )
+from ptychodus.api.files import FileFormat
+from ptychodus.api.io import DiffractionFileKeys, load_diffraction_data, save_diffraction_data
 from ptychodus.api.plugins import PluginRegistry
 
 logger = logging.getLogger(__name__)
+
+
+def warn_on_dropped_frames(h5_file: h5py.File, file_path: Path) -> None:
+    """Warn when the frames of an areaDetector HDF5 file skip in the detector's own counter.
+
+    The HDF5 plugin records each frame's ``NDArrayUniqueId``, a count that runs across the
+    whole acquisition, so a step other than one between consecutive frames says the
+    detector dropped (or repeated) frames. Patterns are paired with positions by their
+    order in the file, so a drop shifts every later pattern onto a position the beam
+    never visited, without any count disagreeing; the counter is the only record of it.
+    Files that do not carry the counter are left alone.
+    """
+    h5data = h5_file.get('/entry/instrument/NDAttributes/NDArrayUniqueId')
+
+    if not isinstance(h5data, h5py.Dataset) or h5data.ndim != 1 or h5data.shape[0] < 2:
+        return
+
+    steps = numpy.unique(numpy.diff(h5data[()]))
+
+    if steps.size != 1 or steps[0] != 1:
+        logger.warning(
+            'Frames in "%s" are not consecutive in the detector frame counter (steps %s);'
+            ' the detector dropped frames, so patterns after the gap pair with the wrong'
+            ' probe positions.',
+            file_path,
+            steps.tolist(),
+        )
 
 
 class H5DiffractionPatternArray(DiffractionArray):
@@ -290,18 +322,91 @@ class H5DiffractionFileWriter(DiffractionFileWriter):
             h5_file.create_dataset(self._data_path, data=data, compression='lzf')
 
 
+class H5DiffractionFileIO(DiffractionFileReader, DiffractionFileWriter):
+    """Reads and writes the ptychodus diffraction file, the ``diffraction.h5`` of a run.
+
+    The file holds one block of indexed patterns, so a dataset of several arrays is
+    written as their concatenation and reads back as a single array. Its pixel size is
+    required, because the file cannot be read back without one.
+    """
+
+    SIMPLE_NAME: Final[str] = 'HDF5'
+
+    def get_file_description(self) -> str:
+        return 'Ptychodus Diffraction Files'
+
+    def get_file_extensions(self) -> set[str]:
+        return FileFormat.HDF5.extensions
+
+    def read(self, file_path: Path) -> DiffractionDataset:
+        data = load_diffraction_data(file_path)
+        patterns = data.get_patterns()
+
+        metadata = DiffractionMetadata(
+            num_patterns_per_array=[patterns.shape[0]],
+            pattern_dtype=patterns.dtype,
+            detector_extent=data.get_image_extent(),
+            detector_pixel_geometry=data.get_pixel_geometry(),
+            file_path=file_path,
+        )
+
+        contents_tree = DiffractionDatasetLayoutNode.create_root()
+        contents_tree.add_child(
+            DiffractionFileKeys.PATTERNS,
+            type(patterns).__name__,
+            f'{patterns.dtype}{patterns.shape}',
+        )
+
+        array = SimpleDiffractionArray(
+            label=file_path.stem,
+            indexes=data.get_indexes(),
+            patterns=patterns,
+        )
+
+        return SimpleDiffractionDataset(
+            metadata,
+            contents_tree,
+            [array],
+            bad_pixels=data.get_bad_pixels(),
+            background=data.get_background(),
+            flat_field=data.get_flat_field(),
+        )
+
+    def write(self, file_path: Path, dataset: DiffractionDataset) -> None:
+        pixel_geometry = dataset.get_metadata().detector_pixel_geometry
+
+        if pixel_geometry is None:
+            raise ValueError(
+                f'Cannot write "{file_path}": the dataset has no detector pixel size, '
+                'which the ptychodus diffraction file requires.'
+            )
+
+        data = AssembledDiffractionData(
+            numpy.concatenate([array.get_indexes() for array in dataset]),
+            numpy.concatenate([array.get_patterns() for array in dataset]),
+            pixel_geometry,
+            dataset.get_bad_pixels(),
+            background=dataset.get_background(),
+            flat_field=dataset.get_flat_field(),
+        )
+        save_diffraction_data(file_path, data)
+
+
 def register_plugins(registry: PluginRegistry) -> None:
+    h5_diffraction_file_io = H5DiffractionFileIO()
+
+    registry.diffraction_file_readers.register_plugin(
+        h5_diffraction_file_io,
+        simple_name=H5DiffractionFileIO.SIMPLE_NAME,
+    )
+    registry.diffraction_file_writers.register_plugin(
+        h5_diffraction_file_io,
+        simple_name=H5DiffractionFileIO.SIMPLE_NAME,
+    )
     registry.diffraction_file_readers.register_plugin(
         H5DiffractionFileReader(
             data_path='/exchange/data',
             description='APS 9-ID-D CSSI Files',
         ),
         simple_name='APS_CSSI',
-    )
-    registry.diffraction_file_readers.register_plugin(
-        H5DiffractionFileReader(
-            data_path='/entry/data/data',
-            description='CNM/APS 26-ID-C Hard X-ray Nanoprobe Files',
-        ),
-        simple_name='CNM_APS_HXN',
     )

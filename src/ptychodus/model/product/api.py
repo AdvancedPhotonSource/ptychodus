@@ -1,15 +1,19 @@
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 import logging
 import math
 import threading
 
-from ptychodus.api.accumulate import compute_diffraction_moments, estimate_incident_beam
 from ptychodus.api.diffraction import Polarization
-from ptychodus.api.parallax import ParallaxEstimate, estimate_defocus_from_parallax
-from ptychodus.api.preprocess.diffraction import BinningStep
+from ptychodus.api.defocus import (
+    AutofocusEstimate,
+    ParallaxEstimate,
+    estimate_defocus_by_autofocus,
+    estimate_defocus_from_assembled_data,
+)
 from ptychodus.api.probe import OPRWeightPolicy
+from ptychodus.api.scattering.geometry import ScatteringGeometry
 from ptychodus.api.product import (
     Product,
     ProductFileReader,
@@ -33,35 +37,10 @@ from .probe_repository import ProbeRepository
 from .repository import ProductRepository
 from .probe_positions.builder_factory import ProbePositionsBuilderFactory
 from .probe_positions.settings import ProbePositionsSettings
-from .scan_repository import ProbePositionsRepository
+from .probe_positions_repository import ProbePositionsRepository
 from .settings import ProductSettings
 
 logger = logging.getLogger(__name__)
-
-
-class PositionsStreamingContext:
-    def __init__(self) -> None:
-        self._positions_x_m: list[float] = []
-        self._triggers_x: list[int] = []
-        self._positions_y_m: list[float] = []
-        self._triggers_y: list[int] = []
-
-    def start(self) -> None:
-        self._positions_x_m.clear()
-        self._triggers_x.clear()
-        self._positions_y_m.clear()
-        self._triggers_y.clear()
-
-    def append_positions_x(self, values_m: Sequence[float], trigger_counts: Sequence[int]) -> None:
-        self._positions_x_m.extend(values_m)
-        self._triggers_x.extend(trigger_counts)
-
-    def append_positions_y(self, values_m: Sequence[float], trigger_counts: Sequence[int]) -> None:
-        self._positions_y_m.extend(values_m)
-        self._triggers_y.extend(trigger_counts)
-
-    def stop(self) -> None:
-        pass  # TODO
 
 
 class ProbePositionsAPI:
@@ -76,9 +55,6 @@ class ProbePositionsAPI:
         self._builder_factory = builder_factory
         self.file_readers = builder_factory.file_readers
         self.file_writers = builder_factory.file_writers
-
-    def create_streaming_context(self) -> PositionsStreamingContext:
-        return PositionsStreamingContext()
 
     def builder_names(self) -> Iterator[str]:
         return iter(self._builder_factory)
@@ -95,7 +71,7 @@ class ProbePositionsAPI:
         try:
             builder = self._builder_factory.create(builder_name)
         except KeyError:
-            logger.warning(f'Failed to create builder {builder_name}!')
+            logger.warning(f'Unknown probe positions source "{builder_name}"!')
             return
 
         if builder_parameters is not None:
@@ -104,7 +80,8 @@ class ProbePositionsAPI:
                     parameter = builder.parameters()[parameter_name]
                 except KeyError:
                     logger.warning(
-                        f'Scan builder "{builder.get_name()}" does not have parameter "{parameter_name}"!'
+                        f'Probe positions generator "{builder.get_name()}" does not have'
+                        f' parameter "{parameter_name}"!'
                     )
                 else:
                     parameter.set_value(parameter_value)
@@ -121,7 +98,7 @@ class ProbePositionsAPI:
         try:
             builder = self._builder_factory.create_from_settings()
         except KeyError:
-            logger.warning('Failed to create builder from settings!')
+            logger.warning('Unknown probe positions source in the settings!')
             return
 
         item.set_builder(builder)
@@ -129,7 +106,7 @@ class ProbePositionsAPI:
     def open_probe_positions(
         self, index: int, file_path: Path, *, file_type: str | None = None
     ) -> None:
-        builder = self._builder_factory.create_scan_from_file(
+        builder = self._builder_factory.create_probe_positions_from_file(
             file_path,
             self._settings.file_type.get_value() if file_type is None else file_type,
         )
@@ -137,34 +114,38 @@ class ProbePositionsAPI:
         try:
             item = self._repository[index]
         except IndexError:
-            logger.warning(f'Failed to open scan {index}!')
+            logger.warning(f'Failed to open probe positions {index}!')
         else:
             item.set_builder(builder)
 
-    def copy_scan(self, source_index: int, destination_index: int) -> None:
+    def copy_probe_positions(self, source_index: int, destination_index: int) -> None:
         logger.debug(f'Copying {source_index} -> {destination_index}')
 
         try:
             source_item = self._repository[source_index]
         except IndexError:
-            logger.warning(f'Failed to access source scan {source_index} for copying!')
+            logger.warning(f'Failed to access source probe positions {source_index} for copying!')
             return
 
         try:
             destination_item = self._repository[destination_index]
         except IndexError:
-            logger.warning(f'Failed to access destination scan {destination_index} for copying!')
+            logger.warning(
+                f'Failed to access destination probe positions {destination_index} for copying!'
+            )
             return
 
         destination_item.assign_item(source_item)
 
-    def save_scan(self, index: int, file_path: Path, file_type: str) -> None:
+    def save_probe_positions(self, index: int, file_path: Path, file_type: str) -> None:
         try:
             item = self._repository[index]
         except IndexError:
-            logger.warning(f'Failed to save scan {index}!')
+            logger.warning(f'Failed to save probe positions {index}!')
         else:
-            self._builder_factory.save_scan(file_path, file_type, item.get_probe_positions())
+            self._builder_factory.save_probe_positions(
+                file_path, file_type, item.get_probe_positions()
+            )
 
 
 class ProbeAPI:
@@ -202,7 +183,7 @@ class ProbeAPI:
                 builder_name, has_diffraction_data=dataset is not None
             )
         except (KeyError, RuntimeError) as exc:
-            logger.warning(f'Failed to create builder {builder_name}: {exc}')
+            logger.warning(f'Cannot use probe source "{builder_name}": {exc}')
             return
 
         if builder_parameters is not None:
@@ -211,7 +192,7 @@ class ProbeAPI:
                     parameter = builder.parameters()[parameter_name]
                 except KeyError:
                     logger.warning(
-                        f'Probe builder "{builder.get_name()}" does not have'
+                        f'Probe generator "{builder.get_name()}" does not have'
                         f' parameter "{parameter_name}"!'
                     )
                 else:
@@ -233,7 +214,7 @@ class ProbeAPI:
                 has_diffraction_data=dataset is not None
             )
         except (KeyError, RuntimeError) as exc:
-            logger.warning(f'Failed to create builder from settings: {exc}')
+            logger.warning(f'Cannot use the probe source in the settings: {exc}')
             return
 
         item.set_builder(builder)
@@ -343,7 +324,7 @@ class ObjectAPI:
                 builder_name, has_diffraction_data=dataset is not None
             )
         except (KeyError, RuntimeError) as exc:
-            logger.warning(f'Failed to create builder {builder_name}: {exc}')
+            logger.warning(f'Cannot use object source "{builder_name}": {exc}')
             return
 
         if builder_parameters is not None:
@@ -352,7 +333,7 @@ class ObjectAPI:
                     parameter = builder.parameters()[parameter_name]
                 except KeyError:
                     logger.warning(
-                        f'Object builder "{builder.get_name()}" does not have'
+                        f'Object generator "{builder.get_name()}" does not have'
                         f' parameter "{parameter_name}"!'
                     )
                 else:
@@ -374,7 +355,7 @@ class ObjectAPI:
                 has_diffraction_data=dataset is not None
             )
         except (KeyError, RuntimeError) as exc:
-            logger.warning(f'Failed to create builder from settings: {exc}')
+            logger.warning(f'Cannot use the object source in the settings: {exc}')
             return
 
         item.set_builder(builder)
@@ -471,14 +452,22 @@ class ProductAPI:
         *,
         block: bool,
         stub_name: str,
+        estimate_defocus: bool,
     ) -> int:
         """If dataset is None or already loaded, run build() synchronously and insert.
         Otherwise, insert a pending stub, then enqueue construction to run after the
-        dataset's load task finishes (via the shared FIFO background worker)."""
+        dataset's load task finishes (via the shared FIFO background worker).
+
+        With *estimate_defocus*, a product that states no focus has it measured where the
+        settings ask; without, the product keeps the focus it was built with.
+        """
         if dataset is None or not dataset.is_load_in_progress():
             item = build()
             index = self._repository.insert_product(item)
-            self._maybe_estimate_defocus(index, block=True)
+
+            if estimate_defocus:
+                self._maybe_estimate_defocus(index, block=True)
+
             return index
 
         finished_event = dataset.get_last_load_finished_event()
@@ -493,7 +482,10 @@ class ProductAPI:
                 raise RuntimeError('Diffraction dataset failed to load') from error
             item = build()
             index = self._repository.insert_product(item)
-            self._maybe_estimate_defocus(index, block=True)
+
+            if estimate_defocus:
+                self._maybe_estimate_defocus(index, block=True)
+
             return index
 
         stub = self._item_factory.create_pending_stub(name=stub_name)
@@ -532,7 +524,9 @@ class ProductAPI:
 
                     stub.copy_contents_from(real)
                     stub.set_state(ProductState.READY)
-                    self._maybe_estimate_defocus(index, block=False)
+
+                    if estimate_defocus:
+                        self._maybe_estimate_defocus(index, block=False)
                 finally:
                     self._end_queued_product()
 
@@ -557,6 +551,7 @@ class ProductAPI:
         polarization: Polarization | None = None,
         far_field: bool | None = None,
         i0_photons_per_count: float | None = None,
+        scattering_geometry: ScatteringGeometry | None = None,
         dataset: AssembledDiffractionDataset | None = None,
         block: bool = True,
     ) -> int:
@@ -575,11 +570,16 @@ class ProductAPI:
                 polarization=polarization,
                 far_field=far_field,
                 i0_photons_per_count=i0_photons_per_count,
+                scattering_geometry=scattering_geometry,
                 dataset=dataset,
             )
 
         return self._insert_via_queue(
-            dataset, build, block=block, stub_name=resolve_product_name(name, dataset)
+            dataset,
+            build,
+            block=block,
+            stub_name=resolve_product_name(name, dataset),
+            estimate_defocus=True,
         )
 
     def insert_product(
@@ -605,6 +605,8 @@ class ProductAPI:
             build,
             block=block,
             stub_name=product.metadata.name if name is None else name,
+            # A copy, a loaded file or a result keeps the focus it carries.
+            estimate_defocus=False,
         )
 
     def insert_product_from_settings(
@@ -617,13 +619,17 @@ class ProductAPI:
             return self._item_factory.create_from_settings(dataset=dataset)
 
         return self._insert_via_queue(
-            dataset, build, block=block, stub_name=resolve_product_name('', dataset)
+            dataset,
+            build,
+            block=block,
+            stub_name=resolve_product_name('', dataset),
+            estimate_defocus=True,
         )
 
     def get_item(self, product_index: int) -> ProductRepositoryItem:
         return self._repository[product_index]
 
-    def estimate_defocus_from_parallax(
+    def estimate_defocus(
         self,
         product_index: int,
         *,
@@ -631,19 +637,25 @@ class ProductAPI:
         bin_size_px: int | None = None,
         minimum_significance: float | None = None,
         minimum_defocus_dof: float | None = None,
-        on_finished: Callable[[ParallaxEstimate | None, bool], None] | None = None,
+        autofocus: bool | None = None,
+        on_finished: Callable[[ParallaxEstimate | None, AutofocusEstimate | None, bool], None]
+        | None = None,
     ) -> None:
-        """Measure the defocus from the parallax between bright-field images.
+        """Measure the defocus from the patterns and set the product's focus position.
 
         One pass over the bound patterns, binned *bin_size_px* detector pixels a side and
-        corrected for beam decay by I0, gives :func:`estimate_defocus_from_parallax`'s
-        estimate. When :meth:`ParallaxEstimate.is_resolved` holds for the thresholds, the
-        product's focus position is set to the negated defocus; a focus the product
-        already stated is replaced, and a disagreement reported. Every threshold defaults
-        to the corresponding product setting. *on_finished* receives the estimate, None
-        when none could be made, and whether it was applied. Far field only.
+        corrected for beam decay by I0, gives :func:`estimate_defocus_from_assembled_data`'s
+        parallax estimate. When :meth:`ParallaxEstimate.is_resolved` holds for the
+        thresholds, *autofocus* refines it by
+        :func:`~ptychodus.api.defocus.estimate_defocus_by_autofocus` (which keeps
+        it near focus), and the product's focus position is set to the negated defocus; a
+        focus the product already stated is replaced, and a disagreement reported. Every
+        threshold, and *autofocus*, defaults to the corresponding product setting.
+        *on_finished* receives the parallax estimate (None when none could be made), the
+        autofocus estimate (None when autofocus did not run or failed), and whether a
+        defocus was applied. Far field only.
 
-        The pass runs in the background unless *block*, which runs it inline so the focus
+        The work runs in the background unless *block*, which runs it inline so the focus
         position is set by the time this returns.
         """
         settings = self._settings
@@ -658,22 +670,27 @@ class ProductAPI:
             if minimum_defocus_dof is None
             else minimum_defocus_dof
         )
+        refine = (
+            settings.refine_defocus_by_autofocus.get_value() if autofocus is None else autofocus
+        )
         item = self._repository[product_index]
         dataset = item.get_dataset()
         metadata = item.get_metadata_item().get_metadata()
 
-        def finish(estimate: ParallaxEstimate | None, applied: bool) -> None:
+        def finish(
+            estimate: ParallaxEstimate | None, refined: AutofocusEstimate | None, applied: bool
+        ) -> None:
             if on_finished is not None:
-                on_finished(estimate, applied)
+                on_finished(estimate, refined, applied)
 
         if dataset is None:
             logger.warning('No diffraction data to estimate the defocus from.')
-            finish(None, False)
+            finish(None, None, False)
             return
 
         if not metadata.far_field:
-            logger.warning('The defocus is estimated from far-field parallax only.')
-            finish(None, False)
+            logger.warning('The defocus is estimated from far-field data only.')
+            finish(None, None, False)
             return
 
         data = dataset.get_assembled_data()
@@ -684,50 +701,64 @@ class ProductAPI:
 
         def estimate_in_background() -> Callable[[], None]:
             estimate: ParallaxEstimate | None = None
+            refined: AutofocusEstimate | None = None
 
             try:
-                moments = compute_diffraction_moments(
-                    data.get_indexes(),
-                    data.get_patterns(),
-                    bad_pixels=data.get_bad_pixels(),
-                    background=data.get_background(),
-                    flat_field=data.get_flat_field(),
-                    binning=BinningStep(bin_size_x=bins, bin_size_y=bins),
+                estimate = estimate_defocus_from_assembled_data(
+                    data,
+                    positions,
+                    object_geometry,
+                    probe_geometry,
+                    photon_wavelength_m=metadata.photon_wavelength_m,
+                    i0_photons_per_count=metadata.i0_photons_per_count,
+                    bin_size_px=bins,
                 )
+            except Exception:
+                logger.exception('Failed to estimate the defocus from the parallax!')
 
-                if moments is not None:
-                    moments = estimate_incident_beam(
-                        moments,
-                        positions.get_probe_photon_counts_by_index(),
-                        i0_photons_per_count=metadata.i0_photons_per_count,
-                    ).moments
-                    estimate = estimate_defocus_from_parallax(
-                        moments,
+            resolved = estimate is not None and estimate.is_resolved(
+                minimum_significance=significance,
+                minimum_defocus_dof=defocus_dof,
+            )
+
+            if resolved and refine and estimate is not None:
+                try:
+                    refined = estimate_defocus_by_autofocus(
+                        data,
                         positions,
                         object_geometry,
                         probe_geometry,
                         photon_wavelength_m=metadata.photon_wavelength_m,
+                        detector_distance_m=metadata.detector_distance_m,
+                        initial_defocus_m=estimate.defocus_distance_m,
+                        depth_of_focus_m=estimate.depth_of_focus_m,
                     )
-            except Exception:
-                logger.exception('Failed to estimate the defocus from the parallax!')
+                except Exception:
+                    logger.exception('Autofocus failed; keeping the parallax defocus.')
 
             def apply_in_foreground() -> None:
-                applied = estimate is not None and estimate.is_resolved(
-                    minimum_significance=significance,
-                    minimum_defocus_dof=defocus_dof,
-                )
-
                 if estimate is None:
                     logger.warning('The parallax gives no defocus estimate.')
-                elif applied:
+                elif resolved:
+                    defocus_m = estimate.defocus_distance_m
                     logger.info(
-                        f'Parallax defocus {estimate.defocus_distance_m * 1e3:.4g} '
-                        f'+/- {estimate.standard_error_m * 1e3:.2g} mm; setting the focus position.'
+                        f'Parallax defocus {defocus_m * 1e3:.4g} '
+                        f'+/- {estimate.standard_error_m * 1e3:.2g} mm.'
                     )
-                    self._warn_if_defocus_disagrees(metadata, estimate.defocus_distance_m)
-                    item.get_metadata_item().focus_object_distance_m.set_value(
-                        -estimate.defocus_distance_m
-                    )
+
+                    if refined is not None and not refined.kept_initial:
+                        defocus_m = refined.defocus_distance_m
+                        logger.info(f'Autofocus defocus {defocus_m * 1e3:.4g} mm.')
+
+                    if refined is not None and refined.on_edge:
+                        logger.warning(
+                            'The autofocus minimum lies on its outermost candidate; the '
+                            'defocus may lie further from the parallax estimate.'
+                        )
+
+                    logger.info('Setting the focus position.')
+                    self._warn_if_defocus_disagrees(metadata, defocus_m)
+                    item.get_metadata_item().focus_object_distance_m.set_value(-defocus_m)
                 else:
                     logger.warning(
                         f'Parallax defocus {estimate.defocus_distance_m * 1e3:.4g} '
@@ -735,7 +766,7 @@ class ProductAPI:
                         'leaving the focus position.'
                     )
 
-                finish(estimate, applied)
+                finish(estimate, refined, resolved)
 
             return apply_in_foreground
 
@@ -762,12 +793,12 @@ class ProductAPI:
             measured_m - stated_m
         ) > rtol * abs(stated_m):
             logger.warning(
-                f'The parallax measures a defocus of {measured_m * 1e3:.4g} mm against the '
+                f'The data measure a defocus of {measured_m * 1e3:.4g} mm against the '
                 f'{stated_m * 1e3:.4g} mm the product stated; replacing it.'
             )
 
     def _maybe_estimate_defocus(self, product_index: int, *, block: bool) -> None:
-        """Measure the defocus of a freshly inserted product, where the settings ask.
+        """Measure the defocus of a newly created product, where the settings ask.
 
         Only while the product states no focus of its own: a stated one is a measurement
         or a design value the user supplied, and nothing about creating a product is a
@@ -786,7 +817,7 @@ class ProductAPI:
         if metadata.focus_object_distance_m != 0.0 or not metadata.far_field:
             return
 
-        self.estimate_defocus_from_parallax(product_index, block=block)
+        self.estimate_defocus(product_index, block=block)
 
     def open_product(
         self,

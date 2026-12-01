@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Reconstruct one APS 34-ID-E Microdiffraction ptychography dataset through the ptychodus api.
 
-34-ID-E writes one uncompressed EPICS-areaDetector TIFF per scan point into a per-scan
+34-ID-E writes one uncompressed EPICS-areaDetector TIFF per probe position into a per-scan
 directory, beside an EPICS MDA file holding the positions and a JSON list of the
 detector's bad pixels. The TIFF frame counter is not zero padded, so a scan longer than
 999 points rolls from ``_999`` to ``_1000`` partway through and the series is globbed at
@@ -30,9 +30,9 @@ Scope and limitations
   reader rather than flattened, because its outer axis is a different stage in
   different units.
 - Diffraction from this instrument is compact: most of the signal sits within a few tens
-  of pixels of the beam center. Crop with --crop-extent-px rather than reconstructing
-  the full frame, and expect the usable radius to bound the resolution.
-- One scan, stock LSQML unless ``--ptychi-options`` names something else.
+  of pixels of the beam center, which the default ``--crop-extent-px`` (auto) keeps
+  without the rest of the frame. Expect the usable radius to bound the resolution.
+- One scan, stock LSQML unless ``--options`` names something else.
 - Output is a ptychodus product HDF5. Feeding it back as ``--probe-file`` on the next
   scan is the intended warm start.
 - No GPU selection or thread-count side effects. Choose a device with
@@ -62,13 +62,14 @@ PROFILE = InstrumentProfile(
     diffraction_file_help='Any member of one scan TIFF series; the rest of the prefix is globbed.',
     position_file_help='EPICS MDA file, normally mda_files/34ide_NNNNNN.mda.',
     fzp_preset_help=(
-        'FresnelZonePlate plugin preset for the model probe. No zone-plate preset is '
-        'verified for this instrument, so this is empty by default and the probe is '
-        'estimated from the data instead. Ignored with --probe-file.'
+        'Zone-plate preset to generate the initial probe from. None is verified for this '
+        'instrument. Empty by default, so the initial probe is generated from the mean pattern. '
+        'Ignored with --probe-file.'
     ),
     default_detector_distance_m=1.04,
     default_detector_pixel_size_m=7.5e-05,
     default_bad_pixels_reader='APS_34IDE_Bad_Pixels',
+    offers_scattering_geometry=True,
 )
 
 

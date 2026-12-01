@@ -7,10 +7,10 @@ table beside the flattener says which of its 165 fields are surfaced and what
 each is called.
 
 Importing ``ptycho_fm.config`` costs exactly two modules -- the package root is
-empty and the config module imports only pydantic -- so the parent can read the
+empty and the config module imports only pydantic -- so the application can read the
 declaration without pulling torch in. That is what makes the overlay possible
 here and not for PtychoPINN, whose configuration is inseparable from its
-backend.
+library.
 
 **Absent means absent.** Upstream resolves pretrained encoder sizes, validation
 batch size and dataset normalization from a field having no value at all, so the
@@ -57,7 +57,7 @@ class InferenceOptions(BaseModel):
     Being ptychodus's, it states its bounds and display text inline.
     """
 
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(extra='forbid', validate_assignment=True)
 
     central_crop: int = Field(
         64,
@@ -73,10 +73,17 @@ class PtychoFMOptions(PtychoFMConfig):
     """Upstream's configuration plus the inference branch ptychodus adds.
 
     A subclass rather than a wrapper, so the object stays a ``PtychoFMConfig``
-    and dumps to the same nested shape the child already reads. Upstream allows
-    extra keys, so the added branch rides along as a top-level section.
+    and dumps to the same nested shape the library already reads. Upstream allows
+    extra keys, so the added branch rides along as a top-level section; this subclass forbids
+    any other, so a misspelled field is refused rather than carried.
+
+    ``model`` is redeclared only to mark it frozen, pydantic's own statement that
+    the architecture is not a user's to vary; see the module docstring.
     """
 
+    model_config = ConfigDict(extra='forbid')
+
+    model: ModelConfig = Field(default_factory=ModelConfig, frozen=True)
     inference: InferenceOptions = Field(default_factory=InferenceOptions)
 
 

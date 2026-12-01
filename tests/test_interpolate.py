@@ -5,6 +5,9 @@ from ptychodus.api.interpolate import (
     BarycentricArrayInterpolator,
     interpolate_at_indexes,
     lerp,
+    match_at_indexes,
+    resample_complex_at,
+    resample_complex_on_grid,
 )
 
 
@@ -26,8 +29,8 @@ def test_barycentric_get_patch_matches_analytic_bilinear_on_plane() -> None:
     # The patch samples correspond to integer pixel positions relative to the
     # top-left of the (whole) support slice. Reconstruct the expected values
     # analytically by knowing where each pixel lands in world coordinates.
-    x_lower = 6.3 - 1.5  # center_x - (width - 1) / 2
-    y_lower = 5.7 - 1.5
+    x_lower = 6.3 - 2  # center_x - width // 2: the window's axis pixel lands on the center
+    y_lower = 5.7 - 2
     # The gather is over an (n+1)x(n+1) support and produces an nxn patch
     # whose samples are at whole indices x_lower_wh + xmin_fr + i for i in 0..n-1.
     # For a plane, sampling at fractional (x_lower + i, y_lower + j) is exact.
@@ -97,7 +100,7 @@ def test_get_patch_raises_when_the_window_runs_off_the_high_edge() -> None:
     interp = BarycentricArrayInterpolator(numpy.zeros((20, 20)))
 
     with pytest.raises(ValueError, match='window centered at'):
-        interp.get_patch(center_x=17.0, center_y=10.0, width=6, height=6)
+        interp.get_patch(center_x=17.5, center_y=10.0, width=6, height=6)
 
 
 def test_get_patch_does_not_wrap_a_negative_lower_bound() -> None:
@@ -116,13 +119,13 @@ def test_zero_offset_at_the_high_edge_returns_a_full_size_patch() -> None:
     array = numpy.arange(20 * 20, dtype=float).reshape(20, 20)
     interp = BarycentricArrayInterpolator(array)
 
-    patch = interp.get_patch(center_x=16.5, center_y=16.5, width=6, height=6)
+    patch = interp.get_patch(center_x=17.0, center_y=17.0, width=6, height=6)
 
     assert patch.shape == (6, 6)
     numpy.testing.assert_array_equal(patch, array[14:20, 14:20])
 
 
-@pytest.mark.parametrize('center', [2.5 - 1.0e-15, 2.5 + 1.0e-15])
+@pytest.mark.parametrize('center', [3.0 - 1.0e-15, 3.0 + 1.0e-15])
 def test_near_integer_offset_is_snapped_at_the_low_edge(center: float) -> None:
     """An exactly-integer coordinate reaches the interpolator a few ULP away from
     one. Flush against an edge, keeping that residue would demand a sample outside
@@ -139,7 +142,7 @@ def test_near_integer_offset_is_snapped_at_the_high_edge() -> None:
     array = numpy.arange(20 * 20, dtype=float).reshape(20, 20)
     interp = BarycentricArrayInterpolator(array)
 
-    patch = interp.get_patch(center_x=16.5 + 1.0e-15, center_y=16.5, width=6, height=6)
+    patch = interp.get_patch(center_x=17.0 + 1.0e-15, center_y=17.0, width=6, height=6)
 
     numpy.testing.assert_allclose(patch, array[14:20, 14:20], atol=1e-9)
 
@@ -151,7 +154,7 @@ def test_add_patch_is_transpose_of_get_patch_at_a_zero_offset() -> None:
     b = rng.standard_normal((5, 6))
 
     # width 6 and height 5 put both offsets at zero for these centers.
-    center_x, center_y = 9.5, 8.0
+    center_x, center_y = 9.0, 8.0
 
     forward = BarycentricArrayInterpolator(a)
     lhs = float(numpy.sum(forward.get_patch(center_x, center_y, b.shape[-1], b.shape[-2]) * b))
@@ -264,3 +267,131 @@ def test_interpolate_at_indexes_with_empty_source_leaves_every_target_out() -> N
 def test_interpolate_at_indexes_rejects_mismatched_rows() -> None:
     with pytest.raises(ValueError, match='one row of values per source index'):
         interpolate_at_indexes(numpy.array([0, 1]), numpy.array([1.0]), numpy.array([0]))
+
+
+def _complex_field(shape: tuple[int, ...]) -> numpy.ndarray:
+    rng = numpy.random.default_rng(4)
+    return rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+
+
+@pytest.mark.parametrize('order', [1, 3])
+def test_resample_complex_at_reproduces_the_nodes(order: int) -> None:
+    field = _complex_field((9, 11))
+    row, column = numpy.mgrid[:9, :11].astype(float)
+
+    numpy.testing.assert_allclose(
+        resample_complex_at(field, row, column, order=order), field, atol=1e-12
+    )
+
+
+def test_resample_complex_at_is_zero_outside_the_array_in_constant_mode() -> None:
+    field = _complex_field((9, 11))
+    row = numpy.array([-5.0, 20.0, 4.0])
+    column = numpy.array([5.0, 5.0, -7.0])
+
+    numpy.testing.assert_array_equal(
+        resample_complex_at(field, row, column, order=3, mode='constant'), numpy.zeros(3)
+    )
+
+
+def test_resample_complex_at_fades_to_zero_outside_the_array_in_grid_constant_mode() -> None:
+    """A cubic spline's prefilter reaches past the edge, decaying about 0.27 per pixel."""
+    field = _complex_field((9, 11))
+    row = numpy.array([-5.0, 20.0, 4.0])
+    column = numpy.array([5.0, 5.0, -7.0])
+
+    outside = resample_complex_at(field, row, column, order=3)
+
+    assert numpy.abs(outside).max() < 1e-5 * numpy.abs(field).max()
+
+
+@pytest.mark.parametrize('order', [1, 3])
+def test_resample_complex_at_commutes_with_a_global_phase(order: int) -> None:
+    """Linear in the field, so the arbitrary phase of a reconstruction does not matter."""
+    field = _complex_field((16, 16))
+    rng = numpy.random.default_rng(5)
+    row = rng.uniform(0.0, 15.0, size=50)
+    column = rng.uniform(0.0, 15.0, size=50)
+    phase = numpy.exp(0.7j)
+
+    numpy.testing.assert_allclose(
+        resample_complex_at(phase * field, row, column, order=order),
+        phase * resample_complex_at(field, row, column, order=order),
+        atol=1e-12,
+    )
+
+
+@pytest.mark.parametrize('order', [1, 3])
+def test_resample_complex_on_grid_reproduces_the_nodes(order: int) -> None:
+    field = _complex_field((9, 11))
+
+    numpy.testing.assert_allclose(
+        resample_complex_on_grid(field, numpy.arange(9.0), numpy.arange(11.0), order=order),
+        field,
+        atol=1e-12,
+    )
+
+
+def test_resample_complex_on_grid_fills_exactly_beyond_the_source() -> None:
+    field = _complex_field((2, 9, 11))
+    rows = numpy.arange(-2.0, 11.0)
+    columns = numpy.arange(11.0)
+
+    resampled = resample_complex_on_grid(field, rows, columns, order=3, fill_value=1.0 + 0.5j)
+
+    assert resampled.shape == (2, 13, 11)
+    numpy.testing.assert_array_equal(resampled[:, :2], 1.0 + 0.5j)
+    numpy.testing.assert_array_equal(resampled[:, -2:], 1.0 + 0.5j)
+
+
+def test_resample_complex_on_grid_matches_the_scattered_resampler_inside() -> None:
+    """Order 1 has no prefilter, so the two boundary treatments agree away from the edge."""
+    field = _complex_field((16, 16))
+    rows = 2.0 + 0.7 * numpy.arange(15)
+    columns = 1.5 + 0.8 * numpy.arange(15)
+    row_grid, column_grid = numpy.meshgrid(rows, columns, indexing='ij')
+
+    numpy.testing.assert_allclose(
+        resample_complex_on_grid(field, rows, columns, order=1),
+        resample_complex_at(field, row_grid, column_grid, order=1),
+        atol=1e-12,
+    )
+
+
+def test_match_at_indexes_averages_duplicates_like_interpolate_at_indexes() -> None:
+    source = numpy.array([3, 1, 3, 5])
+    values = numpy.array([[2.0, 20.0], [1.0, 10.0], [4.0, 40.0], [5.0, 50.0]])
+    target = numpy.array([5, 3, 1])
+
+    matched_mask, matched = match_at_indexes(source, values, target)
+    interpolated_mask, interpolated = interpolate_at_indexes(source, values, target)
+
+    numpy.testing.assert_array_equal(matched_mask, [True, True, True])
+    numpy.testing.assert_array_equal(matched, [[5.0, 50.0], [3.0, 30.0], [1.0, 10.0]])
+    numpy.testing.assert_array_equal(matched_mask, interpolated_mask)
+    numpy.testing.assert_allclose(matched, interpolated)
+
+
+def test_match_at_indexes_never_imputes_between_or_beyond_anchors() -> None:
+    source = numpy.array([0, 2, 4])
+    values = numpy.array([0.0, 2.0, 4.0])
+    target = numpy.array([1, 2, 3, 6, -1])
+
+    mask, matched = match_at_indexes(source, values, target)
+
+    numpy.testing.assert_array_equal(mask, [False, True, False, False, False])
+    numpy.testing.assert_array_equal(matched, [2.0])
+
+
+def test_match_at_indexes_with_empty_source_matches_nothing() -> None:
+    mask, matched = match_at_indexes(
+        numpy.array([], dtype=numpy.intp), numpy.empty((0, 2)), numpy.array([0, 1])
+    )
+
+    numpy.testing.assert_array_equal(mask, [False, False])
+    assert matched.shape == (0, 2)
+
+
+def test_match_at_indexes_rejects_misaligned_values() -> None:
+    with pytest.raises(ValueError, match='one row of values per source index'):
+        match_at_indexes(numpy.array([0, 1]), numpy.array([1.0]), numpy.array([0]))

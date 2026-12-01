@@ -4,20 +4,31 @@ Ptychodus can sharpen an X-ray fluorescence dataset measured alongside a ptychog
 
 ## Running an enhancement
 
-`ptychodus-enhance` enhances a fluorescence dataset against a product file, such as the `product.h5` that `ptychodus-reconstruct` writes:
+`ptychodus-enhance-xrf` enhances a fluorescence dataset against a product file, such as the `product.h5` that `ptychodus-reconstruct` writes:
 
 ```sh
-$ ptychodus-enhance --product out/product.h5 --fluorescence 2xfm_0123.mda.h5 \
+$ ptychodus-enhance-xrf --product out/product.h5 --fluorescence 2xfm_0123.mda.h5 \
     --algorithm vspi -o out/fluorescence.h5
 ```
 
-The enhanced dataset is written in the format the measured one was read in (`--file-type`, `XRF-Maps` by default), and the output must differ from both inputs. Nothing is written unless the enhancer runs to completion, so an interrupted run leaves no partially enhanced file. `--dry-run` reads and checks the inputs and options without enhancing.
+The enhanced dataset is written in the format the measured one was read in (`--file-type`, `XRF-Maps` by default), and the output must differ from both inputs. No dataset is written unless the enhancer runs to completion, so an interrupted run leaves no partially enhanced file. Beside the output go `enhance_xrf_options.yaml`, the options the run used, which `--options` takes back, and `enhance_xrf.log`, appended to by each run. `--dry-run` reads and checks the inputs and options without enhancing.
+
+Given the uuids of a product and a fluorescence resource instead, `ptychodus-enhance-xrf` reads both from the storage root (`--storage-root`, or `$PTYCHODUS_WEBAPP_STORAGE_ROOT`) and saves the result there as a new fluorescence resource derived from them, printing its uuid as it starts:
+
+```sh
+$ ptychodus-enhance-xrf --product <product_uuid> --fluorescence <fluorescence_uuid> \
+    --algorithm vspi
+```
+
+A measured dataset reaches the storage root through `ptychodus-import fluorescence <file>`, in any format a fluorescence reader takes (`--file-type`), and a prepared directory's product through `ptychodus-import prepared <directory>`; each prints the uuid to pass here.
+
+The resource exists from the start, `running` until its first checkpoint, and its folder holds the options document, the log and a checkpoint for each enhanced dataset the enhancer yields. It ends `succeeded`, `cancelled` (on Ctrl-C or SIGTERM, saving the last enhanced dataset, if any, as the final one) or `failed` (keeping its last checkpoint, if any). `-o` and `--file-type` are refused with uuids, and the inputs are both files or both uuids.
 
 An enhancer runs at its default options unless an options file is given. `--print-options` writes one, naming the enhancer and its fields by their declared names:
 
 ```sh
-$ ptychodus-enhance --print-options vspi > vspi.yaml
-$ ptychodus-enhance --product out/product.h5 --fluorescence 2xfm_0123.mda.h5 \
+$ ptychodus-enhance-xrf --print-options vspi > vspi.yaml
+$ ptychodus-enhance-xrf --product out/product.h5 --fluorescence 2xfm_0123.mda.h5 \
     --options vspi.yaml -o out/fluorescence.h5
 ```
 
@@ -48,7 +59,7 @@ Each enhancer declares its own options, and they persist in a group of that enha
 
 ### `two_step` — `[FluorescenceTwoStep]`
 
-Each element map is spread from the scan positions onto the object grid, and the probe intensity is then deconvolved from it.
+Each element map is spread from the probe positions onto the object grid, and the probe intensity is then deconvolved from it.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -58,7 +69,7 @@ Each element map is spread from the scan positions onto the object grid, and the
 
 ### `vspi` — `[FluorescenceVSPI]`
 
-Virtual single pixel imaging: each element map is solved for on the object grid by least squares (LSMR) against a forward model that weights the object by the probe intensity at every scan position.
+Virtual single pixel imaging: each element map is solved for on the object grid by least squares (LSMR) against a forward model that weights the object by the probe intensity at every probe position.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

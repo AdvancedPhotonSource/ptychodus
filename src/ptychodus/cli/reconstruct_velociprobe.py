@@ -8,7 +8,7 @@ a verified zone-plate preset.
 Scope and limitations
 ---------------------
 
-- One scan, stock LSQML unless ``--ptychi-options`` names something else.
+- One scan, stock LSQML unless ``--options`` names something else.
 - Output is a ptychodus product HDF5. Feeding it back as ``--probe-file`` on the next
   scan is the intended warm start.
 - No GPU selection or thread-count side effects. Choose a device with
@@ -38,10 +38,10 @@ PROFILE = InstrumentProfile(
     diffraction_file_help='VelociProbe master HDF5 file (fly###_master.h5).',
     position_file_help='Position-encoder text file (fly###_0.txt).',
     fzp_preset_help=(
-        'FresnelZonePlate plugin preset for the model probe. Defaults to the VelociProbe '
-        'zone plate. Ignored with --probe-file.'
+        'Zone-plate preset to generate the initial probe from, e.g. "APS 33-ID-C VelociProbe". '
+        'Empty by default, so the initial probe is generated from the mean pattern. Ignored with '
+        '--probe-file.'
     ),
-    default_fzp_preset='APS 33-ID-C VelociProbe',
 )
 
 

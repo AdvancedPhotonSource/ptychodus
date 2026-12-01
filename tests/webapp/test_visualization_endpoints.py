@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from httpx import AsyncClient
 from pathlib import Path
-from ptychodus.webapp.storage.layout import StoreLayout
+from ptychodus.api.storage import StorageLayout
 from sqlalchemy.ext.asyncio import AsyncEngine
 from uuid import UUID, uuid4
 
@@ -13,12 +13,11 @@ from io import BytesIO
 import pytest
 from PIL import Image
 
+from ptychodus.api.processing import RunState, create_run_record
 from ptychodus.webapp.ingest.pipeline import ingest_manifest
 
-pytestmark = pytest.mark.asyncio
 
-
-async def _ingest(db_engine: AsyncEngine, layout: StoreLayout, manifest_path: Path) -> None:
+async def _ingest(db_engine: AsyncEngine, layout: StorageLayout, manifest_path: Path) -> None:
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
@@ -50,8 +49,8 @@ async def test_visualization_options(app_client: AsyncClient) -> None:
     assert 'gray' in body['colormaps_linear'] or 'gray' in body['colormaps_cyclic']
 
 
-async def test_visualization_options_follow_the_desktop(app_client: AsyncClient) -> None:
-    """Sorted as the desktop lists them, with the names its combo boxes show."""
+async def test_visualization_options_follow_the_gui(app_client: AsyncClient) -> None:
+    """Sorted as the GUI lists them, with the names its combo boxes show."""
     body = (await app_client.get('/api/v1/visualization/options')).json()
 
     assert body['colormaps_linear'] == sorted(body['colormaps_linear'])
@@ -66,7 +65,7 @@ async def test_visualization_options_follow_the_desktop(app_client: AsyncClient)
 async def test_diffraction_pattern_image(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
 ) -> None:
     d = seed_diffraction()
@@ -85,7 +84,7 @@ async def test_diffraction_pattern_image(
 async def test_diffraction_pattern_out_of_range(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
 ) -> None:
     d = seed_diffraction()
@@ -98,7 +97,7 @@ async def test_diffraction_pattern_out_of_range(
 async def test_diffraction_aggregate_image(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
 ) -> None:
     d = seed_diffraction()
@@ -112,7 +111,7 @@ async def test_diffraction_aggregate_image(
 async def test_probe_image(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_product: Callable[..., UUID],
 ) -> None:
     p = seed_product()
@@ -129,7 +128,7 @@ async def test_probe_image(
 async def test_probe_image_cylindrical(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_product: Callable[..., UUID],
 ) -> None:
     p = seed_product()
@@ -144,7 +143,7 @@ async def test_probe_image_cylindrical(
 async def test_probe_image_component_and_color_model_rejected(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_product: Callable[..., UUID],
 ) -> None:
     p = seed_product()
@@ -160,7 +159,7 @@ async def test_probe_image_component_and_color_model_rejected(
 async def test_probe_incoherent_out_of_range(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_product: Callable[..., UUID],
 ) -> None:
     p = seed_product()
@@ -173,7 +172,7 @@ async def test_probe_incoherent_out_of_range(
 async def test_probe_modes_image(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_product: Callable[..., UUID],
 ) -> None:
     p = seed_product()
@@ -188,7 +187,7 @@ async def test_probe_modes_image(
 async def test_object_layer_image(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_product: Callable[..., UUID],
 ) -> None:
     p = seed_product()
@@ -204,7 +203,7 @@ async def test_object_layer_image(
 async def test_object_layer_out_of_range(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_product: Callable[..., UUID],
 ) -> None:
     p = seed_product()
@@ -217,7 +216,7 @@ async def test_object_layer_out_of_range(
 async def test_fluorescence_element_image(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_fluorescence: Callable[..., UUID],
 ) -> None:
     f = seed_fluorescence(elements=['Fe', 'Cu'])
@@ -228,10 +227,25 @@ async def test_fluorescence_element_image(
     _decode_png(resp.json(), expected_h=6, expected_w=10)
 
 
+async def test_fluorescence_element_with_a_slash_in_its_name(
+    app_client: AsyncClient,
+    db_engine: AsyncEngine,
+    layout: StorageLayout,
+    seed_fluorescence: Callable[..., UUID],
+) -> None:
+    # The web UI percent-encodes the name, and the server decodes %2F before routing.
+    f = seed_fluorescence(elements=['Fe', 'K/L'])
+    await _ingest(db_engine, layout, layout.manifest_path('fluorescence', f))
+
+    resp = await app_client.get(f'/api/v1/fluorescence/{f}/elements/K%2FL/image')
+    assert resp.status_code == 200
+    _decode_png(resp.json(), expected_h=6, expected_w=10)
+
+
 async def test_fluorescence_element_missing(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_fluorescence: Callable[..., UUID],
 ) -> None:
     f = seed_fluorescence(elements=['Fe', 'Cu'])
@@ -246,7 +260,7 @@ async def test_fluorescence_element_missing(
 async def test_fluorescence_with_product_pixel_geometry(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_product: Callable[..., UUID],
     seed_fluorescence: Callable[..., UUID],
 ) -> None:
@@ -270,7 +284,7 @@ async def test_fluorescence_with_product_pixel_geometry(
 async def test_bad_colormap_returns_400(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
 ) -> None:
     d = seed_diffraction()
@@ -288,7 +302,7 @@ async def test_bad_colormap_returns_400(
 async def test_bad_transform_returns_400(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
 ) -> None:
     d = seed_diffraction()
@@ -303,7 +317,7 @@ async def test_bad_transform_returns_400(
 async def test_component_on_real_endpoint_rejected(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
 ) -> None:
     d = seed_diffraction()
@@ -318,14 +332,14 @@ async def test_component_on_real_endpoint_rejected(
 async def test_positions_plot_overlays_several_products(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_product: Callable[..., UUID],
 ):
-    """The scan plot takes repeated uuid params and draws them on shared axes.
+    """The probe-positions plot takes repeated uuid params and draws them on shared axes.
 
     A plot is not a colormapped array, so it answers with PlotImage: no color axis and
-    no physical pixel size, where the old hand-rolled renderer reported a synthetic
-    'meters per canvas pixel' that meant something different from every other endpoint.
+    no physical pixel size, since a canvas pixel of a plot has no extent on the sample
+    that would mean what it means at every other endpoint.
     """
     a = seed_product()
     b = seed_product()
@@ -369,7 +383,7 @@ async def test_positions_plot_404s_on_an_unknown_product(
 async def test_legend_matches_the_renderer(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_product: Callable[..., UUID],
     params: dict[str, str],
     cyclic: bool,
@@ -390,7 +404,7 @@ async def test_legend_matches_the_renderer(
 async def test_real_valued_legend_follows_the_colormap(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
 ) -> None:
     d = seed_diffraction()
@@ -411,10 +425,10 @@ async def test_real_valued_legend_follows_the_colormap(
 async def test_object_flattened_image(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_product: Callable[..., UUID],
 ) -> None:
-    """The object's own row shows the product of its layers, as the desktop's does."""
+    """The object's own row shows the product of its layers, as the GUI's does."""
     p = seed_product()
     await _ingest(db_engine, layout, layout.manifest_path('product', p))
 
@@ -426,10 +440,10 @@ async def test_object_flattened_image(
 async def test_fluorescence_summary_image(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_fluorescence: Callable[..., UUID],
 ) -> None:
-    """The dataset's own row shows every element map summed, as the desktop's does."""
+    """The dataset's own row shows every element map summed, as the GUI's does."""
     f = seed_fluorescence(elements=['Fe', 'Cu'])
     await _ingest(db_engine, layout, layout.manifest_path('fluorescence', f))
 
@@ -438,3 +452,33 @@ async def test_fluorescence_summary_image(
     body = resp.json()
     _decode_png(body, expected_h=6, expected_w=10)
     assert body['value_label'] == 'counts/s'
+
+
+async def test_a_running_product_renders_its_newest_checkpoint(
+    app_client: AsyncClient,
+    db_engine: AsyncEngine,
+    layout: StorageLayout,
+    seed_product: Callable[..., UUID],
+) -> None:
+    run = create_run_record(RunState.RUNNING, command='ptychodus-reconstruct', progress=20)
+    p = seed_product(data_file='product.000020.h5', run=run)
+    await _ingest(db_engine, layout, layout.manifest_path('product', p))
+
+    resp = await app_client.get(f'/api/v1/product/{p}/object/0/image')
+    assert resp.status_code == 200
+    _decode_png(resp.json(), expected_h=16, expected_w=16)
+
+
+async def test_a_running_product_without_data_has_nothing_to_render(
+    app_client: AsyncClient,
+    db_engine: AsyncEngine,
+    layout: StorageLayout,
+    seed_product: Callable[..., UUID],
+) -> None:
+    run = create_run_record(RunState.RUNNING, command='ptychodus-reconstruct')
+    p = seed_product(data_file=None, run=run)
+    await _ingest(db_engine, layout, layout.manifest_path('product', p))
+
+    resp = await app_client.get(f'/api/v1/product/{p}/object/image')
+    assert resp.status_code == 404
+    assert 'no product data yet' in resp.json()['detail']

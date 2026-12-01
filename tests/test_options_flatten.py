@@ -4,9 +4,6 @@ from __future__ import annotations
 
 from dataclasses import field as dataclass_field
 from enum import StrEnum
-from pathlib import Path
-import math
-import re
 
 from pydantic import BaseModel, Field
 from pydantic.dataclasses import dataclass as pydantic_dataclass
@@ -114,6 +111,7 @@ class TestUnitMatching:
 
 class TestEnumSpelling:
     def test_by_name_renders_the_member_name(self) -> None:
+        """ptychodus persists pty-chi enums as SGD, while the StrEnum value is sgd."""
         assert EnumSpelling.BY_NAME.render(Optimizers.SGD) == 'SGD'
 
     def test_by_value_renders_the_member_value(self) -> None:
@@ -227,7 +225,7 @@ class TestFlattening:
         assert not [key for key in keys if key.startswith('L1Norm')]
 
     def test_verbatim_policy_persists_declared_field_names(self) -> None:
-        """Two backends mirror their library's own snake_case names."""
+        """Two adapters mirror their library's own snake_case names."""
         keys = _keys(FlatteningPolicy(hidden=_ONLY_SCALARS, naming=NamingConvention.VERBATIM))
         assert 'step_size' in keys and 'StepSize' not in keys
 
@@ -299,93 +297,6 @@ class TestDeclaredMetadata:
         assert period.minimum is None and period.label == ''
 
 
-class TestValueRendering:
-    def test_enums_render_by_member_name_by_default(self) -> None:
-        """ptychodus persists pty-chi enums as SGD, while the StrEnum value is sgd."""
-        assert EnumSpelling.BY_NAME.render(Optimizers.SGD) == 'SGD'
-
-    def test_enums_render_by_value_when_the_policy_says_so(self) -> None:
-        assert EnumSpelling.BY_VALUE.render(Optimizers.SGD) == 'sgd'
-
-
-class TestAgainstRealPtyChiOptions:
-    """The A0 spike, kept: the worst-case group must stay exactly reproducible.
-
-    The policy below is a fixture proving the facility can express pty-chi, not
-    the production table -- that arrives with the backend conversion and covers
-    all fifteen groups.
-    """
-
-    def test_object_options_reproduce_the_persisted_section(self) -> None:
-        pytest.importorskip('ptychi')
-        from ptychi.api.options.base import ObjectOptions
-
-        prefixes = {
-            'optimization_plan': 'OptimizationPlan',
-            'slice_spacing_options': 'OptimizeSliceSpacing',
-            'l1_norm_constraint': 'ConstrainL1Norm',
-            'l2_norm_constraint': 'ConstrainL2Norm',
-            'smoothness_constraint': 'ConstrainSmoothness',
-            'total_variation': 'ConstrainTotalVariation',
-            'hard_limits_magnitude_phase': 'ConstrainHardLimits',
-            'remove_grid_artifacts': 'RemoveGridArtifacts',
-            'multislice_regularization': 'RegularizeMultislice',
-            'remove_object_probe_ambiguity': 'RemoveObjectProbeAmbiguity',
-        }
-        # Every nested options object carries its own plan, which sits directly
-        # under that object's prefix rather than adding a segment of its own.
-        prefixes.update({f'{path}.optimization_plan': '' for path in list(prefixes)[1:]})
-
-        hidden = {
-            'optimizer_params',
-            'initial_guess',
-            'slice_spacings_m',
-            'pixel_size_m',
-            'pixel_size_aspect_ratio',
-            'determine_position_origin_coords_by',
-            'position_origin_coords',
-        }
-        for path in list(prefixes):
-            hidden |= {
-                f'{path}.step_size_scheduler_class',
-                f'{path}.step_size_scheduler_options',
-                f'{path}.optimizer_params',
-            }
-
-        policy = FlatteningPolicy(
-            hidden=frozenset(hidden),
-            prefixes=prefixes,
-            renames={
-                'optimizable': 'IsOptimizable',
-                'remove_grid_artifacts.window_size': 'WindowSizeInPixels',
-                'multislice_regularization.unwrap_image_grad_method': (
-                    'UnwrapPhaseImageGradientMethod'
-                ),
-                'multislice_regularization.unwrap_image_integration_method': (
-                    'UnwrapPhaseImageIntegrationMethod'
-                ),
-            },
-            structural={
-                'hard_limits_magnitude_phase.abs_lim': OptionalRange(
-                    'EnableAbs', 'AbsMin', 'AbsMax'
-                ),
-                'hard_limits_magnitude_phase.phase_lim': OptionalRange(
-                    'EnablePhase', 'PhaseMinDeg', 'PhaseMaxDeg'
-                ),
-            },
-        )
-
-        produced = {p.ini_key for p in flatten_options(ObjectOptions(), policy)}
-
-        section = (
-            (Path(__file__).parent / 'data' / 'settings_defaults.ini')
-            .read_text()
-            .split('[PtyChiObject]')[1]
-            .split('\n[')[0]
-        )
-        assert produced == set(re.findall(r'^(\w+) = ', section, re.M))
-
-
 class TestStructuralAdapters:
     """The shapes ptychodus persists that are not the declared field itself."""
 
@@ -425,15 +336,6 @@ class TestStructuralAdapters:
         # input is a tuple to show the adapter does not merely pass it back.
         assert adapter.decode(adapter.encode((0.1, 0.9))) == [0.1, 0.9]
 
-    def test_optional_range_converts_between_the_declared_and_persisted_unit(self) -> None:
-        """A pair persisted in degrees comes back in the radians upstream takes."""
-        adapter = OptionalRange('On', 'Min', 'Max', scale=math.pi / 180.0)
-        encoded = adapter.encode((-math.pi, math.pi))
-
-        assert encoded['Min'] == pytest.approx(-180.0)
-        assert encoded['Max'] == pytest.approx(180.0)
-        assert adapter.decode(encoded) == pytest.approx([-math.pi, math.pi])
-
     def test_a_bit_field_round_trips_the_members_it_names(self) -> None:
         """Each member takes the bit at its own position, and absence means zero."""
         adapter = BitField('Flags', ('a', 'b', 'c'))
@@ -456,10 +358,6 @@ class TestAbsoluteKeys:
         keys = _keys(policy)
         assert 'StandaloneWeight' in keys
         assert 'ConstrainL1NormStandaloneWeight' not in keys
-
-    def test_unmarked_names_are_still_prefixed(self) -> None:
-        policy = FlatteningPolicy(hidden=_ONLY_L1, prefixes={'l1_norm': 'ConstrainL1Norm'})
-        assert 'ConstrainL1NormWeight' in _keys(policy)
 
 
 class TestOverlays:

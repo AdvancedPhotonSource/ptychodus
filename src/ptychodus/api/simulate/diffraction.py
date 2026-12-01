@@ -1,7 +1,10 @@
-"""Forward model for simulating diffraction patterns from a ptychography data product."""
+"""Forward models for simulating diffraction patterns from a ptychography data product."""
+
+from dataclasses import replace
 
 import numpy
 
+from ..affine import transform_probe_positions
 from ..diffraction import (
     BadPixels,
     DetectorBackground,
@@ -11,8 +14,11 @@ from ..diffraction import (
     validate_pixel_map,
 )
 from ..geometry import ImageExtent, PixelGeometry
+from ..interpolate import resample_complex_at
+from ..object import Object, compute_object_geometry
 from ..patch import iter_probe_patches
 from ..assemble import AssembledDiffractionData
+from ..probe_positions import ProbePositionSequence
 from ..product import Product
 from ..propagate import (
     AngularSpectrumPropagator,
@@ -22,6 +28,10 @@ from ..propagate import (
     choose_propagator,
     compute_far_field_pixel_geometry,
 )
+from ..scattering.frame import compute_exit_frame_transform, transform_probe_to_exit_frame
+from ..scattering.geometry import ScatteringGeometry
+
+__all__ = ['generate_diffraction_data', 'generate_scattering_data']
 
 
 def generate_diffraction_data(
@@ -31,7 +41,7 @@ def generate_diffraction_data(
     background: DetectorBackground | None = None,
     flat_field: FlatField | None = None,
 ) -> AssembledDiffractionData:
-    """Simulate diffraction patterns for all scan positions in *product* using a multislice forward model.
+    """Simulate diffraction patterns for all probe positions in *product* using a multislice forward model.
 
     The propagation follows the product's declared regime. Far field uses the Fresnel
     transform onto the reciprocal grid ``lambda z / (N dx)``, ignoring any
@@ -173,3 +183,102 @@ def generate_diffraction_data(
         background=background,
         flat_field=flat_field,
     )
+
+
+def generate_scattering_data(
+    product: Product,
+    geometry: ScatteringGeometry,
+    rng: numpy.random.Generator | None = None,
+    *,
+    interpolation_order: int = 3,
+) -> tuple[AssembledDiffractionData, Product]:
+    """Simulate a far-field Bragg or Laue scan of a thin sample, kinematically.
+
+    *product* states each part in its physical frame. The object is the sample surface,
+    with its x along :meth:`ScatteringGeometry.get_surface_axes`' in-plane trace and y
+    along y, at any rectangular pitch. The probe and the probe positions are across the
+    incident beam, the probe on the detector's far-field pitch. Off the forward direction
+    the detector sees the sample projected along the exit beam, so each part is carried
+    into that exit frame and the patterns are those :func:`generate_diffraction_data`
+    simulates there:
+
+    * positions through :func:`~ptychodus.api.scattering.frame.compute_exit_frame_transform`;
+    * the probe through :func:`ptychodus.api.scattering.frame.transform_probe_to_exit_frame`;
+    * the object by sampling the surface at the point each exit-frame pixel is the
+      projection of (:meth:`ScatteringGeometry.project_onto_surface`).
+
+    The last two do not go through the transform, so the two paths cross-check. Beyond
+    the surface object's edge nothing scatters, as for a finite crystal. The incident
+    photon count is conserved, and how efficiently the sample scatters them is the surface
+    object's amplitude.
+
+    The geometry is *geometry*, not the metadata's own ``scattering_geometry``, which is
+    ignored: *product* is stated in the lab and surface frames, not the exit frame a
+    product's geometry declares. The returned truth carries *geometry* in its metadata.
+
+    Args:
+        product: Surface object, incident probe and probe positions, with far-field
+            metadata.
+        geometry: Exit-beam and surface directions.
+        rng: Adds Poisson noise to the patterns when supplied.
+        interpolation_order: Spline order of the object and probe resampling. Lowering it
+            is faster and blurs fine structure.
+
+    Returns:
+        The patterns, and the exit-frame product they were simulated from: the ground
+        truth a reconstruction of them is compared with.
+
+    Raises:
+        ValueError: for a multislice object, which the thin-sample model excludes, for a
+            near-field product, or for a geometry in which a beam grazes the surface.
+    """
+    if not product.metadata.far_field:
+        raise ValueError('The scattering forward model is defined for far-field geometry only.')
+
+    surface_object = product.object_
+
+    if surface_object.num_layers != 1:
+        raise ValueError(
+            f'The scattering forward model takes a single-layer object; got '
+            f'{surface_object.num_layers} layers.'
+        )
+
+    transform = compute_exit_frame_transform(geometry)
+    positions = ProbePositionSequence(
+        list(transform_probe_positions(product.probe_positions, transform))
+    )
+
+    exit_probes = transform_probe_to_exit_frame(
+        product.probes, geometry, far_field=True, interpolation_order=interpolation_order
+    )
+    probe_geometry = exit_probes.get_geometry()
+
+    exit_geometry = compute_object_geometry(positions, probe_geometry)
+    exit_coordinates = exit_geometry.get_transverse_coordinates()
+    object_points = geometry.project_onto_surface(
+        exit_geometry.center_x_m + exit_coordinates.x_m,
+        exit_geometry.center_y_m + exit_coordinates.y_m,
+    )
+    surface_axis_x, surface_axis_y = geometry.get_surface_axes()
+    surface_geometry = surface_object.get_geometry()
+    object_column = (
+        object_points @ surface_axis_x - surface_geometry.center_x_m
+    ) / surface_geometry.pixel_width_m + (surface_geometry.width_px - 1) / 2
+    object_row = (
+        object_points @ surface_axis_y - surface_geometry.center_y_m
+    ) / surface_geometry.pixel_height_m + (surface_geometry.height_px - 1) / 2
+
+    exit_product = Product(
+        metadata=replace(product.metadata, scattering_geometry=geometry),
+        probe_positions=positions,
+        probes=exit_probes,
+        object_=Object(
+            array=resample_complex_at(
+                surface_object.get_layer(0), object_row, object_column, order=interpolation_order
+            ),
+            pixel_geometry=exit_geometry.get_pixel_geometry(),
+            center=exit_geometry.get_center(),
+        ),
+        losses=[],
+    )
+    return generate_diffraction_data(exit_product, rng), exit_product

@@ -3,7 +3,7 @@
 Separate from the driver because three processes need it and only one of them may pull in
 a GPU stack: the parent reads the file and plans the run, each worker re-reads the same
 text to rebuild its own copy, and neither path should import torch to do so. Nothing here
-imports a reconstruction backend.
+imports a reconstruction library.
 
 The settings are a file rather than command-line flags so that a run is reproducible from
 something archivable, and the file is the *only* source: a tuning value that is not in it
@@ -84,11 +84,25 @@ class ProbeFromFile(_Section):
 
 class SimulatedProbe(_Section):
     fzp_preset: str = 'APS 31-ID-E LamNI'
-    fzp_defocus_m: float = 800.0e-6
+
+    @model_validator(mode='before')
+    @classmethod
+    def _refuse_defocus(cls, data: Any) -> Any:
+        # The defocus is the product's focus, stated or estimated; name where it is set.
+        if isinstance(data, dict) and 'fzp_defocus_m' in data:
+            raise ValueError(
+                'initial_probe.simulated_probe takes no defocus; set '
+                'metadata_overrides.focus_object_distance_m to its negation, or leave it unset '
+                'to estimate it from far-field data.'
+            )
+
+        return data
 
 
 class InitialProbe(_Section):
-    probe_source: Literal['simulated', 'file'] = 'simulated'
+    # average_pattern back-propagates each scan's mean pattern; simulated generates the
+    # simulated_probe zone plate; file reads probe_from_file.
+    probe_source: Literal['average_pattern', 'simulated', 'file'] = 'average_pattern'
     probe_from_file: ProbeFromFile = Field(default_factory=ProbeFromFile)
     simulated_probe: SimulatedProbe = Field(default_factory=SimulatedProbe)
     num_probe_modes: int = Field(default=1, ge=1)
@@ -164,14 +178,16 @@ class MetadataOverrides(_Section):
     tomography_angle_deg: float | None = None
     # Near field is opt-in: None leaves every existing batch far field, as it was.
     far_field: bool | None = None
-    # Signed, origin at the object, so a focus upstream is negative. Near field only;
-    # defaults to the negated simulated_probe.fzp_defocus_m.
+    # Signed, origin at the object, so a focus upstream is negative: the one statement of
+    # the defocus, which the simulated probe is built at the negation of. Unset, it is read
+    # from the file, else estimated per scan in far field; near field requires it.
     focus_object_distance_m: float | None = None
 
 
 class Diffraction(_Section):
-    # 'auto' suggests the smallest power of two holding the signal above the noise floor.
-    crop_extent_px: Annotated[int, Field(ge=1)] | Literal['auto'] | None = None
+    # 'auto' suggests the smallest power of two holding the signal above the noise floor and
+    # 'full' reads the whole frame. Unset, it is the initial probe file's extent, else 'auto'.
+    crop_extent_px: Annotated[int, Field(ge=1)] | Literal['auto', 'full'] | None = None
     beam_center_x_px: int | None = None
     beam_center_y_px: int | None = None
     min_total_counts: int | None = None
@@ -369,7 +385,7 @@ class WorkerMessage(StrEnum):
     on: it renders the record that goes out, so it names the tag that comes back.
 
     A string enum because the value is what travels. The value is the worker's
-    own word and means a scan-completion record -- not a reconstruction result,
+    own word and means a scan-completion record -- not a reconstruction,
     which is a different child's vocabulary and travels under its own tag.
     """
 

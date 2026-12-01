@@ -11,19 +11,24 @@ import math
 import numpy
 from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import gaussian_filter
+from scipy.signal.windows import tukey
 from skimage.registration import phase_cross_correlation
 from skimage.restoration import unwrap_phase
 
 from .typing import ComplexArrayType, InexactArrayType, RealArrayType
 from .accumulate import DiffractionMoments
 from .assemble import AssembledDiffractionData
-from .constants import format_length
+from .constants import PI, format_length
 from .files import FileReader, FileWriter
 from .fourier import fourier_shift_2d
 from .geometry import PixelGeometry
-from .interpolate import resample_along_axis
+from .interpolate import resample_complex_on_grid
 from .probe import ProbeGeometry
-from .probe_positions import ProbePosition, ProbePositionSequence, calculate_scan_geometry
+from .probe_positions import (
+    ProbePosition,
+    ProbePositionSequence,
+    calculate_probe_positions_geometry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -177,20 +182,21 @@ class ObjectGeometryProvider(ABC):
     def mean_amplitude_transmission(self) -> float:
         """Modulus a uniform object of the sample's measured opacity would carry.
 
-        A generated object scaled to this predicts the pattern totals the data holds,
-        rather than predicting the unobstructed beam at every scan position. One where
+        A generated object scaled to this predicts the detector sums the data holds,
+        rather than predicting the unobstructed beam at every probe position. One where
         no data says otherwise, which asserts a transparent sample.
         """
 
     @property
     @abstractmethod
-    def object_plane_propagation_distance_m(self) -> float:
-        """Propagation distance of the equivalent parallel-beam geometry, ``z_d / M``.
+    def exit_wave_propagation_distance_m(self) -> float:
+        """Distance an object generator propagates the exit wave to the detector.
 
-        The distance an object-plane builder should propagate over; it reduces to the
-        detector distance without a focusing optic. Declared here so that a builder
-        reads the experiment's own value rather than carrying a duplicate setting that
-        nothing keeps in step.
+        The lab-frame detector distance in far field, where the probe carries its own
+        curvature and the magnification cancels from the sampling; ``z_d / M``, the
+        equivalent parallel-beam distance, in near field. The two agree without a focusing
+        optic. Declared here so that a generator reads the experiment's own value rather than
+        carrying a duplicate setting that nothing keeps in step.
         """
 
     @property
@@ -210,15 +216,15 @@ class ObjectGeometryProvider(ABC):
     def get_assembled_data(self) -> AssembledDiffractionData | None:
         """The diffraction data the product is bound to, or None while it is bound to none.
 
-        Read at the point of use rather than kept, so a builder copied into another
-        product, or a product rebound to other data, sees the data it has now.
+        Read at the point of use rather than kept, so a generator run for another
+        product, or for a product rebound to other data, sees the data it has now.
         """
 
     @abstractmethod
     def get_diffraction_moments(self) -> DiffractionMoments | None:
         """The bound data's diffraction moments, or None while unbound or not yet computed.
 
-        Accumulated once from the assembled patterns, so a builder needing only their
+        Accumulated once from the assembled patterns, so a generator needing only their
         statistics does not pass over every pattern itself.
         """
 
@@ -436,6 +442,28 @@ def _remove_gaussian_background(image: InexactArrayType, sigma_px: float) -> Ine
     return image - background
 
 
+def _prepare_for_correlation(image: InexactArrayType, taper_fraction: float) -> InexactArrayType:
+    """*image* less its background, under a separable Tukey window.
+
+    Left in, the background -- vacuum, or the mean transmission -- correlates as the
+    overlap of the two frames, which peaks at zero shift whatever the content; a hard
+    frame edge is a feature that does not move either. The background is the mean over
+    the band the taper rolls off, weighted by how far it rolls off, so a compact feature
+    on an empty frame leaves it at zero rather than raising a window-shaped plateau.
+    Without a taper it is the mean over the frame. Either mean is linear, so a global
+    phase factor on the image passes through unchanged and leaves the correlation
+    magnitude as it was.
+    """
+    if taper_fraction > 0.0:
+        alpha = min(taper_fraction, 1.0)
+        window = numpy.multiply.outer(tukey(image.shape[-2], alpha), tukey(image.shape[-1], alpha))
+        band = 1.0 - window
+        background = numpy.sum(band * image) / numpy.sum(band)
+        return (image - background) * window
+
+    return image - numpy.mean(image)
+
+
 def estimate_object_alignment_shift(
     reference_object: Object,
     moving_object: Object,
@@ -443,12 +471,21 @@ def estimate_object_alignment_shift(
     upsample_factor: int = 100,
     registration_quantity: RegistrationQuantity = RegistrationQuantity.COMPLEX,
     high_pass_sigma_px: float = 0.0,
+    taper_fraction: float = 0.2,
 ) -> tuple[float, float]:
     """Estimate the sub-pixel shift ``(dy, dx)``, in pixels, that aligns moving to reference.
 
     Both objects must already share a common ``(height, width)``; use
     :func:`center_crop_object` first if they do not. Layers are collapsed with
     :meth:`Object.get_layers_flattened` before registration.
+
+    The quantity's background is removed, the frame is tapered, and the two are
+    cross-correlated without spectral whitening. Whitening flattens the spectrum to unit
+    modulus, so where a smooth object has no content it amplifies whatever does not
+    move with it -- the frame edge, the taper -- and pulls the estimate toward zero
+    shift by up to a pixel on a weak phase object. The estimate is invariant to a global
+    phase offset between the two objects, a reconstruction ambiguity, for every quantity
+    except ``PHASE``, whose wrapped values depend on the offset before any of this.
 
     Args:
         reference_object: The object whose array indices define the target frame.
@@ -460,11 +497,12 @@ def estimate_object_alignment_shift(
         high_pass_sigma_px: Sigma, in pixels, of a Gaussian background
             subtracted from the quantity before correlation, to suppress a
             slowly varying transmission or illumination envelope that differs
-            between the two reconstructions. Disabled (``0.0``) by default:
-            ``phase_cross_correlation`` normalizes the cross-power spectrum by
-            its own modulus, which already whitens the spectrum, and stacking a
-            small-sigma high-pass on top of that leaves only noise. Useful
+            between the two reconstructions. Disabled (``0.0``) by default, since
+            removing the mean already takes out a constant background. Useful
             values are a sizeable fraction of the array, not a few pixels.
+        taper_fraction: Fraction of each axis tapered by a Tukey window, ``0.0`` for
+            none. An untapered frame edge is a feature that does not move, which pulls
+            the estimate toward zero shift.
 
     Returns:
         ``(shift_y_px, shift_x_px)``, the translation to apply to
@@ -478,15 +516,19 @@ def estimate_object_alignment_shift(
             f'Arrays must have same shape; got {reference_flat.shape} vs {moving_flat.shape}!'
         )
 
-    reference_image = _remove_gaussian_background(
-        registration_quantity.extract(reference_flat), high_pass_sigma_px
+    reference_image = _prepare_for_correlation(
+        _remove_gaussian_background(
+            registration_quantity.extract(reference_flat), high_pass_sigma_px
+        ),
+        taper_fraction,
     )
-    moving_image = _remove_gaussian_background(
-        registration_quantity.extract(moving_flat), high_pass_sigma_px
+    moving_image = _prepare_for_correlation(
+        _remove_gaussian_background(registration_quantity.extract(moving_flat), high_pass_sigma_px),
+        taper_fraction,
     )
 
     shift_yx, _, _ = phase_cross_correlation(
-        reference_image, moving_image, upsample_factor=upsample_factor
+        reference_image, moving_image, upsample_factor=upsample_factor, normalization=None
     )
 
     return float(shift_yx[0]), float(shift_yx[1])
@@ -585,23 +627,32 @@ def _resample_axis_indexes(
 
 
 def resample_object(
-    obj: Object, target_geometry: ObjectGeometry, *, fill_value: complex = 0.0
+    obj: Object,
+    target_geometry: ObjectGeometry,
+    *,
+    fill_value: complex = 0.0,
+    interpolation_order: int = 3,
 ) -> Object:
     """Resample every layer of ``obj`` onto ``target_geometry``.
 
     Source and target may differ in extent, pitch and center, and the two axes are
     handled independently. Both grids are axis-aligned, so the target is a tensor product
-    of two 1-D grids and the resampling separates into one pass per axis over the whole
-    layer stack: four interpolator calls, counting the real and imaginary parts
-    separately, and no loop over layers. A general affine warp carries rotation and
-    shear, does not separate this way, and belongs to
-    :func:`ptychodus.api.affine.transform_product`.
+    of two 1-D grids (:func:`ptychodus.api.interpolate.resample_complex_on_grid`). A general
+    affine warp carries rotation and shear, does not separate this way, and belongs to
+    :func:`ptychodus.api.product.transform_product`.
 
-    Target pixels falling outside the source take ``fill_value``. Zero is what padding an
-    object does elsewhere; pass ``1.0`` for vacuum, the only fill that leaves a
-    transmission function's layer product unchanged.
+    The interpolant is a B-spline of *interpolation_order* on the real and imaginary parts,
+    linear in the field, so the result does not depend on the arbitrary global phase a
+    reconstruction settled on. Lowering the order is faster and blurs fringes; a cubic
+    overshoots by a few percent at a hard edge. A spline is not local, so a discontinuity
+    at the source's border -- a fill sliver from rounding a pixel count -- spreads a few
+    pixels inward, decaying about fourfold per pixel at order 3.
 
-    Evaluating PCHIP at its own grid nodes is exact only to round-off, so a target that
+    Target pixels falling outside the source take ``fill_value``. Pass ``1.0`` for vacuum,
+    the only fill that leaves a transmission function's layer product unchanged, and what
+    padding an object does elsewhere.
+
+    Evaluating the spline at its own grid nodes is exact only to round-off, so a target that
     repeats the source grid is not a bit-exact no-op. Callers that rebuild on every
     settings notification must test for that themselves, as
     :func:`resample_object_to_pixel_size` does.
@@ -643,17 +694,14 @@ def resample_object(
         target_geometry.height_px,
     )
 
-    resampled = obj.get_array()
-
-    for indexes, axis in ((columns, -1), (rows, -2)):
-        real = resample_along_axis(resampled.real, indexes, axis=axis, fill_value=fill_value.real)
-        imaginary = resample_along_axis(
-            resampled.imag, indexes, axis=axis, fill_value=fill_value.imag
-        )
-        resampled = real + 1j * imaginary
-
     return Object(
-        array=resampled,
+        array=resample_complex_on_grid(
+            obj.get_array(),
+            rows,
+            columns,
+            order=interpolation_order,
+            fill_value=complex(fill_value),
+        ),
         pixel_geometry=target_geometry.get_pixel_geometry(),
         center=target_geometry.get_center(),
         layer_spacing_m=list(obj.layer_spacing_m),
@@ -661,7 +709,11 @@ def resample_object(
 
 
 def resample_object_to_pixel_size(
-    obj: Object, pixel_geometry: PixelGeometry, *, rel_tol: float = 1.0e-9
+    obj: Object,
+    pixel_geometry: PixelGeometry,
+    *,
+    rel_tol: float = 1.0e-9,
+    interpolation_order: int = 3,
 ) -> Object:
     """Re-express ``obj`` at ``pixel_geometry``, preserving its physical extent and center.
 
@@ -688,6 +740,7 @@ def resample_object_to_pixel_size(
         obj: Object to re-express, typically an initial guess read from a file.
         pixel_geometry: Sampling implied by the run's geometry.
         rel_tol: Largest relative pitch difference that still names the same sampling.
+        interpolation_order: See :func:`resample_object`.
     """
     try:
         source_pixel_geometry = obj.get_pixel_geometry()
@@ -744,7 +797,9 @@ def resample_object_to_pixel_size(
         target_geometry.width_px,
         target_geometry.height_px,
     )
-    resampled = resample_object(obj, target_geometry, fill_value=1.0)
+    resampled = resample_object(
+        obj, target_geometry, fill_value=1.0, interpolation_order=interpolation_order
+    )
 
     if has_center:
         return resampled
@@ -791,7 +846,7 @@ def _warn_if_phase_appears_wrapped(phase_rad: RealArrayType, *, jump_fraction: f
 
         for axis in (-2, -1):
             difference = numpy.diff(layer, axis=axis)
-            jumps += int(numpy.count_nonzero(numpy.abs(difference) > numpy.pi))
+            jumps += int(numpy.count_nonzero(numpy.abs(difference) > PI))
             total += difference.size
 
         if total > 0 and jumps / total > jump_fraction:
@@ -846,7 +901,7 @@ def compute_uniform_layer_spacing_m(total_thickness_m: float, num_layers: int) -
     The layers are phase screens at depths ``0`` through ``total_thickness_m``, so there
     are ``num_layers - 1`` gaps of ``total_thickness_m / (num_layers - 1)`` and the
     returned list sums to ``total_thickness_m`` exactly. This is the convention
-    :meth:`Object.get_total_thickness_m` reports and the one the reconstruction backends
+    :meth:`Object.get_total_thickness_m` reports and the one the reconstruction libraries
     propagate: they step between consecutive screens and traverse the whole stack.
 
     A non-positive thickness yields the right number of zero gaps rather than an empty
@@ -1224,6 +1279,7 @@ def align_objects(
     upsample_factor: int = 100,
     registration_quantity: RegistrationQuantity = RegistrationQuantity.COMPLEX,
     high_pass_sigma_px: float = 0.0,
+    taper_fraction: float = 0.2,
 ) -> tuple[Object, Object]:
     """Sub-pixel align ``moving_object`` to ``reference_object`` on a common shape.
 
@@ -1244,8 +1300,7 @@ def align_objects(
     ``W`` that addressed a particular piece of content in ``moving_object``
     will, after alignment, address that same content at its new array index in
     the returned object. Both returned objects share the common shape and pixel
-    grid so downstream elementwise math (e.g. :func:`ptychodus.api.xmcd.estimate_xmcd`)
-    can be applied directly.
+    grid so downstream elementwise math can be applied directly.
 
     The geometric-center crop assumes the two arrays' array-centers correspond
     to approximately the same physical point (the regime of probe-position
@@ -1270,6 +1325,8 @@ def align_objects(
             featureless for a phase-contrast sample.
         high_pass_sigma_px: Gaussian-background sigma in pixels, ``0.0`` to
             disable. See :func:`estimate_object_alignment_shift`.
+        taper_fraction: Tukey taper fraction, ``0.0`` to disable. See
+            :func:`estimate_object_alignment_shift`.
 
     Returns:
         ``(cropped_reference, aligned_moving)``: both objects sharing the
@@ -1295,6 +1352,7 @@ def align_objects(
         upsample_factor=upsample_factor,
         registration_quantity=registration_quantity,
         high_pass_sigma_px=high_pass_sigma_px,
+        taper_fraction=taper_fraction,
     )
     logger.info(f'align_objects sub-pixel shift (y, x) = {(shift_y_px, shift_x_px)} px')
 
@@ -1309,21 +1367,28 @@ def compute_object_geometry(
     *,
     padding_px: int = 0,
 ) -> ObjectGeometry:
-    """Size an object canvas covering the scan bounding box plus a probe-extent border on each side, with optional additional padding in pixels.
+    """Size an object canvas covering the probe positions' bounding box plus a probe-extent border on each side, with optional additional padding in pixels.
+
+    The canvas is centered on the probe positions. A probe's beam axis sits at pixel ``N // 2``
+    (:meth:`ProbeGeometry.get_transverse_coordinates`), so on an even axis the probe
+    reaches half a pixel further before its axis than after it; each such axis gets one
+    more pixel, twice that offset, so the patch at either extreme probe position fits.
 
     Raises :class:`ValueError` when ``positions`` is empty. Pass a re-iterable
-    sequence: :func:`calculate_scan_geometry` iterates twice.
+    sequence: :func:`calculate_probe_positions_geometry` iterates twice.
     """
-    scan = calculate_scan_geometry(positions)
+    positions_geometry = calculate_probe_positions_geometry(positions)
 
-    if scan is None:
+    if positions_geometry is None:
         raise ValueError('Probe positions are empty; cannot compute an object geometry.')
 
     core_width_px = math.ceil(
-        (scan.width_m + probe_geometry.width_m) / probe_geometry.pixel_width_m
+        (positions_geometry.width_m + probe_geometry.width_m) / probe_geometry.pixel_width_m
+        + 2 * probe_geometry.axis_offset_x_px
     )
     core_height_px = math.ceil(
-        (scan.height_m + probe_geometry.height_m) / probe_geometry.pixel_height_m
+        (positions_geometry.height_m + probe_geometry.height_m) / probe_geometry.pixel_height_m
+        + 2 * probe_geometry.axis_offset_y_px
     )
 
     return ObjectGeometry(
@@ -1331,8 +1396,8 @@ def compute_object_geometry(
         height_px=core_height_px + 2 * padding_px,
         pixel_width_m=probe_geometry.pixel_width_m,
         pixel_height_m=probe_geometry.pixel_height_m,
-        center_x_m=scan.center_x_m,
-        center_y_m=scan.center_y_m,
+        center_x_m=positions_geometry.center_x_m,
+        center_y_m=positions_geometry.center_y_m,
     )
 
 

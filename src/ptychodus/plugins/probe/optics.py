@@ -1,7 +1,8 @@
 """Focusing optics: a Fresnel zone plate and a Kirkpatrick-Baez mirror pair.
 
-Each simulates the optic and carries its field to an object sampled its defocus past the
-focus, deferring to the product's focus when it states one.
+Each simulates the optic and carries its field to an object sampled the product's defocus
+past the focus. In near field the focus curvature is then divided out, leaving the probe in
+the Fresnel-scaled equivalent parallel-beam frame the magnification places it in.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from ptychodus.api.constants import PI
 from ptychodus.api.probe import Probe, ProbeGeometryProvider
 from ptychodus.api.simulate.probe import (
     FresnelZonePlate,
@@ -18,17 +20,15 @@ from ptychodus.api.simulate.probe import (
     ProbeGenerator,
     generate_fresnel_zone_plate_probe,
     generate_kb_mirror_probe,
-    resolve_defocus_distance_m,
+    to_reconstruction_frame,
 )
-
-from ._options import defocus_distance_field, expect_options
+from ptychodus.api.options import expect_options
 
 
 class FresnelZonePlateOptions(BaseModel):
-    zone_plate_diameter_m: float = Field(180e-6, ge=0.0, title='Zone Plate Diameter:')
-    outermost_zone_width_m: float = Field(50e-9, ge=0.0, title='Outermost Zone Width:')
+    zone_plate_diameter_m: float = Field(180e-6, gt=0.0, title='Zone Plate Diameter:')
+    outermost_zone_width_m: float = Field(50e-9, gt=0.0, title='Outermost Zone Width:')
     central_beamstop_diameter_m: float = Field(60e-6, ge=0.0, title='Central Beamstop Diameter:')
-    defocus_distance_m: float = defocus_distance_field()
 
 
 class FresnelZonePlateProbeGenerator(ProbeGenerator):
@@ -44,25 +44,29 @@ class FresnelZonePlateProbeGenerator(ProbeGenerator):
             outermost_zone_width_m=optic.outermost_zone_width_m,
             central_beamstop_diameter_m=optic.central_beamstop_diameter_m,
         )
-        return generate_fresnel_zone_plate_probe(
+        probe = generate_fresnel_zone_plate_probe(
             geometry=geometry_provider.get_probe_geometry(),
             zone_plate=zone_plate,
             photon_wavelength_m=geometry_provider.photon_wavelength_m,
-            defocus_distance_m=resolve_defocus_distance_m(
-                geometry_provider, optic.defocus_distance_m
-            ),
+            defocus_distance_m=geometry_provider.defocus_distance_m,
+        )
+        return to_reconstruction_frame(
+            probe,
+            far_field=geometry_provider.far_field,
+            photon_wavelength_m=geometry_provider.photon_wavelength_m,
+            defocus_distance_m=geometry_provider.defocus_distance_m,
         )
 
 
 def _mirror_length_field(default: float, title: str) -> Any:
     # Shown in millimeters, the unit an optics log records them in.
-    return Field(default, ge=0.0, title=title, json_schema_extra={'display_unit': 'MILLIMETER'})
+    return Field(default, gt=0.0, title=title, json_schema_extra={'display_unit': 'MILLIMETER'})
 
 
 def _grazing_angle_field(title: str) -> Any:
-    # A floor only: with both ends set the editor offers a slider, and a slider to a
-    # quarter turn cannot reach the few milliradians a grazing angle is.
-    return Field(3e-3, ge=0.0, title=title)
+    # KirkpatrickBaezMirror's bounds: positive and below normal incidence. Real values are
+    # a few milliradians; the editor reads and writes it in whichever angle unit is chosen.
+    return Field(3e-3, gt=0.0, lt=0.5 * PI, title=title)
 
 
 class KBMirrorOptions(BaseModel):
@@ -80,7 +84,6 @@ class KBMirrorOptions(BaseModel):
         description='Separation of the two axis foci along the beam; zero is an aligned pair.',
         json_schema_extra={'display_unit': 'MICROMETER'},
     )
-    defocus_distance_m: float = defocus_distance_field()
 
 
 class KBMirrorProbeGenerator(ProbeGenerator):
@@ -107,12 +110,16 @@ class KBMirrorProbeGenerator(ProbeGenerator):
                 focus_distance_m=optic.vertical_focus_distance_m,
             ),
         )
-        return generate_kb_mirror_probe(
+        probe = generate_kb_mirror_probe(
             geometry_provider.get_probe_geometry(),
             mirrors,
             photon_wavelength_m=geometry_provider.photon_wavelength_m,
-            defocus_distance_m=resolve_defocus_distance_m(
-                geometry_provider, optic.defocus_distance_m
-            ),
+            defocus_distance_m=geometry_provider.defocus_distance_m,
             astigmatism_m=optic.astigmatism_m,
+        )
+        return to_reconstruction_frame(
+            probe,
+            far_field=geometry_provider.far_field,
+            photon_wavelength_m=geometry_provider.photon_wavelength_m,
+            defocus_distance_m=geometry_provider.defocus_distance_m,
         )

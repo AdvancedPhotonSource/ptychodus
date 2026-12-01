@@ -49,10 +49,15 @@ from .fluorescence import ElementMap, FluorescenceDataset
 from .geometry import ImageExtent, PixelGeometry
 from .object import Object, ObjectCenter
 from .probe import ProbeEnsemble
-from .probe_positions import ProbePositionSequence, ProbePosition, calculate_scan_geometry
+from .probe_positions import (
+    ProbePositionSequence,
+    ProbePosition,
+    calculate_probe_positions_geometry,
+)
 from .product import LossValue, Product, ProductMetadata
 from .propagate import compute_far_field_pixel_geometry, compute_near_field_pixel_geometry
 from .reconstruct import ReconstructInput
+from .scattering.geometry import ScatteringGeometry
 
 __all__ = [
     'CXIDiffractionContents',
@@ -120,31 +125,41 @@ class StandardFileLayout(StrEnum):
 
     DIFFRACTION = 'diffraction.h5'
     FLUORESCENCE = 'fluorescence.h5'
-    # Console capture: whatever the run wrote to its standard output and standard
-    # error, including the output of C extensions that a sys.stdout reassignment
-    # would not reach. Named for the application rather than for reconstruction, so
-    # that any activity writing into a workflow directory uses the one name.
-    LOG = 'ptychodus.log'
-    # Stem only; the per-backend extension comes from
-    # TrainableReconstructor.get_model_file_extension(). The full path is
-    # f'{input_directory}/{MODEL_BASENAME}{ext}'.
+    # Stem only; the per-library extensions come from
+    # TrainableReconstructor.get_model_file_extensions(). A model is saved as
+    # f'{directory}/{MODEL_BASENAME}{extensions[0]}' and read from any of them.
     MODEL_BASENAME = 'model'
     PRODUCT = 'product.h5'
-    # Serialized reconstructor options: the resolved task a run was launched with,
-    # after every value the product supplies has been folded in. Distinct from
-    # SETTINGS, which holds the application's own configuration rather than what the
-    # reconstruction backend received.
-    PTYCHI_OPTIONS = 'ptychi_options.yaml'
-    SETTINGS = 'settings.ini'
+    # One options document and one log per action, each named after the action, so a
+    # directory reconstructed and then enhanced keeps both runs' files without a clash,
+    # and a tool finds them by the action it performs without knowing the library. An
+    # options document names what it configures (library and algorithm, or enhancer)
+    # beside the library's own options, as ptychodus.api.options reads and writes it.
+    # A log holds a run's records, appended to rather than replaced.
+    RECONSTRUCT_OPTIONS = 'reconstruct_options.yaml'
+    RECONSTRUCT_LOG = 'reconstruct.log'
+    TRAIN_OPTIONS = 'train_options.yaml'
+    TRAIN_LOG = 'train.log'
+    ENHANCE_XRF_OPTIONS = 'enhance_xrf_options.yaml'
+    ENHANCE_XRF_LOG = 'enhance_xrf.log'
 
     def path(self, directory: Path) -> Path:
         return directory / self.value
 
-    def checkpoint_path(self, directory: Path, epoch: int) -> Path:
-        # Per-epoch snapshot beside the final artifact, for a streaming reconstruction
-        # that publishes intermediate results.
+    def checkpoint_path(self, directory: Path, progress: int) -> Path:
+        # A checkpoint: the result as it stood at one progress value, written beside the
+        # final file and never modified afterwards.
         p = Path(self.value)
-        return directory / f'{p.stem}.{epoch:06d}{p.suffix}'
+        return directory / f'{p.stem}.{progress:06d}{p.suffix}'
+
+    def rank_path(self, directory: Path, rank: int) -> Path:
+        # One file per process of a multi-process launch, so ranks never share one; the
+        # main process (rank 0) keeps the plain name.
+        if rank == 0:
+            return self.path(directory)
+
+        p = Path(self.value)
+        return directory / f'{p.stem}.rank{rank:02d}{p.suffix}'
 
 
 class DiffractionFileKeys(StrEnum):
@@ -163,14 +178,14 @@ def load_diffraction_data(
     file: Path,
     *,
     mmap_file: Path | None = None,
-    mmap_chunk_frames: int = 1024,
+    mmap_chunk_patterns: int = 1024,
 ) -> AssembledDiffractionData:
     """Load assembled diffraction data from an HDF5 file written by :func:`save_diffraction_data`.
 
     When ``mmap_file`` is given, the patterns are staged into a read-only ``numpy.memmap``
     backed by that path rather than held in RAM; indexes and bad pixels are small and load
     normally. The caller owns ``mmap_file`` — it is overwritten if present and never removed.
-    ``mmap_chunk_frames`` sets how many frames are copied from HDF5 into the memory map
+    ``mmap_chunk_patterns`` sets how many patterns are copied from HDF5 into the memory map
     per read.
 
     A background or flat field the patterns were not corrected for is loaded when the
@@ -206,8 +221,8 @@ def load_diffraction_data(
             staging = numpy.memmap(
                 mmap_file, dtype=h5_patterns.dtype, mode='w+', shape=h5_patterns.shape
             )
-            for lo in range(0, h5_patterns.shape[0], mmap_chunk_frames):
-                hi = lo + mmap_chunk_frames
+            for lo in range(0, h5_patterns.shape[0], mmap_chunk_patterns):
+                hi = lo + mmap_chunk_patterns
                 staging[lo:hi] = h5_patterns[lo:hi]
             staging.flush()
             del staging
@@ -281,10 +296,15 @@ class ProductFileKeys(StrEnum):
     EXPOSURE_TIME = 'exposure_time_s'
     MASS_ATTENUATION = 'mass_attenuation_m2_per_kg'
     TOMOGRAPHY_ANGLE = 'tomography_angle_deg'
+    # The APS 4-ID POLAR XMCD sample tilt; not part of the scattering geometry below.
     TILT_ANGLE = 'tilt_angle_deg'
     POLARIZATION = 'polarization'
     FAR_FIELD = 'far_field'
     I0_PHOTONS_PER_COUNT = 'i0_photons_per_count'
+    # ScatteringGeometry; absent in files that predate it, which read as forward.
+    TWO_THETA = 'two_theta_deg'
+    DETECTOR_GAMMA = 'detector_gamma_deg'
+    INCIDENCE_ANGLE = 'incidence_angle_deg'
     PROBE_ARRAY = 'probe'
     OPR_WEIGHTS = 'opr_weights'
     PROBE_PIXEL_HEIGHT = 'pixel_height_m'
@@ -348,6 +368,12 @@ def load_product(file: Path) -> Product:
         if ProductFileKeys.POLARIZATION in h5_file.attrs:
             polarization = _parse_polarization(h5_file.attrs[ProductFileKeys.POLARIZATION], file)
 
+        scattering_geometry = ScatteringGeometry(
+            two_theta_deg=float(h5_file.attrs.get(ProductFileKeys.TWO_THETA, 0.0)),
+            detector_gamma_deg=float(h5_file.attrs.get(ProductFileKeys.DETECTOR_GAMMA, 0.0)),
+            incidence_angle_deg=float(h5_file.attrs.get(ProductFileKeys.INCIDENCE_ANGLE, 90.0)),
+        )
+
         metadata = ProductMetadata(
             name=name,
             comments=comments,
@@ -362,6 +388,7 @@ def load_product(file: Path) -> Product:
             polarization=polarization,
             far_field=far_field,
             i0_photons_per_count=i0_photons_per_count,
+            scattering_geometry=scattering_geometry,
         )
 
         h5_object = h5_file[ProductFileKeys.OBJECT_ARRAY]
@@ -447,21 +474,17 @@ def load_product(file: Path) -> Product:
         # The all-or-nothing invariant on ProbePositionSequence means save_product only
         # writes probe_photon_counts when every position had a count; a present
         # dataset therefore aligns 1:1 with probe_position_indexes and needs no dict.
-        position_photon_counts_array: RealArrayType | None = None
-        h5_position_photon_counts = h5_file.get(ProductFileKeys.PROBE_PHOTON_COUNTS)
-        if isinstance(h5_position_photon_counts, h5py.Dataset):
-            position_photon_counts_array = h5_position_photon_counts[()]
+        i0: RealArrayType | None = None
+        h5_i0 = h5_file.get(ProductFileKeys.PROBE_PHOTON_COUNTS)
+        if isinstance(h5_i0, h5py.Dataset):
+            i0 = h5_i0[()]
 
         indexes = h5_position_indexes[()]
         xs = h5_position_x[()]
         ys = h5_position_y[()]
         for i, (idx, x_m, y_m) in enumerate(zip(indexes, xs, ys)):
-            photon_count = (
-                None
-                if position_photon_counts_array is None
-                else float(position_photon_counts_array[i])
-            )
-            point = ProbePosition(idx, x_m, y_m, probe_photon_count=photon_count)
+            i0_reading = None if i0 is None else float(i0[i])
+            point = ProbePosition(idx, x_m, y_m, i0=i0_reading)
             point_list.append(point)
 
         losses: list[LossValue] = []
@@ -493,10 +516,10 @@ def load_product(file: Path) -> Product:
 
 def save_product(file: Path, product: Product) -> None:
     """Write a data product to an HDF5 file."""
-    scan_indexes = product.probe_positions.get_indexes()
-    scan_x_m = product.probe_positions.get_coordinates_x_m()
-    scan_y_m = product.probe_positions.get_coordinates_y_m()
-    position_photon_counts = product.probe_positions.get_probe_photon_counts()
+    position_indexes = product.probe_positions.get_indexes()
+    position_x_m = product.probe_positions.get_coordinates_x_m()
+    position_y_m = product.probe_positions.get_coordinates_y_m()
+    i0 = product.probe_positions.get_i0()
 
     with h5py.File(file, 'w') as h5_file:
         metadata = product.metadata
@@ -512,16 +535,20 @@ def save_product(file: Path, product: Product) -> None:
         h5_file.attrs[ProductFileKeys.TILT_ANGLE] = metadata.tilt_angle_deg
         h5_file.attrs[ProductFileKeys.FAR_FIELD] = metadata.far_field
         h5_file.attrs[ProductFileKeys.I0_PHOTONS_PER_COUNT] = metadata.i0_photons_per_count
+        scattering_geometry = metadata.scattering_geometry
+        h5_file.attrs[ProductFileKeys.TWO_THETA] = scattering_geometry.two_theta_deg
+        h5_file.attrs[ProductFileKeys.DETECTOR_GAMMA] = scattering_geometry.detector_gamma_deg
+        h5_file.attrs[ProductFileKeys.INCIDENCE_ANGLE] = scattering_geometry.incidence_angle_deg
         if metadata.polarization is not None:
             h5_file.attrs[ProductFileKeys.POLARIZATION] = metadata.polarization.value
 
-        h5_file.create_dataset(ProductFileKeys.PROBE_POSITION_INDEXES, data=scan_indexes)
-        h5_file.create_dataset(ProductFileKeys.PROBE_POSITION_X, data=scan_x_m)
-        h5_file.create_dataset(ProductFileKeys.PROBE_POSITION_Y, data=scan_y_m)
-        if position_photon_counts is not None:
+        h5_file.create_dataset(ProductFileKeys.PROBE_POSITION_INDEXES, data=position_indexes)
+        h5_file.create_dataset(ProductFileKeys.PROBE_POSITION_X, data=position_x_m)
+        h5_file.create_dataset(ProductFileKeys.PROBE_POSITION_Y, data=position_y_m)
+        if i0 is not None:
             h5_file.create_dataset(
                 ProductFileKeys.PROBE_PHOTON_COUNTS,
-                data=position_photon_counts,
+                data=i0,
             )
 
         probe = product.probes
@@ -757,11 +784,15 @@ class CXIFileKeys(StrEnum):
     EXPOSURE_TIME = 'ptychodus/exposure_time_s'
     MASS_ATTENUATION = 'ptychodus/mass_attenuation_m2_per_kg'
     TOMOGRAPHY_ANGLE = 'ptychodus/tomography_angle_deg'
+    # The APS 4-ID POLAR XMCD sample tilt; not part of the scattering geometry below.
     TILT_ANGLE = 'ptychodus/tilt_angle_deg'
     FOCUS_OBJECT_DISTANCE = 'ptychodus/focus_object_distance_m'
     POLARIZATION = 'ptychodus/polarization'
     FAR_FIELD = 'ptychodus/far_field'
     I0_PHOTONS_PER_COUNT = 'ptychodus/i0_photons_per_count'
+    TWO_THETA = 'ptychodus/two_theta_deg'
+    DETECTOR_GAMMA = 'ptychodus/detector_gamma_deg'
+    INCIDENCE_ANGLE = 'ptychodus/incidence_angle_deg'
     BEAM_CENTER_X = 'ptychodus/beam_center_x_px'
     BEAM_CENTER_Y = 'ptychodus/beam_center_y_px'
 
@@ -923,6 +954,33 @@ def _read_cxi_photon_energy_eV(entry: h5py.Group) -> float | None:  # noqa: N802
             return wavelength_m_to_energy_eV(wavelength_m)
 
     return None
+
+
+def _read_cxi_scattering_geometry(entry: h5py.Group) -> ScatteringGeometry | None:
+    """The scattering geometry the extension group records, or None if it records none."""
+    two_theta_deg = _read_cxi_float(entry, CXIFileKeys.TWO_THETA)
+    detector_gamma_deg = _read_cxi_float(entry, CXIFileKeys.DETECTOR_GAMMA)
+    incidence_angle_deg = _read_cxi_float(entry, CXIFileKeys.INCIDENCE_ANGLE)
+
+    if two_theta_deg is None and detector_gamma_deg is None and incidence_angle_deg is None:
+        return None
+
+    return ScatteringGeometry(
+        two_theta_deg=0.0 if two_theta_deg is None else two_theta_deg,
+        detector_gamma_deg=0.0 if detector_gamma_deg is None else detector_gamma_deg,
+        incidence_angle_deg=90.0 if incidence_angle_deg is None else incidence_angle_deg,
+    )
+
+
+def _scattering_geometry_datasets(
+    geometry: ScatteringGeometry,
+) -> tuple[tuple[CXIFileKeys, float], ...]:
+    """The extension datasets that record *geometry*."""
+    return (
+        (CXIFileKeys.TWO_THETA, geometry.two_theta_deg),
+        (CXIFileKeys.DETECTOR_GAMMA, geometry.detector_gamma_deg),
+        (CXIFileKeys.INCIDENCE_ANGLE, geometry.incidence_angle_deg),
+    )
 
 
 def _read_cxi_basis_vectors(
@@ -1135,6 +1193,7 @@ def _read_cxi_diffraction_contents(
         ),
         sample_name=sample_name or None,
         file_path=file_path,
+        scattering_geometry=_read_cxi_scattering_geometry(entry),
     )
 
     if 'instrument_1/detector_1/data_white' in entry:
@@ -1244,11 +1303,11 @@ def _read_cxi_probe_positions(entry: h5py.Group) -> ProbePositionSequence:
         else:
             logger.warning('Ignoring %d stored position indexes.', stored_indexes.size)
 
-    photon_counts = _read_cxi_array(entry, CXIFileKeys.PROBE_PHOTON_COUNTS)
+    i0 = _read_cxi_array(entry, CXIFileKeys.PROBE_PHOTON_COUNTS)
 
-    if photon_counts is not None and photon_counts.shape != (num_positions,):
-        logger.warning('Ignoring %d stored photon counts.', photon_counts.size)
-        photon_counts = None
+    if i0 is not None and i0.shape != (num_positions,):
+        logger.warning('Ignoring %d stored I0 readings.', i0.size)
+        i0 = None
 
     return ProbePositionSequence(
         [
@@ -1256,7 +1315,7 @@ def _read_cxi_probe_positions(entry: h5py.Group) -> ProbePositionSequence:
                 int(index),
                 float(x_m),
                 float(y_m),
-                None if photon_counts is None else float(photon_counts[number]),
+                None if i0 is None else float(i0[number]),
             )
             for number, (index, x_m, y_m) in enumerate(
                 zip(indexes, translation[:, 0], translation[:, 1])
@@ -1310,6 +1369,12 @@ def _read_extension_pixel_geometry(
     return PixelGeometry(width_m, height_m)
 
 
+def _read_cxi_float_or_zero(group: h5py.Group, key: str) -> float:
+    """:func:`_read_cxi_float`, with zero where the quantity is absent or unusable."""
+    value = _read_cxi_float(group, key)
+    return 0.0 if value is None else value
+
+
 def _read_cxi_product_metadata(entry: h5py.Group, file_path: Path) -> ProductMetadata:
     name = (
         _read_cxi_string(entry, CXIFileKeys.TITLE)
@@ -1328,26 +1393,23 @@ def _read_cxi_product_metadata(entry: h5py.Group, file_path: Path) -> ProductMet
     raw_polarization = _read_cxi_string(entry, CXIFileKeys.POLARIZATION)
     far_field = _read_cxi_array(entry, CXIFileKeys.FAR_FIELD)
 
-    def scalar(key: str) -> float:
-        value = _read_cxi_float(entry, key)
-        return 0.0 if value is None else value
-
     return ProductMetadata(
         name=name,
         comments=_read_cxi_string(entry, CXIFileKeys.EXPERIMENT_DESCRIPTION) or '',
         detector_distance_m=0.0 if detector_distance_m is None else detector_distance_m,
         photon_energy_eV=0.0 if photon_energy_eV is None else photon_energy_eV,
-        probe_photon_count=scalar(CXIFileKeys.PROBE_PHOTON_COUNT),
-        exposure_time_s=scalar(CXIFileKeys.EXPOSURE_TIME),
-        mass_attenuation_m2_per_kg=scalar(CXIFileKeys.MASS_ATTENUATION),
-        tomography_angle_deg=scalar(CXIFileKeys.TOMOGRAPHY_ANGLE),
-        focus_object_distance_m=scalar(CXIFileKeys.FOCUS_OBJECT_DISTANCE),
-        tilt_angle_deg=scalar(CXIFileKeys.TILT_ANGLE),
+        probe_photon_count=_read_cxi_float_or_zero(entry, CXIFileKeys.PROBE_PHOTON_COUNT),
+        exposure_time_s=_read_cxi_float_or_zero(entry, CXIFileKeys.EXPOSURE_TIME),
+        mass_attenuation_m2_per_kg=_read_cxi_float_or_zero(entry, CXIFileKeys.MASS_ATTENUATION),
+        tomography_angle_deg=_read_cxi_float_or_zero(entry, CXIFileKeys.TOMOGRAPHY_ANGLE),
+        focus_object_distance_m=_read_cxi_float_or_zero(entry, CXIFileKeys.FOCUS_OBJECT_DISTANCE),
+        tilt_angle_deg=_read_cxi_float_or_zero(entry, CXIFileKeys.TILT_ANGLE),
         polarization=(
             None if raw_polarization is None else _parse_polarization(raw_polarization, file_path)
         ),
         far_field=True if far_field is None else bool(far_field),
-        i0_photons_per_count=scalar(CXIFileKeys.I0_PHOTONS_PER_COUNT),
+        i0_photons_per_count=_read_cxi_float_or_zero(entry, CXIFileKeys.I0_PHOTONS_PER_COUNT),
+        scattering_geometry=_read_cxi_scattering_geometry(entry) or ScatteringGeometry(),
     )
 
 
@@ -1491,9 +1553,9 @@ def _read_cxi_object(
 
     if center_x_m is None or center_y_m is None:
         # Centering the object on the scan keeps every position on it.
-        scan_geometry = calculate_scan_geometry(positions)
-        center_x_m = 0.0 if scan_geometry is None else scan_geometry.center_x_m
-        center_y_m = 0.0 if scan_geometry is None else scan_geometry.center_y_m
+        positions_geometry = calculate_probe_positions_geometry(positions)
+        center_x_m = 0.0 if positions_geometry is None else positions_geometry.center_x_m
+        center_y_m = 0.0 if positions_geometry is None else positions_geometry.center_y_m
 
     return Object(
         array,
@@ -1659,9 +1721,10 @@ def _write_cxi_diffraction(
             data=basis.T if variant == CXIVariant.CDTOOLS else basis,
         )
         # The outer corner of pixel (0, 0), which the default basis puts at +x and +y of
-        # the beam; the beam center is a pixel-center coordinate.
-        beam_center_x = (width_px - 1) / 2
-        beam_center_y = (height_px - 1) / 2
+        # the beam; the beam center is a pixel-center coordinate, by default the DC pixel
+        # N // 2 that a crop centers the beam on.
+        beam_center_x = width_px // 2
+        beam_center_y = height_px // 2
 
         if metadata.beam_center is not None:
             beam_center_x = metadata.beam_center.x_px
@@ -1700,6 +1763,10 @@ def _write_cxi_diffraction(
 
     for key, value in optional_scalars:
         if value is not None:
+            _replace_cxi_dataset(entry, key, value)
+
+    if metadata.scattering_geometry is not None:
+        for key, value in _scattering_geometry_datasets(metadata.scattering_geometry):
             _replace_cxi_dataset(entry, key, value)
 
     if metadata.polarization is not None:
@@ -1792,10 +1859,10 @@ def _write_cxi_product(
     entry.create_dataset(
         CXIFileKeys.PROBE_POSITION_INDEXES, data=positions.get_indexes().astype(numpy.int64)
     )
-    photon_counts = positions.get_probe_photon_counts()
+    i0 = positions.get_i0()
 
-    if photon_counts is not None:
-        entry.create_dataset(CXIFileKeys.PROBE_PHOTON_COUNTS, data=photon_counts)
+    if i0 is not None:
+        entry.create_dataset(CXIFileKeys.PROBE_PHOTON_COUNTS, data=i0)
 
     if has_patterns:
         entry[CXIFileKeys.DATA_1_TRANSLATION] = h5py.SoftLink(translation_dataset.name)
@@ -1920,6 +1987,7 @@ def _write_cxi_product(
         (CXIFileKeys.FOCUS_OBJECT_DISTANCE, metadata.focus_object_distance_m),
         (CXIFileKeys.FAR_FIELD, metadata.far_field),
         (CXIFileKeys.I0_PHOTONS_PER_COUNT, metadata.i0_photons_per_count),
+        *_scattering_geometry_datasets(metadata.scattering_geometry),
     ):
         _replace_cxi_dataset(entry, key, value)
 

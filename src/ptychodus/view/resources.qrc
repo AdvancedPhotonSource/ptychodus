@@ -1,7 +1,6 @@
 <!DOCTYPE RCC>
 <RCC version="1.0">
     <qresource prefix="icons">
-        <file alias="automate">../webapp/ui/icons/robot.svg</file>
         <file alias="autoscale">../webapp/ui/icons/arrows-left-right-to-line.svg</file>
         <file alias="fluorescence">../webapp/ui/icons/atom.svg</file>
         <file alias="fourier">../webapp/ui/icons/f.svg</file>
@@ -20,8 +19,6 @@
         <file alias="rectangle">../webapp/ui/icons/object-group.svg</file>
         <file alias="ruler">../webapp/ui/icons/ruler.svg</file>
         <file alias="save">../webapp/ui/icons/floppy-disk.svg</file>
-        <file alias="send">../webapp/ui/icons/paper-plane.svg</file>
         <file alias="settings">../webapp/ui/icons/gear.svg</file>
-        <file alias="sparkles">../webapp/ui/icons/wand-magic-sparkles.svg</file>
     </qresource>
 </RCC>

@@ -4,13 +4,13 @@
 LamNI records much of its geometry in the HDF5 itself, so the fallbacks below are often
 unused. Position files come in three header layouts (Orchestra, softGlueZynq raw and
 processed), all handled by one reader that carries a real per-frame index rather than relying
-on array order. The whole scan is one array, so the beam center is taken from the file or
-given on the command line rather than estimated.
+on array order. The beam center is taken from the command line, then the file, and is
+estimated from the patterns only when neither gives one.
 
 Scope and limitations
 ---------------------
 
-- One scan, stock LSQML unless ``--ptychi-options`` names something else.
+- One scan, stock LSQML unless ``--options`` names something else.
 - Output is a ptychodus product HDF5. Feeding it back as ``--probe-file`` on the next
   scan is the intended warm start.
 - No GPU selection or thread-count side effects. Choose a device with
@@ -26,6 +26,7 @@ from __future__ import annotations
 import sys
 
 from ptychodus.api.exit_codes import ExitCode
+from ptychodus.plugins.aps31id_lamni.diffraction_file import LamNIDiffractionFileReader
 from ptychodus.cli._reconstruct_standard import (
     InstrumentProfile,
     run_standard_reconstruction,
@@ -40,11 +41,11 @@ PROFILE = InstrumentProfile(
     diffraction_file_help='Raw LamNI HDF5 file (APS 31-ID-E).',
     position_file_help='LamNI probe-position .dat file (Orchestra or softGlueZynq).',
     fzp_preset_help=(
-        'FresnelZonePlate plugin preset for the model probe. Defaults to the LamNI zone '
-        'plate, the defocus matching the LYNX config. Ignored with --probe-file.'
+        'Zone-plate preset to generate the initial probe from, e.g. "APS 31-ID-E LamNI". Empty '
+        'by default, so the initial probe is generated from the mean pattern. Ignored with '
+        '--probe-file.'
     ),
-    default_fzp_preset='APS 31-ID-E LamNI',
-    default_fzp_defocus_m=800e-6,
+    default_invalid_counts=LamNIDiffractionFileReader.INVALID_COUNTS,
 )
 
 

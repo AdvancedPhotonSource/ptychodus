@@ -12,8 +12,8 @@ that object on every load/reconstruct/save/load round trip, unbounded -- and the
 padding defaults to 1, so it would happen to users who never touched the setting.
 
 Second, FromMemoryObjectBuilder must never condition. It holds an object that is
-already conditioned -- reconstruction output, which ProcessingTaskMonitor
-re-assigns to the output product item on every reconstructor iteration, and
+already conditioned -- a reconstruction, which ProcessingTaskMonitor
+re-assigns to its product item on every reconstructor iteration, and
 products loaded from HDF5/NPZ. Padding there would grow the array once per
 iteration, and generate_layers would collapse a converged multislice result back
 to whatever the item's layer spacing happens to say.
@@ -32,7 +32,7 @@ import pytest
 
 from ptychodus.api.accumulate import DiffractionMoments, compute_diffraction_moments
 from ptychodus.api.assemble import AssembledDiffractionData
-from ptychodus.api.geometry import PixelGeometry
+from ptychodus.api.geometry import GeometryNotDefinedError, PixelGeometry
 from ptychodus.api.object import (
     Object,
     ObjectCenter,
@@ -118,7 +118,7 @@ class _StubObjectGeometryProvider(ObjectGeometryProvider):
         return self._mean_amplitude_transmission
 
     @property
-    def object_plane_propagation_distance_m(self) -> float:
+    def exit_wave_propagation_distance_m(self) -> float:
         return 1.0
 
     @property
@@ -152,6 +152,13 @@ def _make_object(num_layers: int) -> Object:
         center=ObjectCenter(x_m=0.0, y_m=0.0),
         layer_spacing_m=[LAYER_SPACING_M] * (num_layers - 1),
     )
+
+
+class _UnboundObjectGeometryProvider(_StubObjectGeometryProvider):
+    """No diffraction data bound, as for a product opened without its patterns."""
+
+    def get_object_geometry(self) -> ObjectGeometry:
+        raise GeometryNotDefinedError('No diffraction dataset is bound.')
 
 
 class _StubObjectFileReader(ObjectFileReader):
@@ -275,7 +282,7 @@ def test_from_file_conditioning_is_idempotent() -> None:
 
 
 def test_from_memory_builder_ignores_conditioning() -> None:
-    """Guards reconstruction output: the from-memory builder must return its
+    """Guards reconstructions: the from-memory builder must return its
     object verbatim no matter what the conditioning parameters say."""
     settings = _make_settings()
     raw = _make_object(3)
@@ -287,6 +294,18 @@ def test_from_memory_builder_ignores_conditioning() -> None:
 
     assert numpy.array_equal(object_.get_array(), raw.get_array())
     assert list(object_.layer_spacing_m) == list(raw.layer_spacing_m)
+
+
+def test_from_memory_builder_needs_no_diffraction_data() -> None:
+    """A product opened without its patterns keeps the object it was saved with."""
+    raw = _make_object(2)
+    builder = FromMemoryObjectBuilder(_make_settings(), raw)
+
+    object_ = builder.build(_UnboundObjectGeometryProvider(), [])
+
+    assert numpy.array_equal(object_.get_array(), raw.get_array())
+    assert object_.get_pixel_geometry() == raw.get_pixel_geometry()
+    assert object_.get_center() == raw.get_center()
 
 
 def test_an_editable_from_memory_object_is_resliced_but_not_padded() -> None:
@@ -492,7 +511,7 @@ def test_from_file_object_keeps_its_own_transmission() -> None:
 
 
 def test_from_memory_object_keeps_its_own_transmission() -> None:
-    """Reconstruction output flows through this builder once per iteration, so a
+    """A reconstruction flows through this builder once per iteration, so a
     rescale here would compound on every one."""
     settings = _make_settings()
     raw = _make_object(1)

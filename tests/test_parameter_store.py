@@ -8,7 +8,6 @@ from pydantic import BaseModel, Field
 import pytest
 
 from ptychodus.api.reconstruct import (
-    NoOptions,
     ReconstructInput,
     ReconstructOutput,
     Reconstructor,
@@ -19,6 +18,10 @@ from ptychodus.model.processing.parameter_store import (
     OptionsSection,
     ProcessingParameterStore,
 )
+
+
+class _EmptyOptions(BaseModel):
+    """Options declaring no fields, for a reconstructor with nothing to configure."""
 
 
 class ObjectBranch(BaseModel):
@@ -67,14 +70,14 @@ class TestUndeclaredReconstructors:
     ) -> None:
         """An empty section would appear in every saved settings file and mean nothing."""
         store = ProcessingParameterStore(registry)
-        store.register('lib', FakeReconstructor('algo', NoOptions()), [OptionsSection('Algo')])
+        store.register('lib', FakeReconstructor('algo', _EmptyOptions()), [OptionsSection('Algo')])
         assert list(registry) == []
 
     def test_its_options_are_still_served(self, registry: SettingsRegistry) -> None:
         store = ProcessingParameterStore(registry)
-        reconstructor = FakeReconstructor('algo', NoOptions())
+        reconstructor = FakeReconstructor('algo', _EmptyOptions())
         store.register('lib', reconstructor, [OptionsSection('Algo')])
-        assert isinstance(store.get_options('lib', 'algo'), NoOptions)
+        assert isinstance(store.get_options('lib', 'algo'), _EmptyOptions)
 
 
 class TestSingleSection:
@@ -153,12 +156,6 @@ class TestLookup:
         with pytest.raises(KeyError, match='lib_missing'):
             store.get_options('lib', 'missing')
 
-    def test_membership_reports_what_is_registered(self, registry: SettingsRegistry) -> None:
-        store = ProcessingParameterStore(registry)
-        store.register('lib', FakeReconstructor('algo', NoOptions()), [])
-        assert store.is_registered('lib', 'algo')
-        assert not store.is_registered('lib', 'other')
-
 
 class TestOneGroupFromSeveralSections:
     """pty-chi's per-algorithm groups draw keys from four branches of one declaration."""
@@ -216,7 +213,7 @@ def _register(
 class TestKeysAPanelDoesNotShow:
     """A reconstructor that ignores one of a shared group's keys still persists it.
 
-    Two reconstructors of one backend write the same settings section, so what that
+    Two reconstructors of one library write the same settings section, so what that
     section contains cannot depend on which of them was registered first.
     """
 
@@ -252,7 +249,7 @@ class TestKeysAPanelDoesNotShow:
             f.described.ini_key for f in reversed_store.describe('lib', 'frugal')[0].fields
         ]
 
-    def test_the_value_still_reaches_the_backend(self, registry: SettingsRegistry) -> None:
+    def test_the_value_still_reaches_the_library(self, registry: SettingsRegistry) -> None:
         """Hidden from the panel is not withheld from the run."""
         store = _register(ProcessingParameterStore(registry), 'frugal', ignores_slices=True)
         registry['Algo'].parameters()['Slices'].set_value(7)

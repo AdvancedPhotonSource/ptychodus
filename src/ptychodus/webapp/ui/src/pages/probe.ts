@@ -1,7 +1,9 @@
 import { api, type ProductRead, type RenderParams } from '../api.js';
 import { createImagePanel } from '../components/image_panel.js';
+import { createMetricsPanel } from '../components/metrics_panel.js';
 import { createTree, type TreeNode } from '../components/tree.js';
 import { buildPageLayout, infoLabel } from '../layout.js';
+import { findLinked, showLink } from '../routes.js';
 import { fmt, fmtBytes, fmtInt, fmtPercent, ingestRowState, infoText, scale } from '../format.js';
 
 const COLUMNS = [
@@ -15,12 +17,16 @@ const COLUMNS = [
   'Size',
 ];
 
-export async function mountProbe(root: HTMLElement): Promise<void> {
+export async function mountProbe(root: HTMLElement, uuid: string | null): Promise<void> {
   const { page, left, right, setActiveTab } = buildPageLayout('probe');
   root.replaceChildren(page);
 
   const image = createImagePanel();
-  right.replaceChildren(image.el);
+  const metrics = createMetricsPanel('probe');
+  const split = document.createElement('div');
+  split.className = 'with-metrics';
+  split.append(image.el, metrics.el);
+  right.replaceChildren(split);
   image.setEmpty('Select a probe or one of its modes.');
 
   let redraw: ((params: Partial<RenderParams>) => void) | null = null;
@@ -40,6 +46,9 @@ export async function mountProbe(root: HTMLElement): Promise<void> {
     return;
   }
 
+  const found = await findLinked(items, uuid, api.getProduct);
+  items = found.items;
+
   const show = (p: ProductRead, title: string, incoherent: number | null) => {
     const label = p.name ?? p.uuid.slice(0, 8);
     const draw = (params: Partial<RenderParams>): void => {
@@ -53,6 +62,8 @@ export async function mountProbe(root: HTMLElement): Promise<void> {
         .catch((err: Error) => image.setError(err));
     };
     setActiveTab('right');
+    showLink('probe', p.uuid);
+    metrics.show(p, items);
     redraw = draw;
     draw(image.params());
   };
@@ -65,8 +76,8 @@ export async function mountProbe(root: HTMLElement): Promise<void> {
         id: `probe:${p.uuid}`,
         label: p.name ?? p.uuid.slice(0, 8),
         state,
-        // The probe's own row reports its coherence, the root of the summed squared
-        // mode powers; each mode reports its share.
+        // The probe's own row reports its coherence, the purity of its orthogonalized
+        // modes; each mode reports its share.
         cells: [
           fmtPercent(p.probe_coherence),
           p.probe_dtype ?? '—',
@@ -88,6 +99,9 @@ export async function mountProbe(root: HTMLElement): Promise<void> {
     })
   );
   left.appendChild(infoLabel(infoText('Probes', total, items.map((p) => p.probe_nbytes))));
+
+  if (found.linked !== null) tree.activate(`probe:${found.linked.uuid}`);
+  if (found.error !== null) image.setError(found.error);
 }
 
 function errorBlock(err: Error): HTMLElement {

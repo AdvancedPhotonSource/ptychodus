@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 import logging
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ptychodus.api.fluorescence import (
     ElementMap,
@@ -13,8 +13,7 @@ from ptychodus.api.fluorescence import (
     FluorescenceEnhancerInput,
     FluorescenceEnhancerOutput,
 )
-
-from ._options import expect_options
+from ptychodus.api.options import expect_options
 from .deconvolution import DeconvolutionMethod, deconvolve
 from .upscaling import UpscalingMethod, upscale
 
@@ -27,10 +26,12 @@ __all__ = [
 
 
 class TwoStepOptions(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
     upscaling_method: UpscalingMethod = Field(
         UpscalingMethod.LINEAR,
         title='Upscaling Method:',
-        description='How values measured at the scan positions are spread onto the object grid.',
+        description='How values measured at the probe positions are spread onto the object grid.',
     )
     deconvolution_method: DeconvolutionMethod = Field(
         DeconvolutionMethod.RICHARDSON_LUCY,

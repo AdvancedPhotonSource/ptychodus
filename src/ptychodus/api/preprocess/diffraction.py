@@ -12,8 +12,8 @@ The free functions at the end of the module are helpers used *alongside* the
 pipeline rather than steps within it, and they deliberately stay that way.
 `zero_bad_pixels` and `inpaint_bad_pixels` are interchangeable bad-pixel
 repairs that run in raw detector coordinates before the pipeline, and
-`estimate_beam_center` and `estimate_signal_radius` take a whole frame at
-once. A step that repaired or dropped frames would also break the index/pattern 1:1 invariant that
+`estimate_beam_center` and `estimate_signal_radius` take a whole pattern at
+once. A step that repaired or dropped patterns would also break the index/pattern 1:1 invariant that
 `prepare_reconstruct_input` relies on, because
 `DiffractionPrepPipeline.__call__` passes the original indexes through
 unchanged.
@@ -23,11 +23,10 @@ from __future__ import annotations
 from abc import abstractmethod
 from dataclasses import dataclass
 from typing import Annotated, Literal, TypeAlias, TypeVar, cast, overload
+import math
 
 import numpy
 from pydantic import BaseModel, ConfigDict, Field
-from scipy import ndimage
-from skimage.restoration import inpaint_biharmonic
 
 from ..diffraction import (
     BadPixels,
@@ -41,7 +40,8 @@ from ..diffraction import (
     SimpleDiffractionArray,
 )
 from ..geometry import ImageExtent, PixelGeometry
-from ..moments import compute_intensity_moments
+from ..inpaint import BiharmonicInpainter
+from ..moments import compute_intensity_moments, compute_ring_indexes
 from ..typing import AnyArrayType, RealArrayType
 from .noise import RobustStatistics, estimate_filtered_noise_floor, subtract_noise_floor
 
@@ -217,22 +217,33 @@ class PaddingStep(DiffractionPrepStep):
         )
 
 
+def _reflect_about_dc(data: _PrepT, axis: int) -> _PrepT:
+    """Reflect *data* along *axis* about its DC pixel, ``N // 2``.
+
+    Pixel ``i`` goes to ``2 (N // 2) - i``, modulo ``N``: a plain flip on an odd axis,
+    whose DC pixel is its middle one, and a flip followed by a roll of one on an even
+    axis, which keeps the DC pixel and pixel 0 in place.
+    """
+    size = data.shape[axis]
+    return cast(_PrepT, numpy.roll(numpy.flip(data, axis=axis), 2 * (size // 2) - (size - 1), axis))
+
+
 class HorizontalFlipStep(DiffractionPrepStep):
-    """Flip the last axis."""
+    """Reflect the last axis about its DC pixel, ``N // 2``, where the crop puts the beam."""
 
     type: Literal['hflip'] = 'hflip'
 
     def apply(self, data: _PrepT) -> _PrepT:
-        return numpy.flip(data, axis=-1)
+        return _reflect_about_dc(data, -1)
 
 
 class VerticalFlipStep(DiffractionPrepStep):
-    """Flip the second-to-last axis."""
+    """Reflect the second-to-last axis about its DC pixel; see :class:`HorizontalFlipStep`."""
 
     type: Literal['vflip'] = 'vflip'
 
     def apply(self, data: _PrepT) -> _PrepT:
-        return numpy.flip(data, axis=-2)
+        return _reflect_about_dc(data, -2)
 
 
 class TransposeStep(DiffractionPrepStep):
@@ -384,20 +395,22 @@ def inpaint_bad_pixels(
 ) -> DiffractionPattern | DiffractionPatterns:
     """Return `data` with bad-pixel positions filled by biharmonic inpainting.
 
-    Takes a single frame or a stack of them and returns the same shape and dtype
+    Takes a single pattern or a stack of them and returns the same shape and dtype
     it was given, so for a pattern stack this is interchangeable with
     :func:`zero_bad_pixels` -- the two differ in what they put at the bad-pixel
     positions, nothing else.
 
     Only interior holes are inpainted. A bad region that touches the array border
-    -- padding, a detector edge, a gap running off the frame -- is zeroed instead,
+    -- padding, a detector edge, a gap running off the pattern -- is zeroed instead,
     because filling it would extrapolate beyond every measured pixel rather than
     interpolate between them.
 
-    Returns the input unchanged when `bad_pixels` is None or all-False so the
-    (expensive) skimage call is skipped. A stack shares one mask across all its
-    frames, so the biharmonic system is solved once for the whole stack rather
-    than once per frame; the result is identical either way.
+    Returns the input unchanged when `bad_pixels` is None or all-False. Otherwise
+    the result is a new array, from a :class:`~ptychodus.api.inpaint.BiharmonicInpainter`
+    built for this one call; one built once serves many calls under the same mask. A
+    stack shares the mask across all its patterns, so the biharmonic system is solved
+    once for the whole stack rather than once per pattern; the result is identical
+    either way.
 
     Integer values are rounded rather than truncated, which would bias every
     filled pixel low.
@@ -405,41 +418,7 @@ def inpaint_bad_pixels(
     if bad_pixels is None or not numpy.any(bad_pixels):
         return data
 
-    if data.ndim not in (2, 3):
-        raise ValueError('Diffraction data must be 2- or 3-dimensional ndarray.')
-
-    labels, _ = ndimage.label(bad_pixels)
-    border_labels = numpy.unique(
-        numpy.concatenate((labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]))
-    )
-    edge_pixels = numpy.isin(labels, border_labels[border_labels != 0])
-    interior_pixels = numpy.logical_and(bad_pixels, numpy.logical_not(edge_pixels))
-
-    if not numpy.any(interior_pixels):
-        filled = data.astype(numpy.float64)
-    elif data.ndim == 2:
-        filled = inpaint_biharmonic(data.astype(numpy.float64), interior_pixels)
-    else:
-        stacked = inpaint_biharmonic(
-            numpy.moveaxis(data, 0, -1).astype(numpy.float64),
-            interior_pixels,
-            channel_axis=-1,
-        )
-        filled = numpy.moveaxis(stacked, -1, 0)
-
-    filled[..., edge_pixels] = 0.0
-
-    dtype = data.dtype
-
-    if numpy.issubdtype(dtype, numpy.integer):
-        # Fills are already confined to the range of each frame's good pixels, so
-        # they are representable; the clip costs one pass and keeps the cast from
-        # wrapping silently if that ever stops being true.
-        # issubdtype does not narrow the pattern dtype union for the checker.
-        iinfo = numpy.iinfo(cast(numpy.dtype[numpy.integer], dtype))
-        filled = numpy.clip(numpy.rint(filled), iinfo.min, iinfo.max)
-
-    return filled.astype(dtype)
+    return BiharmonicInpainter(bad_pixels)(data)
 
 
 def estimate_beam_center(
@@ -477,10 +456,10 @@ def estimate_beam_center(
     if not coarse.total > 0.0:
         return geometric_center
 
-    midpoint_y = (height - 1) / 2.0
-    midpoint_x = (width - 1) / 2.0
-    coarse_center_y = midpoint_y + float(coarse.centroid_y_px)
-    coarse_center_x = midpoint_x + float(coarse.centroid_x_px)
+    origin_y = height // 2
+    origin_x = width // 2
+    coarse_center_y = origin_y + float(coarse.centroid_y_px)
+    coarse_center_x = origin_x + float(coarse.centroid_x_px)
 
     # Pass 2: re-centroid inside a square window around the pass-1 estimate.
     half_window_size = min(height, width) // 4
@@ -492,15 +471,17 @@ def estimate_beam_center(
     refined = compute_intensity_moments(centroid_weights * in_central_window, bad_pixels=bad_pixels)
 
     if refined.total > 0.0:
-        refined_center_y = midpoint_y + float(refined.centroid_y_px)
-        refined_center_x = midpoint_x + float(refined.centroid_x_px)
+        refined_center_y = origin_y + float(refined.centroid_y_px)
+        refined_center_x = origin_x + float(refined.centroid_x_px)
     else:
         refined_center_y = coarse_center_y
         refined_center_x = coarse_center_x
 
+    # Half up rather than to even, so a beam centered between two pixels lands on the
+    # upper one, the DC pixel of a crop centered on it.
     return BeamCenter(
-        x_px=int(round(refined_center_x)),
-        y_px=int(round(refined_center_y)),
+        x_px=math.floor(refined_center_x + 0.5),
+        y_px=math.floor(refined_center_y + 0.5),
     )
 
 
@@ -572,7 +553,7 @@ def estimate_signal_radius(
 
     pixel_y = numpy.arange(height).reshape(-1, 1) - beam_center.y_px
     pixel_x = numpy.arange(width).reshape(1, -1) - beam_center.x_px
-    ring_index = numpy.hypot(pixel_x, pixel_y).astype(numpy.intp)[good_pixels]
+    ring_index = compute_ring_indexes(numpy.hypot(pixel_x, pixel_y)[good_pixels], 1.0)
 
     num_rings = int(ring_index.max()) + 1 if ring_index.size > 0 else 0
     ring_sums = numpy.bincount(ring_index, weights=good_values, minlength=num_rings)

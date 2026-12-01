@@ -54,7 +54,7 @@ from ptychodus.api.simulate.object import (
     generate_stxm_dpc_object,
     generate_uniform_object,
     compute_stxm_dpc_signals,
-    interpolate_scan_values,
+    interpolate_position_values,
     STXMDPCSignals,
 )
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
@@ -62,6 +62,7 @@ from ptychodus.api.accumulate import compute_diffraction_moments, estimate_incid
 from ptychodus.api.assemble import (
     AssembledDiffractionData,
 )
+from ptychodus.api.constants import PI, TWO_PI
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +134,7 @@ def _make_assembled_data(
     pixel_width_m: float = 75e-6,
     pixel_height_m: float = 75e-6,
 ) -> AssembledDiffractionData:
-    """Build AssembledDiffractionData so each pattern's total count equals the given value."""
+    """Build AssembledDiffractionData so each pattern's detector sum equals the given value."""
     num_patterns = len(pattern_counts)
     indexes = numpy.arange(num_patterns, dtype=int)
     patterns = numpy.zeros((num_patterns, height_px, width_px), dtype=numpy.int32)
@@ -206,6 +207,25 @@ class TestGrfOutputShapeAndDtype:
             _rng(), _make_geometry(), correlation_length_px=8.0
         )
         assert not numpy.any(numpy.isinf(obj.get_array()))
+
+
+class TestGrfScale:
+    @pytest.mark.parametrize(('size_px', 'rel'), [(64, 0.15), (512, 0.02)])
+    def test_parts_have_unit_variance_whatever_the_canvas_size(
+        self, size_px: int, rel: float
+    ) -> None:
+        """Each bound is about four standard errors of one seed's sample deviation.
+
+        Over N pixels correlated by the unit-mean spectrum P, that standard error is
+        sqrt(mean(P**2) / (2 N)): 0.039 at 64 px and 0.0049 at 512 px for a 2 px correlation
+        length, matching the spread over hundreds of seeds.
+        """
+        obj = generate_gaussian_random_field_object(
+            _rng(), _make_geometry(size_px, size_px), correlation_length_px=2.0
+        )
+        array = obj.get_array()
+        assert numpy.std(array.real) == pytest.approx(1.0, rel=rel)
+        assert numpy.std(array.imag) == pytest.approx(1.0, rel=rel)
 
 
 class TestGrfReproducibility:
@@ -345,7 +365,7 @@ class TestGrfSpatialProperties:
 
         # Characteristic frequency: the Gaussian envelope peaks around
         # k/(2π) where k·correlation_length_px ~ 1, i.e. f ~ 1/(2π·L)
-        f_char = 1.0 / (2 * numpy.pi * correlation_length_px)
+        f_char = 1.0 / (TWO_PI * correlation_length_px)
         band_mask = (R >= f_char / 4) & (R <= 4 * f_char)
         power_in_band = power[band_mask].sum()
         total_power = power.sum()
@@ -590,7 +610,7 @@ class TestSimplexCoordinateMappings:
         vertex_i = numpy.zeros((height, width), dtype=int)
         vertex_j = numpy.zeros((height, width), dtype=int)
         rng = _rng()
-        angle = 2 * numpy.pi * rng.uniform(size=(height, width))
+        angle = TWO_PI * rng.uniform(size=(height, width))
         grad_x = numpy.cos(angle)
         grad_y = numpy.sin(angle)
         # Place a vertex exactly at pixel (0, 0); all other pixels have nonzero displacement
@@ -634,10 +654,10 @@ def test_autocorrelation_length_increases_with_grid_scale() -> None:
 
 
 def _make_stxm_signals(counts: list[int]) -> STXMDPCSignals:
-    """Signals carrying `counts` as totals, one per scan index, with no phase contrast."""
+    """Signals carrying `counts` as detector sums, one per scan index, with no phase contrast."""
     return STXMDPCSignals(
         indexes=numpy.arange(len(counts)),
-        total_counts=numpy.asarray(counts, dtype=float),
+        detector_sums=numpy.asarray(counts, dtype=float),
         center_of_mass_x_px=numpy.zeros(len(counts)),
         center_of_mass_y_px=numpy.zeros(len(counts)),
     )
@@ -646,13 +666,13 @@ def _make_stxm_signals(counts: list[int]) -> STXMDPCSignals:
 def _stxm_map(
     geometry: ObjectGeometry, data: AssembledDiffractionData, positions: list[ProbePosition]
 ) -> tuple[numpy.ndarray, numpy.ndarray]:
-    """Each position's total counts mapped linearly onto the grid, with the hull."""
-    totals = dict(zip(data.get_indexes().tolist(), data.get_total_counts().tolist()))
-    kept = [position for position in positions if position.index in totals]
-    grids, supported = interpolate_scan_values(
+    """Each position's detector sum mapped linearly onto the grid, with the hull."""
+    detector_sums = dict(zip(data.get_indexes().tolist(), data.get_detector_sums().tolist()))
+    kept = [position for position in positions if position.index in detector_sums]
+    grids, supported = interpolate_position_values(
         geometry,
         ProbePositionSequence(kept),
-        numpy.array([totals[position.index] for position in kept]),
+        numpy.array([detector_sums[position.index] for position in kept]),
     )
     return grids[0], supported
 
@@ -732,7 +752,7 @@ class TestStxmDpcObject:
         assert numpy.mean(intensity[scanned]) == pytest.approx(1.0, rel=1e-9)
 
     def test_border_takes_the_nearest_measured_value(self) -> None:
-        """Outside the scan every pixel takes the count of the scan position nearest it,
+        """Outside the scan every pixel takes the count of the probe position nearest it,
         so the border continues the measurement instead of stepping to a level nothing
         observed -- zero, the old fill, being a fully opaque wall."""
         geometry = _make_geometry(64, 64)
@@ -925,6 +945,23 @@ class TestPaganinObject:
                 delta_over_beta=100.0,
             )
 
+    def test_filter_carries_no_edge_across_to_the_opposite_one(self) -> None:
+        """A ramp stays monotonic: a periodic filter would pull each edge toward the other."""
+        geometry = _make_geometry(64, 64)
+        positions = _make_probe_positions_grid(geometry, (5, 5), margin_frac=0.0)
+        counts = [1000 + 1000 * (index % 5) for index in range(len(positions))]
+        obj = generate_paganin_object(
+            geometry,
+            compute_stxm_dpc_signals(_make_assembled_data(counts)),
+            positions,
+            photon_wavelength_m=1.0e-10,
+            propagation_distance_m=1.0e-6,
+            delta_over_beta=500.0,
+        )
+        amplitude = numpy.abs(obj.get_array()[0, geometry.height_px // 2])
+        assert numpy.all(numpy.diff(amplitude) >= 0.0)
+        assert amplitude[-1] - amplitude[0] > 0.04
+
     def test_low_pass_behavior(self) -> None:
         """Paganin filter should suppress high frequencies relative to raw STXM."""
         geometry, data, positions = _paganin_common_inputs()
@@ -1009,71 +1046,73 @@ def _default_star_kwargs(
     outer_radius_fraction: float = 0.9,
     spoke_amplitude: float = 0.0,
     background_amplitude: float = 1.0,
-    spoke_phase_tr: float = 0.0,
-    background_phase_tr: float = 0.0,
+    spoke_phase_rad: float = 0.0,
+    background_phase_rad: float = 0.0,
 ) -> dict:
     return dict(
         num_spokes=num_spokes,
         outer_radius_fraction=outer_radius_fraction,
         spoke_amplitude=spoke_amplitude,
         background_amplitude=background_amplitude,
-        spoke_phase_tr=spoke_phase_tr,
-        background_phase_tr=background_phase_tr,
+        spoke_phase_rad=spoke_phase_rad,
+        background_phase_rad=background_phase_rad,
     )
 
 
 class TestSiemensStarOutputShapeAndDtype:
     def test_square_shape(self) -> None:
-        obj = generate_siemens_star_object(_make_geometry(64, 64), **_default_star_kwargs())
+        obj = generate_siemens_star_object(_rng(), _make_geometry(64, 64), **_default_star_kwargs())
         assert obj.get_array().shape == (1, 64, 64)
 
     def test_rectangular_wide_shape(self) -> None:
-        obj = generate_siemens_star_object(_make_geometry(80, 40), **_default_star_kwargs())
+        obj = generate_siemens_star_object(_rng(), _make_geometry(80, 40), **_default_star_kwargs())
         assert obj.get_array().shape == (1, 40, 80)
 
     def test_rectangular_tall_shape(self) -> None:
-        obj = generate_siemens_star_object(_make_geometry(40, 80), **_default_star_kwargs())
+        obj = generate_siemens_star_object(_rng(), _make_geometry(40, 80), **_default_star_kwargs())
         assert obj.get_array().shape == (1, 80, 40)
 
     def test_dtype_is_complex(self) -> None:
-        obj = generate_siemens_star_object(_make_geometry(), **_default_star_kwargs())
+        obj = generate_siemens_star_object(_rng(), _make_geometry(), **_default_star_kwargs())
         assert numpy.issubdtype(obj.get_array().dtype, numpy.complexfloating)
 
     def test_no_nans(self) -> None:
-        obj = generate_siemens_star_object(_make_geometry(), **_default_star_kwargs())
+        obj = generate_siemens_star_object(_rng(), _make_geometry(), **_default_star_kwargs())
         assert not numpy.any(numpy.isnan(obj.get_array()))
 
     def test_no_infs(self) -> None:
-        obj = generate_siemens_star_object(_make_geometry(), **_default_star_kwargs())
+        obj = generate_siemens_star_object(_rng(), _make_geometry(), **_default_star_kwargs())
         assert not numpy.any(numpy.isinf(obj.get_array()))
 
 
 class TestSiemensStarDeterminism:
-    def test_identical_calls_are_bit_identical(self) -> None:
-        """No RNG dependency: two calls with the same args produce the same array."""
+    def test_same_seed_reproduces_and_different_seeds_differ(self) -> None:
         geom = _make_geometry(128, 128)
-        arr1 = generate_siemens_star_object(geom, **_default_star_kwargs()).get_array()
-        arr2 = generate_siemens_star_object(geom, **_default_star_kwargs()).get_array()
+        kwargs = _default_star_kwargs()
+        arr1 = generate_siemens_star_object(_rng(1), geom, **kwargs).get_array()
+        arr2 = generate_siemens_star_object(_rng(1), geom, **kwargs).get_array()
+        arr3 = generate_siemens_star_object(_rng(2), geom, **kwargs).get_array()
         numpy.testing.assert_array_equal(arr1, arr2)
+        assert not numpy.array_equal(arr1, arr3)
 
 
 class TestSiemensStarGeometryMetadata:
     def test_pixel_geometry_preserved(self) -> None:
         geom = _make_geometry(pixel_width_m=2e-9, pixel_height_m=3e-9)
-        obj = generate_siemens_star_object(geom, **_default_star_kwargs())
+        obj = generate_siemens_star_object(_rng(), geom, **_default_star_kwargs())
         pg = obj.get_pixel_geometry()
         assert pg.width_m == pytest.approx(2e-9)
         assert pg.height_m == pytest.approx(3e-9)
 
     def test_center_preserved(self) -> None:
         geom = _make_geometry(center_x_m=1e-6, center_y_m=-2e-6)
-        obj = generate_siemens_star_object(geom, **_default_star_kwargs())
+        obj = generate_siemens_star_object(_rng(), geom, **_default_star_kwargs())
         center = obj.get_center()
         assert center.x_m == pytest.approx(1e-6)
         assert center.y_m == pytest.approx(-2e-6)
 
     def test_single_layer(self) -> None:
-        obj = generate_siemens_star_object(_make_geometry(), **_default_star_kwargs())
+        obj = generate_siemens_star_object(_rng(), _make_geometry(), **_default_star_kwargs())
         assert obj.get_array().shape[0] == 1
 
 
@@ -1085,7 +1124,7 @@ class TestSiemensStarContrast:
     def test_corners_are_background_amplitude(self) -> None:
         """Corner pixels lie outside the outer disk and take the background value."""
         obj = generate_siemens_star_object(
-            _make_geometry(128, 128), **_default_star_kwargs(outer_radius_fraction=0.5)
+            _rng(), _make_geometry(128, 128), **_default_star_kwargs(outer_radius_fraction=0.5)
         )
         array = obj.get_array()[0]
         amplitude = numpy.abs(array)
@@ -1100,16 +1139,17 @@ class TestSiemensStarContrast:
         # a spoke because floor(angle*4/π) % 2 == 0. The angular center of wedge 0
         # is π/8 = 22.5°. Sample a pixel at radius 20 along that direction.
         obj = generate_siemens_star_object(
+            _rng(),
             _make_geometry(128, 128),
             **_default_star_kwargs(num_spokes=4, outer_radius_fraction=0.9),
         )
         amplitude = numpy.abs(obj.get_array()[0])
         # spoke wedge center: angle = π/8 (below-right at 22.5° in row/col coords)
-        row_spoke = int(round(64 + 20 * numpy.sin(numpy.pi / 8)))
-        col_spoke = int(round(64 + 20 * numpy.cos(numpy.pi / 8)))
+        row_spoke = int(round(64 + 20 * numpy.sin(PI / 8)))
+        col_spoke = int(round(64 + 20 * numpy.cos(PI / 8)))
         # background wedge center: angle = 3π/8 (further below-right, in wedge 1)
-        row_bg = int(round(64 + 20 * numpy.sin(3 * numpy.pi / 8)))
-        col_bg = int(round(64 + 20 * numpy.cos(3 * numpy.pi / 8)))
+        row_bg = int(round(64 + 20 * numpy.sin(3 * PI / 8)))
+        col_bg = int(round(64 + 20 * numpy.cos(3 * PI / 8)))
         assert amplitude[row_spoke, col_spoke] == pytest.approx(0.0, abs=1e-9)
         assert amplitude[row_bg, col_bg] == pytest.approx(1.0, abs=1e-9)
 
@@ -1117,13 +1157,14 @@ class TestSiemensStarContrast:
         """Traversing a mid-radius circle yields ``2 * num_spokes`` boundary crossings."""
         num_spokes = 8
         obj = generate_siemens_star_object(
+            _rng(),
             _make_geometry(256, 256),
             **_default_star_kwargs(num_spokes=num_spokes, outer_radius_fraction=0.9),
         )
         amplitude = numpy.abs(obj.get_array()[0])
         # Sample a circular path at radius 60 (well inside the disk of radius 115.2)
         num_samples = 4096
-        angles = numpy.linspace(0.0, 2.0 * numpy.pi, num_samples, endpoint=False)
+        angles = numpy.linspace(0.0, TWO_PI, num_samples, endpoint=False)
         rows = numpy.round(128 + 60 * numpy.sin(angles)).astype(int)
         cols = numpy.round(128 + 60 * numpy.cos(angles)).astype(int)
         # Binary classification (threshold at 0.5) treats each anti-aliased edge
@@ -1134,30 +1175,41 @@ class TestSiemensStarContrast:
         transitions = int(numpy.sum(numpy.diff(is_background.astype(int)) != 0))
         assert transitions == 2 * num_spokes
 
-    def test_phase_only_mode_has_unit_amplitude(self) -> None:
-        """With both amplitudes = 1, |array| = 1 everywhere (only the phase channel differs)."""
+    def test_pixels_are_complex_means_of_the_two_values(self) -> None:
+        """Every pixel lies on the chord between the two transmissions, unit modulus off edges."""
+        spoke = numpy.exp(0.5j * PI)
         obj = generate_siemens_star_object(
+            _rng(),
             _make_geometry(64, 64),
             **_default_star_kwargs(
                 spoke_amplitude=1.0,
                 background_amplitude=1.0,
-                spoke_phase_tr=0.25,
-                background_phase_tr=0.0,
+                spoke_phase_rad=0.5 * PI,
+                background_phase_rad=0.0,
                 outer_radius_fraction=0.9,
             ),
         )
-        amplitude = numpy.abs(obj.get_array()[0])
-        numpy.testing.assert_allclose(amplitude, 1.0, atol=1e-12)
+        array = obj.get_array()[0]
+        weight = (array - 1.0) / (spoke - 1.0)
+
+        numpy.testing.assert_allclose(weight.imag, 0.0, atol=1e-12)
+        assert weight.real.min() >= -1e-12
+        assert weight.real.max() <= 1.0 + 1e-12
+        is_pure = (weight.real < 1e-12) | (weight.real > 1.0 - 1e-12)
+        numpy.testing.assert_allclose(numpy.abs(array[is_pure]), 1.0, atol=1e-12)
+        # A phase step averaged as a transmission dims its edge pixels.
+        assert numpy.abs(array).min() < 0.99
 
     def test_phase_only_mode_has_nonzero_phase_variation(self) -> None:
         """Phase-only mode still produces the star pattern in the phase channel."""
         obj = generate_siemens_star_object(
+            _rng(),
             _make_geometry(64, 64),
             **_default_star_kwargs(
                 spoke_amplitude=1.0,
                 background_amplitude=1.0,
-                spoke_phase_tr=0.25,
-                background_phase_tr=0.0,
+                spoke_phase_rad=0.5 * PI,
+                background_phase_rad=0.0,
                 outer_radius_fraction=0.9,
             ),
         )
@@ -1168,19 +1220,74 @@ class TestSiemensStarContrast:
 class TestSiemensStarValidation:
     def test_rejects_single_spoke(self) -> None:
         with pytest.raises(ValueError, match='num_spokes'):
-            generate_siemens_star_object(_make_geometry(), **_default_star_kwargs(num_spokes=1))
+            generate_siemens_star_object(
+                _rng(), _make_geometry(), **_default_star_kwargs(num_spokes=1)
+            )
 
     def test_rejects_zero_radius_fraction(self) -> None:
         with pytest.raises(ValueError, match='outer_radius_fraction'):
             generate_siemens_star_object(
-                _make_geometry(), **_default_star_kwargs(outer_radius_fraction=0.0)
+                _rng(), _make_geometry(), **_default_star_kwargs(outer_radius_fraction=0.0)
             )
 
     def test_rejects_negative_radius_fraction(self) -> None:
         with pytest.raises(ValueError, match='outer_radius_fraction'):
             generate_siemens_star_object(
-                _make_geometry(), **_default_star_kwargs(outer_radius_fraction=-0.5)
+                _rng(), _make_geometry(), **_default_star_kwargs(outer_radius_fraction=-0.5)
             )
+
+    def test_rejects_zero_subsamples(self) -> None:
+        with pytest.raises(ValueError, match='num_subsamples_per_axis'):
+            generate_siemens_star_object(
+                _rng(), _make_geometry(), num_subsamples_per_axis=0, **_default_star_kwargs()
+            )
+
+
+def _star_spoke_fraction(array: numpy.ndarray) -> float:
+    # spoke amplitude 0 and background 1 with zero phase: 1 - mean is the spoke area
+    return float(1.0 - array.real.mean())
+
+
+class TestSiemensStarAntialiasing:
+    """Each pixel is an unbiased estimate of the box-filtered star, in physical space."""
+
+    def test_spoke_area_is_unbiased(self) -> None:
+        width_px = height_px = 96
+        fraction = 0.8
+        radius_px = fraction * width_px / 2.0
+        expected = 0.5 * PI * radius_px**2 / (width_px * height_px)
+        estimates = [
+            _star_spoke_fraction(
+                generate_siemens_star_object(
+                    _rng(seed),
+                    _make_geometry(width_px, height_px),
+                    **_default_star_kwargs(num_spokes=16, outer_radius_fraction=fraction),
+                ).get_array()[0]
+            )
+            for seed in range(20)
+        ]
+        standard_error = numpy.std(estimates, ddof=1) / numpy.sqrt(len(estimates))
+
+        assert abs(numpy.mean(estimates) - expected) < 4.0 * standard_error + 1e-4
+
+    def test_non_square_pixels_give_a_circular_star(self) -> None:
+        kwargs = _default_star_kwargs(num_spokes=16, outer_radius_fraction=0.8)
+        square = generate_siemens_star_object(
+            _rng(3), _make_geometry(64, 64), **kwargs
+        ).get_array()[0]
+        tall = generate_siemens_star_object(
+            _rng(3), _make_geometry(64, 32, pixel_width_m=1e-9, pixel_height_m=2e-9), **kwargs
+        ).get_array()[0]
+
+        # The two grids sample one star, and their spoke fractions differ by 1.2e-4.
+        assert _star_spoke_fraction(tall) == pytest.approx(_star_spoke_fraction(square), abs=5e-4)
+        # The disk spans half as many rows as columns when rows are twice as tall.
+        rows = numpy.flatnonzero((tall.real < 0.999).any(axis=1))
+        columns = numpy.flatnonzero((tall.real < 0.999).any(axis=0))
+        # Extents are whole pixels, so half an odd count is a pixel off either way.
+        assert (rows[-1] - rows[0] + 1) == pytest.approx(
+            0.5 * (columns[-1] - columns[0] + 1), abs=1
+        )
 
 
 class TestGenerateUniformObject:
@@ -1211,8 +1318,8 @@ class TestGenerateUniformObject:
             geometry,
             amplitude_mean=1.0,
             amplitude_deviation=0.0,
-            phase_mean_tr=0.0,
-            phase_deviation_tr=0.0,
+            phase_mean_rad=0.0,
+            phase_deviation_rad=0.0,
             blur_deviation_px=0.0,
         )
 
@@ -1236,34 +1343,34 @@ class TestGenerateUniformObject:
 
 
 class TestRandomObjectPhaseMean:
-    """``phase_mean_tr`` was accepted and ignored until it was wired up.
+    """``phase_mean_rad`` was accepted and ignored until it was wired up.
 
     Every caller in the tree passed 0.0, so the omission was invisible; these pin the
-    behavior so it stays wired, and pin the units the ``_tr`` suffix claims.
+    behavior so it stays wired, and pin the units the ``_rad`` suffix claims.
     """
 
     @staticmethod
-    def _generate(phase_mean_tr: float, seed: int = 11) -> numpy.ndarray:
+    def _generate(phase_mean_rad: float, seed: int = 11) -> numpy.ndarray:
         return generate_random_object(
             _rng(seed),
             _make_geometry(width_px=24, height_px=16),
             amplitude_mean=1.0,
             amplitude_deviation=0.1,
-            phase_mean_tr=phase_mean_tr,
-            phase_deviation_tr=0.05,
+            phase_mean_rad=phase_mean_rad,
+            phase_deviation_rad=0.3,
             blur_deviation_px=0.0,
         ).get_array()
 
     def test_a_nonzero_mean_shifts_the_phase(self) -> None:
-        assert not numpy.allclose(self._generate(0.25), self._generate(0.0))
+        assert not numpy.allclose(self._generate(0.5 * PI), self._generate(0.0))
 
-    def test_the_shift_is_exactly_the_requested_number_of_turns(self) -> None:
-        """The array is amplitude * exp(2*pi*j * phase), so a mean of 0.25 is a quarter turn."""
-        ratio = self._generate(0.25) / self._generate(0.0)
-        assert numpy.allclose(ratio, numpy.exp(2.0j * numpy.pi * 0.25))
+    def test_the_shift_is_exactly_the_requested_number_of_radians(self) -> None:
+        """The array is amplitude * exp(1j * phase), so a mean of pi/2 is a quarter cycle."""
+        ratio = self._generate(0.5 * PI) / self._generate(0.0)
+        assert numpy.allclose(ratio, 1j)
 
-    def test_a_full_turn_is_indistinguishable_from_none(self) -> None:
-        assert numpy.allclose(self._generate(1.0), self._generate(0.0))
+    def test_a_full_cycle_is_indistinguishable_from_none(self) -> None:
+        assert numpy.allclose(self._generate(TWO_PI), self._generate(0.0))
 
     def test_the_phase_mean_leaves_the_amplitude_alone(self) -> None:
-        assert numpy.allclose(numpy.abs(self._generate(0.3)), numpy.abs(self._generate(0.0)))
+        assert numpy.allclose(numpy.abs(self._generate(2.0)), numpy.abs(self._generate(0.0)))

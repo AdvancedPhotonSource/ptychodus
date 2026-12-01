@@ -28,6 +28,7 @@ from ptychodus.api.object import Object, ObjectCenter
 from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import LossValue, Product, ProductMetadata
+from ptychodus.api.scattering.geometry import ScatteringGeometry
 from ptychodus.api.assemble import AssembledDiffractionData
 
 
@@ -64,7 +65,7 @@ def _make_product(
     with_opr: bool = False,
     with_layer_spacing: bool = False,
     with_losses: bool = False,
-    with_position_photon_counts: bool = False,
+    with_i0: bool = False,
     object_center: ObjectCenter | None = None,
     metadata: ProductMetadata | None = None,
 ) -> Product:
@@ -88,7 +89,7 @@ def _make_product(
                 i,
                 i * 1e-6,
                 i * 2e-6,
-                probe_photon_count=(100.0 + i if with_position_photon_counts else None),
+                i0=(100.0 + i if with_i0 else None),
             )
             for i in range(num_positions)
         ]
@@ -145,27 +146,29 @@ class TestStandardFileLayout:
     def test_product_filename(self) -> None:
         assert StandardFileLayout.PRODUCT == 'product.h5'
 
-    def test_settings_filename(self) -> None:
-        assert StandardFileLayout.SETTINGS == 'settings.ini'
-
     def test_fluorescence_filename(self) -> None:
         assert StandardFileLayout.FLUORESCENCE == 'fluorescence.h5'
 
     def test_model_basename(self) -> None:
         assert StandardFileLayout.MODEL_BASENAME == 'model'
 
-    def test_ptychi_options_filename(self) -> None:
-        assert StandardFileLayout.PTYCHI_OPTIONS == 'ptychi_options.yaml'
-
-    def test_log_filename(self) -> None:
-        assert StandardFileLayout.LOG == 'ptychodus.log'
+    def test_per_action_filenames(self) -> None:
+        assert StandardFileLayout.RECONSTRUCT_OPTIONS == 'reconstruct_options.yaml'
+        assert StandardFileLayout.RECONSTRUCT_LOG == 'reconstruct.log'
+        assert StandardFileLayout.TRAIN_OPTIONS == 'train_options.yaml'
+        assert StandardFileLayout.TRAIN_LOG == 'train.log'
+        assert StandardFileLayout.ENHANCE_XRF_OPTIONS == 'enhance_xrf_options.yaml'
+        assert StandardFileLayout.ENHANCE_XRF_LOG == 'enhance_xrf.log'
 
     def test_path_builds_under_directory(self) -> None:
         assert StandardFileLayout.PRODUCT.path(Path('/x')) == Path('/x/product.h5')
         assert StandardFileLayout.FLUORESCENCE.path(Path('/x')) == Path('/x/fluorescence.h5')
-        assert StandardFileLayout.SETTINGS.path(Path('/x')) == Path('/x/settings.ini')
-        assert StandardFileLayout.PTYCHI_OPTIONS.path(Path('/x')) == Path('/x/ptychi_options.yaml')
-        assert StandardFileLayout.LOG.path(Path('/x')) == Path('/x/ptychodus.log')
+        assert StandardFileLayout.RECONSTRUCT_LOG.path(Path('/x')) == Path('/x/reconstruct.log')
+
+    def test_rank_path_suffixes_all_but_the_main_process(self) -> None:
+        log = StandardFileLayout.TRAIN_LOG
+        assert log.rank_path(Path('/x'), 0) == Path('/x/train.log')
+        assert log.rank_path(Path('/x'), 3) == Path('/x/train.rank03.log')
 
     def test_checkpoint_path_inserts_zero_padded_epoch(self) -> None:
         assert StandardFileLayout.PRODUCT.checkpoint_path(Path('/x'), 42) == Path(
@@ -252,8 +255,8 @@ class TestDiffractionRoundTrip:
         assert mapped.nbytes == in_memory.nbytes
 
     def test_mmap_spans_multiple_staging_chunks(self, tmp_path: Path) -> None:
-        chunk_frames = 8
-        num_patterns = 3 * chunk_frames + 7
+        chunk_patterns = 8
+        num_patterns = 3 * chunk_patterns + 7
         indexes = numpy.arange(num_patterns, dtype=numpy.int32)
         patterns = numpy.arange(num_patterns * 2 * 2, dtype=numpy.uint16).reshape(
             num_patterns, 2, 2
@@ -268,7 +271,7 @@ class TestDiffractionRoundTrip:
         save_diffraction_data(file, original)
 
         mapped = load_diffraction_data(
-            file, mmap_file=tmp_path / 'mmap.bin', mmap_chunk_frames=chunk_frames
+            file, mmap_file=tmp_path / 'mmap.bin', mmap_chunk_patterns=chunk_patterns
         )
 
         numpy.testing.assert_array_equal(mapped._patterns, patterns)
@@ -293,7 +296,7 @@ class TestDiffractionRoundTrip:
 
         numpy.testing.assert_array_equal(loaded._indexes, numpy.arange(6))
 
-    def test_a_legacy_probe_photon_counts_dataset_is_left_unread(self, tmp_path: Path) -> None:
+    def test_a_legacy_i0_dataset_is_left_unread(self, tmp_path: Path) -> None:
         """I0 lives with the probe positions; an older file's pattern-side copy loads unread."""
         original = _make_diffraction_data(num_patterns=3)
         file = tmp_path / 'diff.h5'
@@ -481,7 +484,7 @@ class TestProductRoundTrip:
             assert load.x_m == pytest.approx(orig.x_m)
             assert load.y_m == pytest.approx(orig.y_m)
 
-    def test_product_probe_photon_counts_absent_when_unmeasured(self, tmp_path: Path) -> None:
+    def test_product_i0_absent_when_unrecorded(self, tmp_path: Path) -> None:
         original = _make_product(num_positions=3)
         file = tmp_path / 'product.h5'
         save_product(file, original)
@@ -490,13 +493,13 @@ class TestProductRoundTrip:
             assert 'probe_photon_counts' not in h5_file
 
         loaded = load_product(file)
-        assert loaded.probe_positions.get_probe_photon_counts() is None
+        assert loaded.probe_positions.get_i0() is None
 
-    def test_product_probe_photon_counts_round_trip(self, tmp_path: Path) -> None:
+    def test_product_i0_round_trip(self, tmp_path: Path) -> None:
         original = _make_product(num_positions=3)
         # Rebuild the positions with photon counts on every point.
         positions = ProbePositionSequence(
-            [ProbePosition(i, i * 1e-6, i * 2e-6, probe_photon_count=100.0 + i) for i in range(3)]
+            [ProbePosition(i, i * 1e-6, i * 2e-6, i0=100.0 + i) for i in range(3)]
         )
         original = Product(
             metadata=original.metadata,
@@ -512,9 +515,9 @@ class TestProductRoundTrip:
             assert 'probe_photon_counts' in h5_file
 
         loaded = load_product(file)
-        assert loaded.probe_positions.get_probe_photon_counts() is not None
+        assert loaded.probe_positions.get_i0() is not None
         for i, point in enumerate(loaded.probe_positions):
-            assert point.probe_photon_count == pytest.approx(100.0 + i)
+            assert point.i0 == pytest.approx(100.0 + i)
 
     def test_losses_preserved(self, tmp_path: Path) -> None:
         original = _make_product(with_losses=True)
@@ -782,33 +785,13 @@ class TestFocusObjectDistanceRoundTrip:
 
         assert load_product(file).metadata.focus_object_distance_m == 0.0
 
-    def test_npz_round_trip(self, tmp_path: Path) -> None:
-        from ptychodus.plugins.npz_product_file import NPZProductFileIO
-
-        product = _make_product()
-        product = Product(
-            metadata=replace(product.metadata, focus_object_distance_m=-2.5e-3),
-            probe_positions=product.probe_positions,
-            probes=product.probes,
-            object_=product.object_,
-            losses=product.losses,
-        )
-        file = tmp_path / 'product.npz'
-        file_io = NPZProductFileIO()
-
-        file_io.write(file, product)
-        loaded = file_io.read(file)
-
-        assert loaded.metadata.focus_object_distance_m == pytest.approx(-2.5e-3)
-
 
 class TestTomographyAngleRoundTrip:
     """The angle identifies which projection a product is, so every writer must keep it.
 
     A tomographic solver reads a stack of products and needs each one's rotation angle;
     a writer that drops it turns the stack into an unordered pile. The canonical HDF5
-    writer always kept it, but the NPZ writer omitted the very key its own reader looks
-    for, and the CXI writer skipped it whenever it was zero.
+    writer always kept it, but the CXI writer skipped it whenever it was zero.
     """
 
     ANGLE_DEG = -90.0461
@@ -829,28 +812,6 @@ class TestTomographyAngleRoundTrip:
 
         assert load_product(file).metadata.tomography_angle_deg == pytest.approx(self.ANGLE_DEG)
 
-    def test_npz_round_trip(self, tmp_path: Path) -> None:
-        from ptychodus.plugins.npz_product_file import NPZProductFileIO
-
-        file = tmp_path / 'product.npz'
-        file_io = NPZProductFileIO()
-        file_io.write(file, self._product(self.ANGLE_DEG))
-
-        assert file_io.read(file).metadata.tomography_angle_deg == pytest.approx(self.ANGLE_DEG)
-
-    def test_npz_keeps_a_zero_angle_distinguishable_from_a_missing_one(
-        self, tmp_path: Path
-    ) -> None:
-        """Zero is a real angle -- the first projection of a tomogram -- not an absence."""
-        from ptychodus.plugins.npz_product_file import NPZProductFileIO
-
-        file = tmp_path / 'product.npz'
-        file_io = NPZProductFileIO()
-        file_io.write(file, self._product(0.0))
-
-        with numpy.load(file) as npz_file:
-            assert NPZProductFileIO.TOMOGRAPHY_ANGLE in npz_file
-
 
 # ---------------------------------------------------------------------------
 # Cross-format product round-trip
@@ -866,11 +827,9 @@ def _product_file_io() -> list[Any]:
     """The registered read+write product formats, imported lazily to keep this module light."""
     from ptychodus.plugins.cxi_file import CXIProductFileIO
     from ptychodus.plugins.h5_product_file import H5ProductFileIO
-    from ptychodus.plugins.npz_product_file import NPZProductFileIO
 
     return [
         pytest.param(H5ProductFileIO(), '.h5', id='hdf5'),
-        pytest.param(NPZProductFileIO(), '.npz', id='npz'),
         pytest.param(CXIProductFileIO(), '.cxi', id='cxi'),
     ]
 
@@ -898,6 +857,9 @@ DISTINCTIVE_METADATA: Final[dict[str, Any]] = {
     # Away from the True default, so a writer that drops the field is caught.
     'far_field': False,
     'i0_photons_per_count': 37.5,
+    'scattering_geometry': ScatteringGeometry(
+        two_theta_deg=47.35, detector_gamma_deg=-0.27, incidence_angle_deg=24.15
+    ),
 }
 
 
@@ -945,13 +907,13 @@ def test_unpolarized_round_trips_as_none(tmp_path: Path, file_io: Any, suffix: s
 
 
 @pytest.mark.parametrize(('file_io', 'suffix'), PRODUCT_FILE_IO)
-def test_position_photon_counts_round_trip(tmp_path: Path, file_io: Any, suffix: str) -> None:
-    product = _make_product(num_positions=4, with_position_photon_counts=True)
+def test_i0_round_trip(tmp_path: Path, file_io: Any, suffix: str) -> None:
+    product = _make_product(num_positions=4, with_i0=True)
 
     loaded = _round_trip_product(file_io, tmp_path / f'product{suffix}', product)
-    counts = loaded.probe_positions.get_probe_photon_counts()
+    counts = loaded.probe_positions.get_i0()
 
-    expected = product.probe_positions.get_probe_photon_counts()
+    expected = product.probe_positions.get_i0()
 
     assert counts is not None
     assert expected is not None
@@ -959,18 +921,16 @@ def test_position_photon_counts_round_trip(tmp_path: Path, file_io: Any, suffix:
 
 
 @pytest.mark.parametrize(('file_io', 'suffix'), PRODUCT_FILE_IO)
-def test_absent_position_photon_counts_stay_absent(
-    tmp_path: Path, file_io: Any, suffix: str
-) -> None:
+def test_absent_i0_stays_absent(tmp_path: Path, file_io: Any, suffix: str) -> None:
     """Unmeasured counts must come back as None, not as a column of zeros."""
-    product = _make_product(with_position_photon_counts=False)
+    product = _make_product(with_i0=False)
 
     loaded = _round_trip_product(file_io, tmp_path / f'product{suffix}', product)
 
-    assert loaded.probe_positions.get_probe_photon_counts() is None
+    assert loaded.probe_positions.get_i0() is None
 
     for point in loaded.probe_positions:
-        assert point.probe_photon_count is None
+        assert point.i0 is None
 
 
 @pytest.mark.parametrize(('file_io', 'suffix'), PRODUCT_FILE_IO)
@@ -1060,72 +1020,21 @@ def test_no_losses_round_trips_empty(tmp_path: Path, file_io: Any, suffix: str) 
     assert list(loaded.losses) == []
 
 
-def test_formats_agree_with_each_other(tmp_path: Path) -> None:
-    """The point of the alignment: one product, two formats, one result."""
-    from ptychodus.plugins.h5_product_file import H5ProductFileIO
-    from ptychodus.plugins.npz_product_file import NPZProductFileIO
+def test_hdf5_product_without_scattering_keys_reads_as_forward(tmp_path: Path) -> None:
+    """A product.h5 written before the geometry existed is a transmission product."""
+    import h5py
 
-    product = _make_product(
-        metadata=ProductMetadata(**DISTINCTIVE_METADATA),
-        with_opr=True,
-        with_layer_spacing=True,
-        with_losses=True,
-        with_position_photon_counts=True,
-    )
+    from ptychodus.api.io import ProductFileKeys, load_product, save_product
 
-    from_h5 = _round_trip_product(H5ProductFileIO(), tmp_path / 'p.h5', product)
-    from_npz = _round_trip_product(NPZProductFileIO(), tmp_path / 'p.npz', product)
+    file = tmp_path / 'legacy.h5'
+    save_product(file, _make_product(metadata=ProductMetadata(**DISTINCTIVE_METADATA)))
 
-    assert from_h5.metadata == from_npz.metadata
-    numpy.testing.assert_allclose(
-        from_h5.probe_positions.get_coordinates_x_m(),
-        from_npz.probe_positions.get_coordinates_x_m(),
-    )
-    h5_counts = from_h5.probe_positions.get_probe_photon_counts()
-    npz_counts = from_npz.probe_positions.get_probe_photon_counts()
-    assert h5_counts is not None and npz_counts is not None
-    numpy.testing.assert_allclose(h5_counts, npz_counts)
-    numpy.testing.assert_allclose(from_h5.probes.get_array(), from_npz.probes.get_array())
-    numpy.testing.assert_allclose(from_h5.object_.get_array(), from_npz.object_.get_array())
+    with h5py.File(file, 'r+') as h5_file:
+        for key in (
+            ProductFileKeys.TWO_THETA,
+            ProductFileKeys.DETECTOR_GAMMA,
+            ProductFileKeys.INCIDENCE_ANGLE,
+        ):
+            del h5_file.attrs[key]
 
-
-def test_legacy_npz_without_the_new_keys_still_loads(tmp_path: Path) -> None:
-    """An archive written before tilt, polarization and per-position counts existed.
-
-    Built key-by-key rather than by deleting from a fresh file, because an .npz is a zip
-    and cannot have entries removed in place.
-    """
-    from ptychodus.plugins.npz_product_file import NPZProductFileIO
-
-    file_io = NPZProductFileIO()
-    file = tmp_path / 'legacy.npz'
-    # Annotated: the mix of scalars and arrays otherwise widens to a single
-    # `object`, which mypy then matches against every savez parameter.
-    legacy_keys: dict[str, Any] = {
-        NPZProductFileIO.DETECTOR_OBJECT_DISTANCE: 1.5,
-        NPZProductFileIO.PHOTON_ENERGY: 10_000.0,
-        NPZProductFileIO.PROBE_POSITION_INDEXES: numpy.arange(2),
-        NPZProductFileIO.PROBE_POSITION_X: numpy.zeros(2),
-        NPZProductFileIO.PROBE_POSITION_Y: numpy.zeros(2),
-        NPZProductFileIO.PROBE_ARRAY: numpy.zeros((1, 1, 4, 4), dtype=complex),
-        NPZProductFileIO.OBJECT_ARRAY: numpy.zeros((1, 8, 8), dtype=complex),
-        NPZProductFileIO.OBJECT_CENTER_X: 0.0,
-        NPZProductFileIO.OBJECT_CENTER_Y: 0.0,
-        NPZProductFileIO.OBJECT_PIXEL_WIDTH: 10e-9,
-        NPZProductFileIO.OBJECT_PIXEL_HEIGHT: 10e-9,
-    }
-    numpy.savez(file, **legacy_keys)
-
-    loaded = file_io.read(file)
-
-    # Absent optional keys take the same defaults the HDF5 reader uses.
-    assert loaded.metadata.name == 'Unnamed'
-    assert loaded.metadata.comments == ''
-    assert loaded.metadata.exposure_time_s == 0.0
-    assert loaded.metadata.tilt_angle_deg == 0.0
-    assert loaded.metadata.polarization is None
-    assert loaded.probe_positions.get_probe_photon_counts() is None
-    assert list(loaded.object_.layer_spacing_m) == []
-    assert list(loaded.losses) == []
-    # A probe with no pixel size of its own inherits the object's.
-    assert loaded.probes.get_pixel_geometry().width_m == pytest.approx(10e-9)
+    assert load_product(file).metadata.scattering_geometry == ScatteringGeometry()

@@ -19,8 +19,8 @@ import pytest
 
 from ptychodus.api.accumulate import DiffractionMoments
 from ptychodus.api.assemble import AssembledDiffractionData
-from ptychodus.api.geometry import GeometryNotDefinedError
-from ptychodus.api.object import ObjectGeometry, ObjectGeometryProvider
+from ptychodus.api.geometry import GeometryNotDefinedError, PixelGeometry
+from ptychodus.api.object import Object, ObjectCenter, ObjectGeometry, ObjectGeometryProvider
 from ptychodus.api.plugins import PluginList, PluginRegistry
 from ptychodus.api.probe_positions import ProbePosition
 from ptychodus.api.simulate.object import ObjectGenerator, pad_object
@@ -51,7 +51,7 @@ class _Provider(ObjectGeometryProvider):
         return self._mean_amplitude_transmission
 
     @property
-    def object_plane_propagation_distance_m(self) -> float:
+    def exit_wave_propagation_distance_m(self) -> float:
         return 1.0
 
     @property
@@ -135,11 +135,11 @@ def test_the_builder_pads_and_rescales_exactly_once(registry: PluginRegistry) ->
     generator = registry.object_generators.get_strategy_by_name('random')
     builder = _make_builder(registry, 'random')
     builder.parameters()['amplitude_deviation'].set_value(0.1)
-    builder.parameters()['phase_deviation_tr'].set_value(0.1)
+    builder.parameters()['phase_deviation_rad'].set_value(0.6)
     builder.extra_padding_x.set_value(3)
     builder.extra_padding_y.set_value(2)
     options = generator.get_default_options().model_copy(
-        update={'amplitude_deviation': 0.1, 'phase_deviation_tr': 0.1}
+        update={'amplitude_deviation': 0.1, 'phase_deviation_rad': 0.6}
     )
 
     raw = generator.generate(options, provider, rng=numpy.random.default_rng(42), probe=None)
@@ -173,7 +173,8 @@ def test_generators_hold_no_state(registry: PluginRegistry) -> None:
 def test_keys_shared_by_several_generators_agree(registry: PluginRegistry) -> None:
     """A key shared across generators holds one value, so its declarations must agree.
 
-    No object key is shared today; this guards the day a field name is reused.
+    The first generator to register sets the value's default and bounds, so a field
+    reused by another, as ``num_subsamples_per_axis`` is, must declare it identically.
     """
     by_key: dict[str, list[tuple[str, ParameterDescription]]] = defaultdict(list)
 
@@ -214,8 +215,20 @@ def test_every_generator_builds_into_a_builder_named_where_it_registered(
         assert factory.create(name, has_diffraction_data=True).get_name() == name
 
 
-def test_the_default_builder_is_named(registry: PluginRegistry) -> None:
-    assert _make_factory(registry).create_default().get_name() == 'random'
+def test_the_default_builder_estimates_from_the_data_when_there_is_some(
+    registry: PluginRegistry,
+) -> None:
+    factory = _make_factory(registry)
+
+    assert factory.create_default().get_name() == 'random'
+    assert factory.create_default(has_diffraction_data=True).get_name() == 'stxm_dpc'
+
+
+def test_the_default_setting_waits_for_data_without_an_error(registry: PluginRegistry) -> None:
+    factory = _make_factory(registry)
+
+    assert factory.create_from_settings(has_diffraction_data=False).get_name() == 'random'
+    assert factory.create_from_settings(has_diffraction_data=True).get_name() == 'stxm_dpc'
 
 
 def test_exactly_the_phase_retrievals_read_the_data_and_the_probe(
@@ -226,8 +239,8 @@ def test_exactly_the_phase_retrievals_read_the_data_and_the_probe(
     }
     reading_probe = {p.simple_name for p in registry.object_generators if p.strategy.reads_probe}
 
-    assert reading_data == {'paganin', 'stxm_dpc'}
-    assert reading_probe == {'paganin', 'stxm_dpc'}
+    assert reading_data == {'paganin', 'spectral', 'stxm_dpc'}
+    assert reading_probe == {'paganin', 'spectral', 'stxm_dpc'}
 
 
 def test_a_builder_that_reads_data_needs_data(registry: PluginRegistry) -> None:
@@ -253,7 +266,7 @@ def test_the_probe_is_not_fetched_for_a_generator_that_does_not_read_it(
 def test_a_copy_carries_every_declared_value(registry: PluginRegistry) -> None:
     builder = _make_builder(registry, 'siemens_star')
     builder.parameters()['num_spokes'].set_value(12)
-    builder.parameters()['spoke_phase_tr'].set_value(0.125)
+    builder.parameters()['spoke_phase_rad'].set_value(0.75)
     builder.extra_padding_x.set_value(4)
 
     duplicate = builder.copy()
@@ -274,3 +287,20 @@ def test_a_builder_name_synced_to_settings_is_found_again(registry: PluginRegist
     for name in factory:
         factory.create(name, has_diffraction_data=True).sync_to_settings()
         assert factory.create_from_settings(has_diffraction_data=True).get_name() == name
+
+
+def test_pad_object_pads_with_vacuum() -> None:
+    raw = Object(
+        array=numpy.full((2, 4, 5), 0.5 + 0.5j),
+        pixel_geometry=PixelGeometry(width_m=1.0e-8, height_m=1.0e-8),
+        center=ObjectCenter(x_m=0.0, y_m=0.0),
+        layer_spacing_m=[1.0e-6],
+    )
+
+    padded = pad_object(raw, 3, 2).get_array()
+
+    assert padded.shape == (2, 4 + 2 * 2, 5 + 2 * 3)
+    numpy.testing.assert_array_equal(padded[:, 2:-2, 3:-3], raw.get_array())
+    border = numpy.ones(padded.shape, dtype=bool)
+    border[:, 2:-2, 3:-3] = False
+    numpy.testing.assert_array_equal(padded[border], 1.0)

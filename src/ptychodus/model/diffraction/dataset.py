@@ -33,10 +33,8 @@ from ptychodus.api.assemble import (
     AssembledDiffractionData,
     DetectorCorrections,
     allocate_assembled_data,
-    compute_array_offsets,
     compute_assembled_dtype,
     compute_assembled_patterns_shape,
-    preprocess_array,
 )
 from ptychodus.api.io import load_diffraction_data, save_diffraction_data
 from ptychodus.api.preprocess.diffraction import DiffractionPrepPlan
@@ -92,7 +90,7 @@ class AssembledDiffractionArray(DiffractionArray):
         self._array_index = array_index
         self._label = label
         self._data = data
-        self._total_counts = data.get_total_counts()
+        self._detector_sums = data.get_detector_sums()
         self._mean_pattern = data.get_mean_pattern()
 
     @classmethod
@@ -123,28 +121,28 @@ class AssembledDiffractionArray(DiffractionArray):
     def get_pattern(self, index: int) -> DiffractionPattern:
         return self._data.get_pattern(index)
 
-    def get_total_counts(self, index: int) -> int:
-        return self._total_counts[index]
+    def get_detector_sum(self, index: int) -> int:
+        return self._detector_sums[index]
 
-    def get_mean_total_counts(self) -> float:
-        """Mean per-pattern total counts, or zero when the array holds no patterns."""
-        if self._total_counts.size == 0:
+    def get_mean_detector_sum(self) -> float:
+        """Mean per-pattern detector sums, or zero when the array holds no patterns."""
+        if self._detector_sums.size == 0:
             return 0.0
 
-        return float(numpy.mean(self._total_counts))
+        return float(numpy.mean(self._detector_sums))
 
-    def get_max_total_counts(self) -> int:
-        """Largest per-pattern total counts, or zero when the array holds no patterns.
+    def get_max_detector_sum(self) -> int:
+        """Largest per-pattern detector sums, or zero when the array holds no patterns.
 
         Both reductions are guarded because a null array and (before the filter
-        learned to skip them) an array the total-counts filter emptied are legal
+        learned to skip them) an array the detector-sum filter emptied are legal
         zero-pattern blocks, and `numpy.mean`/`ndarray.max` answer those with a
         NaN and a `ValueError` respectively.
         """
-        if self._total_counts.size == 0:
+        if self._detector_sums.size == 0:
             return 0
 
-        return int(self._total_counts.max())
+        return int(self._detector_sums.max())
 
     def get_mean_pattern(self) -> DiffractionPattern:
         return self._mean_pattern
@@ -172,7 +170,6 @@ class AssembledDiffractionDataset(DiffractionDataset):
         self._dataset = SimpleDiffractionDataset.create_null()
         self._data = AssembledDiffractionData.create_null()
         self._array_list: list[AssembledDiffractionArray] = list()
-        self._array_counter = 0
         # Retained after dispatch so callers can detect \"still loading\" and read
         # any error the loader stored (see is_load_in_progress / get_last_load_error).
         self._last_array_loader: LoadDiffractionDataset | None = None
@@ -212,16 +209,10 @@ class AssembledDiffractionDataset(DiffractionDataset):
         validate_pixel_map(bad_pixels, extent.get_shape(), name='Bad pixels')
         self._bad_pixels = bad_pixels
 
-    def reset_bad_pixels(self) -> None:
-        self._bad_pixels = self._create_default_bad_pixels()
-
     def set_background(self, background: DetectorBackground) -> None:
         extent = self._dataset.get_metadata().detector_extent
         validate_pixel_map(background, extent.get_shape(), name='Background')
         self._background = background
-
-    def reset_background(self) -> None:
-        self._background = None
 
     def set_flat_field(self, flat_field: FlatField) -> None:
         extent = self._dataset.get_metadata().detector_extent
@@ -367,12 +358,7 @@ class AssembledDiffractionDataset(DiffractionDataset):
         return self._data.nbytes
 
     def is_load_in_progress(self) -> bool:
-        """True while a load task is queued but has not finished.
-
-        Note: this does not track per-array append_array() streams, which are
-        used only by the pvapy streaming path; products are created there only
-        after the stream stops, so the streaming case doesn't rely on this.
-        """
+        """True while a load task is queued but has not finished."""
         if self._source is not None:
             return True
 
@@ -418,19 +404,19 @@ class AssembledDiffractionDataset(DiffractionDataset):
 
         return numpy.average(means, axis=0, weights=weights)
 
-    def get_mean_total_counts(self) -> float:
-        """Mean per-pattern total counts over every assembled pattern.
+    def get_mean_detector_sum(self) -> float:
+        """Mean per-pattern detector sums over every assembled pattern.
 
-        Weighted by frames per array, like get_mean_pattern: averaging the
+        Weighted by patterns per array, like get_mean_pattern: averaging the
         per-array means unweighted would misreport any dataset whose arrays hold
-        different numbers of frames. Zero when no patterns are assembled.
+        different numbers of patterns. Zero when no patterns are assembled.
         """
         total = 0.0
         num_patterns = 0
 
         for array in self._array_list:
             array_num_patterns = array.get_num_patterns()
-            total += array.get_mean_total_counts() * array_num_patterns
+            total += array.get_mean_detector_sum() * array_num_patterns
             num_patterns += array_num_patterns
 
         if num_patterns == 0:
@@ -457,16 +443,16 @@ class AssembledDiffractionDataset(DiffractionDataset):
     def __len__(self) -> int:
         return len(self._array_list)
 
-    def _get_total_counts_bounds(self) -> tuple[int | None, int | None]:
-        """Snapshot the enabled total-counts bounds from settings."""
+    def _get_detector_sum_bounds(self) -> tuple[int | None, int | None]:
+        """Snapshot the enabled detector-sum bounds from settings."""
         lower = (
-            self._settings.total_counts_lower_bound.get_value()
-            if self._settings.total_counts_lower_bound_enabled.get_value()
+            self._settings.detector_sum_lower_bound.get_value()
+            if self._settings.detector_sum_lower_bound_enabled.get_value()
             else None
         )
         upper = (
-            self._settings.total_counts_upper_bound.get_value()
-            if self._settings.total_counts_upper_bound_enabled.get_value()
+            self._settings.detector_sum_upper_bound.get_value()
+            if self._settings.detector_sum_upper_bound_enabled.get_value()
             else None
         )
         return lower, upper
@@ -476,15 +462,11 @@ class AssembledDiffractionDataset(DiffractionDataset):
         detector_extent: ImageExtent,
         *,
         process_patterns: bool,
-        log_level: int = logging.DEBUG,
     ) -> DiffractionPrepPlan | None:
         """Resolve the prep plan and report the region patterns will be read from.
 
         A mis-centered or off-detector crop silently starves the reconstruction of
-        signal, so the resolved region is always reported. load_all_arrays raises
-        log_level to INFO because it resolves the plan once per dataset; the
-        streaming path in _append_array resolves it once per incoming array and
-        leaves the DEBUG default, so a live feed does not emit a line per frame.
+        signal, so the resolved region is always reported.
         """
         if not process_patterns:
             return None
@@ -496,78 +478,15 @@ class AssembledDiffractionDataset(DiffractionDataset):
             if read_region is None
             else f'x={read_region.x_range} y={read_region.y_range}'
         )
-        logger.log(
-            log_level,
+        logger.info(
             f'Detector is {detector_extent.width_px}x{detector_extent.height_px};'
             f' reading {region_text}.',
         )
         return plan
 
-    def _append_array(self, array: DiffractionArray, *, process_patterns: bool) -> None:
-        """Preprocess one array and scatter it into the current buffer.
-
-        Unlike load_all_arrays this reads settings at call time, because the
-        streaming path wants each appended frame to reflect the live
-        configuration rather than a snapshot taken when the dataset was opened.
-        """
-        array_index = self._array_counter
-        self._array_counter += 1
-
-        metadata = self._dataset.get_metadata()
-        plan = self._resolve_prep_plan(metadata.detector_extent, process_patterns=process_patterns)
-        read_region = plan.read_region if plan is not None else None
-        pipeline = plan.pipeline if plan is not None else None
-        raw_corrections = self._create_corrections().crop(read_region)
-        raw_bad_pixels = raw_corrections.apply_to_bad_pixels(
-            self._bad_pixels if read_region is None else read_region.apply_to(self._bad_pixels)
-        )
-        processed_bad_pixels = (
-            raw_bad_pixels if pipeline is None else pipeline.apply_to_mask(raw_bad_pixels)
-        )
-        lower, upper = self._get_total_counts_bounds()
-        label = array.get_label()
-        nonfinite_pixels: list[BadPixels] = []
-
-        try:
-            data = preprocess_array(
-                array,
-                pipeline,
-                raw_bad_pixels=raw_bad_pixels,
-                processed_bad_pixels=processed_bad_pixels,
-                raw_pixel_geometry=self.get_raw_pixel_geometry(),
-                total_counts_lower_bound=lower,
-                total_counts_upper_bound=upper,
-                read_region=read_region,
-                corrections=raw_corrections.through_pipeline(pipeline),
-                on_nonfinite_pixels=nonfinite_pixels.append,
-            )
-        except FileNotFoundError:
-            logger.warning(f'File not found for "{label}"!')
-            return
-
-        if nonfinite_pixels:
-            # The block's mask already includes them; widen the whole buffer's and the
-            # raw detector mask so every later frame treats them as bad too.
-            self._data.add_bad_pixels(data.get_bad_pixels())
-            detector_pixels = numpy.zeros_like(self._bad_pixels)
-            region_pixels = (
-                detector_pixels if read_region is None else read_region.apply_to(detector_pixels)
-            )
-            region_pixels[...] = nonfinite_pixels[0]
-            self._mask_nonfinite_pixels(detector_pixels)
-
-        offset = compute_array_offsets(metadata)[array_index]
-        self._on_array_assembled(array_index, label, self._data.assemble(data, offset))
-        self._invalidate_moments()
-
     def _mask_nonfinite_pixels(self, nonfinite_pixels: BadPixels) -> None:
         """Mark detector pixels that held NaN or infinite values bad for later loads."""
         self._bad_pixels = numpy.logical_or(self._bad_pixels, nonfinite_pixels)
-
-    def append_array(self, array: DiffractionArray, *, process_patterns: bool = True) -> None:
-        self._task_manager.put_background_task(
-            lambda: self._append_array(array, process_patterns=process_patterns)
-        )
 
     def _insert_array(self, array: AssembledDiffractionArray) -> None:
         pos = bisect(self._array_list, array.array_index, key=lambda x: x.array_index)
@@ -585,9 +504,9 @@ class AssembledDiffractionDataset(DiffractionDataset):
         single-threaded; arrays may complete out of order and are sorted there by
         their monotonic array_index.
 
-        An array the total-counts filter emptied is dropped rather than published:
+        An array the detector-sum filter emptied is dropped rather than published:
         it contributes no patterns to the reconstruction, and a zero-pattern row in
-        the tree carries no counts, no frames, and no mean pattern to show. Its
+        the tree carries no detector sums, no patterns, and no mean pattern to show. Its
         slots in the buffer keep their sentinel indexes and stay elided.
         """
         if view.get_patterns_shape()[0] == 0:
@@ -606,7 +525,6 @@ class AssembledDiffractionDataset(DiffractionDataset):
         self._data = AssembledDiffractionData.create_null()
         self._invalidate_moments()
         self._array_list.clear()
-        self._array_counter = 0
         self._source = None
         self._last_array_loader = None
         self._bad_pixels = self._create_default_bad_pixels()
@@ -645,12 +563,11 @@ class AssembledDiffractionDataset(DiffractionDataset):
         plan = self._resolve_prep_plan(
             metadata.detector_extent,
             process_patterns=process_patterns,
-            log_level=logging.INFO,
         )
         read_region = plan.read_region if plan is not None else None
         pipeline = plan.pipeline if plan is not None else None
         raw_pixel_geometry = self.get_raw_pixel_geometry()
-        lower, upper = self._get_total_counts_bounds()
+        lower, upper = self._get_detector_sum_bounds()
         corrections = self._create_corrections()
 
         patterns_shape = compute_assembled_patterns_shape(
@@ -686,7 +603,6 @@ class AssembledDiffractionDataset(DiffractionDataset):
             corrections=corrections,
         )
         self._invalidate_moments()
-        self._array_counter = len(source)
 
         for observer in self._observer_list:
             observer.handle_dataset_reloaded()
@@ -698,8 +614,8 @@ class AssembledDiffractionDataset(DiffractionDataset):
             pipeline,
             bad_pixels=self._bad_pixels,
             raw_pixel_geometry=raw_pixel_geometry,
-            total_counts_lower_bound=lower,
-            total_counts_upper_bound=upper,
+            detector_sum_lower_bound=lower,
+            detector_sum_upper_bound=upper,
             read_region=read_region,
             corrections=corrections,
             on_array_assembled=self._on_array_assembled,
@@ -749,7 +665,6 @@ class AssembledDiffractionDataset(DiffractionDataset):
             flat_field=self._flat_field,
         )
         self._array_list = [array]
-        self._array_counter = 1
 
         for observer in self._observer_list:
             observer.handle_dataset_reloaded()

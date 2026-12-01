@@ -21,6 +21,7 @@ from ptychodus.api.diffraction import (
     CropRegion,
     DiffractionMetadata,
     SimpleDiffractionArray,
+    validate_pixel_map,
 )
 from ptychodus.api.preprocess.diffraction import estimate_beam_center, inpaint_bad_pixels
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
@@ -295,3 +296,16 @@ class TestCropRegionClampToDetectorExtent:
         region = CropRegion(x_range=(4, 4), y_range=(4, 4))
         clamped = region.clamp_to_detector_extent(ImageExtent(width_px=8, height_px=8))
         assert (clamped.width_px, clamped.height_px) == (1, 1)
+
+
+class TestValidatePixelMap:
+    @pytest.mark.parametrize('pixel_map', [None, numpy.zeros((4, 6), dtype=bool)])
+    def test_an_absent_map_or_one_of_the_detector_s_shape_passes(
+        self, pixel_map: numpy.ndarray | None
+    ) -> None:
+        """Does not raise; the refusal below proves the same check can."""
+        validate_pixel_map(pixel_map, (4, 6), name='Bad pixels')
+
+    def test_a_map_of_another_shape_is_refused_by_name(self) -> None:
+        with pytest.raises(ValueError, match=r'^Flat field shape \(6, 4\) does not match \(4, 6\)'):
+            validate_pixel_map(numpy.ones((6, 4)), (4, 6), name='Flat field')

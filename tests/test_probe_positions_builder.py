@@ -9,8 +9,8 @@ the position-index anchors, so renumbering the survivors would silently pair eve
 pattern with the wrong position.
 
 Second, FromMemoryProbePositionsBuilder must never condition. It holds positions
-that are already conditioned -- reconstruction output, which ProcessingTaskMonitor
-re-assigns to the output product item on every reconstructor iteration, and
+that are already conditioned -- a reconstruction, which ProcessingTaskMonitor
+re-assigns to its product item on every reconstructor iteration, and
 products loaded from HDF5/NPZ. Re-applying the trim or the affine transform there
 would corrupt position-corrected output a little more on every iteration.
 """
@@ -40,7 +40,6 @@ from ptychodus.model.product.probe_positions.builder_factory import (
     ProbePositionsBuilderFactory,
 )
 from ptychodus.model.product.probe_positions.settings import ProbePositionsSettings
-from ptychodus.model.product.probe_positions.streaming import StreamingScanBuilder
 from ptychodus.plugins.probe_positions.cartesian import (
     CartesianProbePositionsGenerator,
     CartesianVariant,
@@ -165,7 +164,7 @@ def test_from_file_builder_applies_affine_and_trim() -> None:
 
 
 def test_from_memory_builder_ignores_conditioning() -> None:
-    """Guards reconstruction output: the from-memory builder must return its
+    """Guards reconstructions: the from-memory builder must return its
     positions verbatim no matter what the conditioning parameters say."""
     settings = _make_settings()
     raw = _make_line(5)
@@ -217,16 +216,3 @@ def test_copy_preserves_trim_parameters(builder_name: str) -> None:
 
     assert duplicate.num_discard_at_start.get_value() == 2
     assert duplicate.num_discard_at_end.get_value() == 3
-
-
-def test_streaming_builder_is_instantiable_and_copyable() -> None:
-    """StreamingScanBuilder never implemented the abstract copy(), so it could
-    not be instantiated at all."""
-    settings = _make_settings()
-    builder = StreamingScanBuilder(_make_rng(), settings, _make_line(5))
-    builder.num_discard_at_start.set_value(1)
-
-    duplicate = builder.copy()
-
-    assert duplicate.num_discard_at_start.get_value() == 1
-    assert [p.index for p in builder.build()] == [1, 2, 3, 4]

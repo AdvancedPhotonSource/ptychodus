@@ -2,6 +2,7 @@ import { api, type ProductRead } from '../api.js';
 import { createDownloadBar } from '../components/download_bar.js';
 import { createTable } from '../components/table.js';
 import { buildPageLayout, infoLabel } from '../layout.js';
+import { findLinked, showLink } from '../routes.js';
 import {
   MISSING,
   fmt,
@@ -9,10 +10,12 @@ import {
   ingestRowState,
   infoText,
   scale,
+  runBadge,
   sumBytes,
+  withRunBadge,
 } from '../format.js';
 
-export async function mountProduct(root: HTMLElement): Promise<void> {
+export async function mountProduct(root: HTMLElement, uuid: string | null): Promise<void> {
   const { page, left, right, setActiveTab } = buildPageLayout('product');
   root.replaceChildren(page);
 
@@ -32,14 +35,24 @@ export async function mountProduct(root: HTMLElement): Promise<void> {
     return;
   }
 
+  const found = await findLinked(items, uuid, api.getProduct);
+  items = found.items;
+  if (found.error !== null) detail.replaceChildren(errorBlock(found.error));
+
   if (items.length === 0) {
-    left.replaceChildren(emptyBlock('No products in store.'));
+    left.replaceChildren(emptyBlock('No products in the storage root.'));
     return;
   }
 
+  const select = (row: ProductRead): void => {
+    setActiveTab('right');
+    showDetail(detail, row);
+    showLink('product', row.uuid);
+  };
+
   const table = createTable<ProductRead>(
     [
-      { header: 'Name', render: (p) => p.name ?? p.uuid.slice(0, 8) },
+      { header: 'Name', render: (p) => withRunBadge(p.name ?? p.uuid.slice(0, 8), p) },
       { header: 'Diffraction\nDataset', render: datasetName },
       {
         header: 'Detector-Object\nDistance [m]',
@@ -79,14 +92,24 @@ export async function mountProduct(root: HTMLElement): Promise<void> {
         numeric: true,
       },
     ],
-    (row) => {
-      setActiveTab('right');
-      showDetail(detail, row);
-    },
+    select,
     { rowState: ingestRowState }
   );
   left.replaceChildren(table.el, infoLabel(infoText('Products', total, items.map(totalBytes))));
   table.setRows(items);
+
+  if (found.linked !== null) {
+    table.setSelected(items.indexOf(found.linked));
+    select(found.linked);
+  }
+}
+
+/** The run badge with its reason and command, or the missing mark for imported data. */
+function runDetail(p: ProductRead): string {
+  if (p.run === null) return MISSING;
+  const badge = runBadge(p) || p.run.state;
+  const reason = p.run.reason === null ? '' : ` (${p.run.reason})`;
+  return `${badge}${reason} — ${p.run.command}`;
 }
 
 function showEmpty(host: HTMLElement): void {
@@ -103,10 +126,11 @@ function showDetail(host: HTMLElement, p: ProductRead): void {
 
   const dl = document.createElement('dl');
   dl.className = 'detail-list';
-  // In the order and with the labels of the desktop's product property table.
+  // In the order and with the labels of the GUI's product property table.
   const rows: [string, string][] = [
     ['UUID', p.uuid],
     ['State', p.ingest_state],
+    ['Run', runDetail(p)],
     ['Photon Wavelength [nm]', fmt(scale(p.photon_wavelength_m, 1e9))],
     ['Probe Wavenumber [1/nm]', fmt(scale(p.probe_wavenumber_per_m, 1e-9))],
     ['Probe Angular Wavenumber [rad/nm]', fmt(scale(p.probe_angular_wavenumber_rad_per_m, 1e-9))],
@@ -118,7 +142,7 @@ function showDetail(host: HTMLElement, p: ProductRead): void {
     ['I0 Calibration [photons/count]', fmt(p.i0_photons_per_count)],
     ['Mass Attenuation [m²/kg]', fmt(p.mass_attenuation_m2_per_kg)],
     ['Tomography Angle [deg]', fmt(p.tomography_angle_deg)],
-    ['Tilt Angle [deg]', fmt(p.tilt_angle_deg)],
+    ['XMCD Tilt Angle [deg]', fmt(p.tilt_angle_deg)],
     ['Polarization', p.polarization ?? '(unset)'],
     ['Fresnel Number', fmt(p.fresnel_number)],
     ['Detector Numerical Aperture', fmt(p.detector_numerical_aperture)],
@@ -131,6 +155,10 @@ function showDetail(host: HTMLElement, p: ProductRead): void {
     ['Diffraction Dataset', datasetName(p)],
     ['Focus-Object Distance [mm]', fmt(scale(p.focus_object_distance_m, 1e3))],
     ['Far Field', farFieldText(p.far_field)],
+    ['Two Theta [deg]', fmt(p.two_theta_deg)],
+    ['Detector Gamma [deg]', fmt(p.detector_gamma_deg)],
+    ['Incidence Angle [deg]', fmt(p.incidence_angle_deg)],
+    ['Scattering Geometry', scatteringText(p)],
   ];
   for (const [k, v] of rows) {
     const dt = document.createElement('dt');
@@ -168,11 +196,18 @@ function emptyBlock(msg: string): HTMLElement {
   return el;
 }
 
-/** The diffraction dataset a product derives from, by name, as the desktop shows it. */
+/** The diffraction dataset a product derives from, by name, as the GUI shows it. */
 function datasetName(p: ProductRead): string {
   const edge = p.derived_from.find((e) => e.kind === 'diffraction');
   if (edge === undefined) return MISSING;
   return edge.label || edge.uuid.slice(0, 8);
+}
+
+// As the GUI editor's geometry row reads: the regime, then the propagation.
+function scatteringText(p: ProductRead): string {
+  if (p.scattering_regime === null) return MISSING;
+  const regime = p.scattering_regime.charAt(0).toUpperCase() + p.scattering_regime.slice(1);
+  return `${regime}, ${farFieldText(p.far_field).toLowerCase()}`;
 }
 
 function farFieldText(farField: boolean | null): string {
@@ -181,5 +216,5 @@ function farFieldText(farField: boolean | null): string {
 }
 
 function totalBytes(p: ProductRead): number | null {
-  return sumBytes([p.probe_nbytes, p.object_nbytes, p.scan_nbytes]);
+  return sumBytes([p.probe_nbytes, p.object_nbytes, p.probe_positions_nbytes]);
 }

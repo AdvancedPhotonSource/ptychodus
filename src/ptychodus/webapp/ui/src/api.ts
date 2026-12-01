@@ -1,9 +1,30 @@
 const API = '/api/v1';
 
 /** Mirrors IngestState in db/base.py. */
-export type IngestState = 'DISCOVERED' | 'VALID' | 'INVALID' | 'MISSING_FILES' | 'ORPHANED';
+export type IngestState =
+  | 'DISCOVERED'
+  | 'VALID'
+  | 'INVALID'
+  | 'MISSING_FILES'
+  | 'ORPHANED'
+  | 'AWAITING_DATA';
+
+/** Mirrors RunState in ptychodus.api.processing. */
+export type RunState = 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+/** How a processed resource came to be; see RunRead in service/schemas.py. */
+export interface RunRead {
+  state: RunState;
+  reason: string | null;
+  progress: number;
+  /** The progress a finished run reaches; 0 if unknown. */
+  progress_goal: number;
+  command: string;
+  updated_at: string;
+}
 
 export type Polarization = 'left_circular' | 'right_circular';
+export type ScatteringRegime = 'transmission' | 'bragg' | 'laue';
 
 export interface DerivedFromEdge {
   kind: 'diffraction' | 'product' | 'fluorescence';
@@ -21,7 +42,7 @@ export interface Page<T> {
 
 /**
  * Valid choices for the render parameters; enumerated live by the service, each list
- * in the order the desktop presents it. The label maps give the desktop's names.
+ * in the order the GUI presents it. The label maps give the GUI's names.
  */
 export interface VisualizationOptions {
   colormaps_linear: string[];
@@ -54,7 +75,7 @@ export function renderQuery(params: Partial<RenderParams>): string {
   return parts.join('&');
 }
 
-/** Bookkeeping every indexed row carries; see _RowBase in routers/schemas.py. */
+/** Bookkeeping every indexed row carries; see _RowBase in service/schemas.py. */
 export interface RowBase {
   uuid: string;
   folder_path: string;
@@ -71,6 +92,8 @@ export interface DiffractionRead extends RowBase {
   comments: string;
   campaign_uuid: string | null;
   derived_from: DerivedFromEdge[];
+  /** Null for imported data. */
+  run: RunRead | null;
 
   detector_distance_m: number | null;
   photon_energy_eV: number | null;
@@ -95,6 +118,8 @@ export interface DiffractionRead extends RowBase {
 
 export interface ProductRead extends RowBase {
   derived_from: DerivedFromEdge[];
+  /** Null for imported data. */
+  run: RunRead | null;
 
   name: string | null;
   comments: string | null;
@@ -109,6 +134,10 @@ export interface ProductRead extends RowBase {
   tomography_angle_deg: number | null;
   tilt_angle_deg: number | null;
   polarization: Polarization | null;
+  two_theta_deg: number | null;
+  detector_gamma_deg: number | null;
+  incidence_angle_deg: number | null;
+  scattering_regime: ScatteringRegime | null;
 
   object_layers: number | null;
   object_height_px: number | null;
@@ -130,10 +159,10 @@ export interface ProductRead extends RowBase {
   probe_nbytes: number | null;
   probe_mode_relative_power: number[];
 
-  num_scan_points: number | null;
+  num_probe_positions: number | null;
   num_loss_epochs: number | null;
-  scan_length_m: number | null;
-  scan_nbytes: number | null;
+  probe_path_length_m: number | null;
+  probe_positions_nbytes: number | null;
 
   // Derived on read by compute_product_geometry. The last five additionally need
   // the detector, so they are null unless derived_from names an indexed diffraction
@@ -157,6 +186,8 @@ export interface FluorescenceRead extends RowBase {
   label: string;
   comments: string;
   derived_from: DerivedFromEdge[];
+  /** Null for imported data. */
+  run: RunRead | null;
 
   element_names: string[];
   element_counts: number[];
@@ -188,6 +219,35 @@ export interface RenderedImage {
   legend_cyclic: boolean;
 }
 
+/**
+ * A report's scalars, in SI units: numbers, booleans, nested groups and lists of them.
+ * A statistic the report cannot define, such as I0 on a product without it, is null.
+ */
+export type ScalarValue = number | boolean | string | null | ScalarValue[] | Scalars;
+export interface Scalars {
+  [key: string]: ScalarValue;
+}
+
+/** One product's report; see _MetricsRead in service/schemas.py. */
+export interface MetricsRead {
+  uuid: string;
+  run: RunRead | null;
+  scalars: Scalars;
+}
+
+/** A product's report against a reference product; see _ComparisonRead. */
+export interface ComparisonRead extends MetricsRead {
+  reference_uuid: string;
+  reference_run: RunRead | null;
+}
+
+export interface ProbeMetricsRead extends MetricsRead {}
+export interface ObjectMetricsRead extends MetricsRead {}
+export interface ProbePositionsMetricsRead extends MetricsRead {}
+export interface ProbeComparisonRead extends ComparisonRead {}
+export interface ObjectComparisonRead extends ComparisonRead {}
+export interface ProbePositionsComparisonRead extends ComparisonRead {}
+
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(`${API}${path}`, { headers: { accept: 'application/json' } });
   if (!res.ok) {
@@ -202,9 +262,23 @@ async function get<T>(path: string): Promise<T> {
   return (await res.json()) as T;
 }
 
+/** Every row of a listing, fetched a page at a time up to the routes' cap on `limit`. */
+async function getAll<T>(path: string): Promise<Page<T>> {
+  const limit = 200;
+  const items: T[] = [];
+  let total = 0;
+  do {
+    const page = await get<Page<T>>(`${path}?limit=${limit}&offset=${items.length}`);
+    items.push(...page.items);
+    total = page.total;
+    // A listing that shrank while it was read ends here rather than looping.
+    if (page.items.length === 0) break;
+  } while (items.length < total);
+  return { items, total, limit: items.length, offset: 0 };
+}
+
 export const api = {
-  listDiffraction: (limit = 200, offset = 0) =>
-    get<Page<DiffractionRead>>(`/diffraction?limit=${limit}&offset=${offset}`),
+  listDiffraction: () => getAll<DiffractionRead>('/diffraction'),
   getDiffraction: (uuid: string) => get<DiffractionRead>(`/diffraction/${uuid}`),
   diffractionAggregateImage: (uuid: string, params: Partial<RenderParams> = {}) =>
     get<RenderedImage>(`/diffraction/${uuid}/patterns/aggregate/image?${renderQuery(params)}`),
@@ -212,10 +286,9 @@ export const api = {
     get<RenderedImage>(`/diffraction/${uuid}/patterns/${index}/image?${renderQuery(params)}`),
   diffractionFileUrl: (uuid: string) => `${API}/diffraction/${uuid}/files/diffraction`,
 
-  listProduct: (limit = 200, offset = 0) =>
-    get<Page<ProductRead>>(`/product?limit=${limit}&offset=${offset}`),
+  listProduct: () => getAll<ProductRead>('/product'),
   getProduct: (uuid: string) => get<ProductRead>(`/product/${uuid}`),
-  // The product of every layer, which the desktop shows for the object itself.
+  // The product of every layer, which the GUI shows for the object itself.
   productObjectFlattenedImage: (uuid: string, params: Partial<RenderParams> = {}) =>
     get<RenderedImage>(`/product/${uuid}/object/image?${renderQuery(params)}`),
   productObjectImage: (uuid: string, layer: number, params: Partial<RenderParams> = {}) =>
@@ -227,18 +300,40 @@ export const api = {
     ),
   productProbeModesImage: (uuid: string, params: Partial<RenderParams> = {}) =>
     get<RenderedImage>(`/product/${uuid}/probe/modes/image?${renderQuery(params)}`),
-  // Takes a list so the Positions page can overlay checked scans on shared axes.
-  productPositionsImage: (uuids: string[], connectPath = true) =>
+  // Takes a list so the Positions page can overlay checked products on shared axes.
+  productPositionsImage: (
+    uuids: string[],
+    connectPath = true,
+    sizePx?: { width: number; height: number }
+  ) =>
     get<PlotImage>(
       `/product/positions/image?${uuids
         .map((u) => `uuid=${encodeURIComponent(u)}`)
-        .join('&')}&connect_path=${connectPath}`
+        .join('&')}&connect_path=${connectPath}` +
+        (sizePx ? `&width_px=${sizePx.width}&height_px=${sizePx.height}` : '')
     ),
   productFileUrl: (uuid: string) => `${API}/product/${uuid}/files/product`,
+  productProbeMetrics: (uuid: string) =>
+    get<ProbeMetricsRead>(`/product/${uuid}/probe/metrics`),
+  productObjectMetrics: (uuid: string) =>
+    get<ObjectMetricsRead>(`/product/${uuid}/object/metrics`),
+  productPositionsMetrics: (uuid: string) =>
+    get<ProbePositionsMetricsRead>(`/product/${uuid}/positions/metrics`),
+  productProbeComparison: (uuid: string, referenceUuid: string) =>
+    get<ProbeComparisonRead>(
+      `/product/${uuid}/probe/comparison?reference_uuid=${encodeURIComponent(referenceUuid)}`
+    ),
+  productObjectComparison: (uuid: string, referenceUuid: string) =>
+    get<ObjectComparisonRead>(
+      `/product/${uuid}/object/comparison?reference_uuid=${encodeURIComponent(referenceUuid)}`
+    ),
+  productPositionsComparison: (uuid: string, referenceUuid: string) =>
+    get<ProbePositionsComparisonRead>(
+      `/product/${uuid}/positions/comparison?reference_uuid=${encodeURIComponent(referenceUuid)}`
+    ),
 
   visualizationOptions: () => get<VisualizationOptions>('/visualization/options'),
-  listFluorescence: (limit = 200, offset = 0) =>
-    get<Page<FluorescenceRead>>(`/fluorescence?limit=${limit}&offset=${offset}`),
+  listFluorescence: () => getAll<FluorescenceRead>('/fluorescence'),
   getFluorescence: (uuid: string) => get<FluorescenceRead>(`/fluorescence/${uuid}`),
   // product_uuid supplies the pixel geometry; without it the service falls back to a
   // 1 um placeholder and the caption's physical size is wrong.

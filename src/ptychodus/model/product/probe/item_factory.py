@@ -26,13 +26,11 @@ class ProbeRepositoryItemFactory:
     def _warn_if_conditioning_ignored(self) -> None:
         """Note that the mode settings do not apply to in-memory probes.
 
-        A probe supplied in memory comes from reconstruction output or a product
+        A probe supplied in memory comes from a reconstruction or a product
         loaded from file, so its mode structure is already what the reconstructor
-        solved for. Batch mode reads product.h5 through this path, where a user
-        who sets a mode count in settings.ini would otherwise see it silently do
-        nothing. Set the mode counts on the run that produces the probe instead --
-        ptychodus-bdp reads probes through the from-file builder, which does
-        condition them.
+        solved for, and a mode count set in the settings would otherwise silently
+        do nothing. Set the mode counts on the run that produces the probe instead
+        -- the from-file builder does condition them.
         """
         settings = self._settings
         # The decay parameters and the orthogonalization flag are inert at a
@@ -50,10 +48,16 @@ class ProbeRepositoryItemFactory:
             )
 
     def create(
-        self, geometry_provider: ProbeGeometryProvider, probe: ProbeEnsemble | None = None
+        self,
+        geometry_provider: ProbeGeometryProvider,
+        probe: ProbeEnsemble | None = None,
+        *,
+        has_diffraction_data: bool = False,
     ) -> ProbeRepositoryItem:
         if probe is None:
-            builder = self._builder_factory.create_default()
+            builder = self._builder_factory.create_default(
+                has_diffraction_data=has_diffraction_data
+            )
         else:
             self._warn_if_conditioning_ignored()
             builder = FromMemoryProbeBuilder(self._rng, self._settings, probe)
@@ -72,6 +76,8 @@ class ProbeRepositoryItemFactory:
             )
         except Exception as exc:
             logger.error(''.join(exc.args))
-            builder = self._builder_factory.create_default()
+            builder = self._builder_factory.create_default(
+                has_diffraction_data=has_diffraction_data
+            )
 
         return ProbeRepositoryItem(self._rng, geometry_provider, self._settings, builder)

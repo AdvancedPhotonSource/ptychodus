@@ -12,6 +12,7 @@ share no output path, so the usual single-writer rules have nothing to protect.
 
 from __future__ import annotations
 
+import math
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +21,8 @@ import numpy
 import yaml
 
 from ptychodus.api.affine import AffineFitResult, estimate_affine_transform
-from ptychodus.api.assemble import assemble_dataset
+from ptychodus.api.accumulate import AssemblyMomentAccumulator
+from ptychodus.api.assemble import AssembledDiffractionData, assemble_dataset
 from ptychodus.api.constants import energy_eV_to_wavelength_m
 from ptychodus.api.diffraction import BadPixels, CropRegion
 from ptychodus.api.geometry import PixelGeometry
@@ -29,6 +31,7 @@ from ptychodus.api.propagate import compute_magnification
 from ptychodus.api.object import (
     LayerFillMode,
     Object,
+    ObjectGeometry,
     compute_object_geometry,
     compute_uniform_layer_spacing_m,
     resample_object_to_pixel_size,
@@ -38,22 +41,28 @@ from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.preprocess.diffraction import DiffractionPrepPipeline, FilterValuesStep
 from ptychodus.api.probe import ProbeGeometry, ProbeEnsemble, resample_probe_ensemble
 from ptychodus.api.probe_positions import ProbePositionSequence
-from ptychodus.api.product import Product, ProductMetadata, reconcile_defocus_distance_m
+from ptychodus.api.product import Product, ProductMetadata
 from ptychodus.api.reconstruct import prepare_reconstruct_input
 from ptychodus.api.simulate.object import generate_uniform_object
 from ptychodus.api.simulate.probe import (
     generate_coherent_probe_modes,
     generate_fresnel_zone_plate_probe,
     generate_incoherent_probe_modes,
+    to_reconstruction_frame,
 )
 from ptychodus.cli._batch_lamni_settings import BatchSettings
+from ptychodus.plugins.aps31id_lamni.diffraction_file import LamNIDiffractionFileReader
+from ptychodus.cli import CancellationToken
 from ptychodus.cli._reconstruct_common import (
     estimate_incident_beam_from_assembled_data,
-    CancellationToken,
+    generate_average_pattern_initial_probe,
     invalid_count_threshold,
     resolve_flag,
-    resolve_focus_object_distance_m,
+    estimate_focus_object_distance_m,
+    require_near_field_focus_object_distance_m,
+    resolve_stated_focus_object_distance_m,
     resolve_quantity,
+    ResolvedReconstruction,
     run_reconstruction,
     save_assembled_diffraction,
 )
@@ -83,8 +92,8 @@ def write_affine_fit(file_path: Path, result: AffineFitResult) -> None:
     payload = {
         'scale': components.scale,
         'asymmetry': components.asymmetry,
-        'rotation_deg': float(numpy.degrees(components.rotation_rad)),
-        'shear_deg': float(numpy.degrees(components.shear_rad)),
+        'rotation_deg': math.degrees(components.rotation_rad),
+        'shear_deg': math.degrees(components.shear_rad),
         'rms_residual_m': result.rms_residual_m,
         'linear_transform': [
             [transform.a00, transform.a01, transform.a02],
@@ -155,30 +164,49 @@ def _build_initial_probe(
     settings: BatchSettings,
     registry: PluginRegistry,
     probe_geometry: ProbeGeometry,
+    assembled_data: AssembledDiffractionData,
     *,
     photon_wavelength_m: float,
+    detector_distance_m: float,
     num_positions: int,
     rng: numpy.random.Generator,
     far_field: bool,
     focus_object_distance_m: float,
+    probe_photon_count: float,
 ) -> ProbeEnsemble:
-    """The starting probe: the zone-plate model, or one file shared by every scan."""
+    """The initial probe: generated from the scan's mean pattern or from the zone-plate
+    preset, or read from one file shared by every scan."""
     initial = settings.initial_probe
 
-    if initial.probe_source == 'simulated':
+    if initial.probe_source == 'average_pattern':
+        probes = ProbeEnsemble.from_probe(
+            generate_average_pattern_initial_probe(
+                logger,
+                probe_geometry,
+                assembled_data,
+                photon_wavelength_m=photon_wavelength_m,
+                detector_distance_m=detector_distance_m,
+                far_field=far_field,
+                focus_object_distance_m=focus_object_distance_m,
+                probe_photon_count=probe_photon_count,
+            )
+        )
+    elif initial.probe_source == 'simulated':
         preset = initial.simulated_probe.fzp_preset
         logger.info('Simulating the initial probe from zone plate preset "%s"', preset)
         zone_plate = registry.fresnel_zone_plates.get_strategy_by_name(preset)
         probes = ProbeEnsemble(
-            array=generate_fresnel_zone_plate_probe(
-                probe_geometry,
-                zone_plate,
-                photon_wavelength_m=photon_wavelength_m,
-                # The same displacement the product states, in the probe's frame. In far
-                # field the resolver leaves the focus at zero, so this is fzp_defocus_m.
-                defocus_distance_m=reconcile_defocus_distance_m(
-                    focus_object_distance_m, initial.simulated_probe.fzp_defocus_m
+            array=to_reconstruction_frame(
+                generate_fresnel_zone_plate_probe(
+                    probe_geometry,
+                    zone_plate,
+                    photon_wavelength_m=photon_wavelength_m,
+                    # The displacement the product states, in the probe's frame.
+                    defocus_distance_m=-focus_object_distance_m,
                 ),
+                far_field=far_field,
+                photon_wavelength_m=photon_wavelength_m,
+                defocus_distance_m=-focus_object_distance_m,
             ).get_array(),
             opr_weights=None,
             pixel_geometry=probe_geometry.get_pixel_geometry(),
@@ -195,7 +223,7 @@ def _build_initial_probe(
         # from a reconstruction done at a different resolution.
         probes = resample_probe_ensemble(reader.read(file_path), probe_geometry)
 
-    probe = probes.get_probe_no_opr()
+    probe = probes.get_mean_probe()
 
     # Only ever grows the stack. A file carrying more modes than were asked for keeps
     # them, because discarding reconstructed modes is the worse of the two surprises.
@@ -213,8 +241,7 @@ def _build_initial_probe(
 def _build_initial_object(
     settings: BatchSettings,
     registry: PluginRegistry,
-    positions: ProbePositionSequence,
-    probe_geometry: ProbeGeometry,
+    object_geometry: ObjectGeometry,
     mean_amplitude_transmission: float,
 ) -> Object:
     """The starting object: uniformly absorbing, or one file shared by every scan."""
@@ -222,13 +249,10 @@ def _build_initial_object(
     num_slices = initial.num_slices
     thickness_m = initial.object_thickness_m or 0.0
     layer_spacing_m = compute_uniform_layer_spacing_m(thickness_m, num_slices)
-    object_geometry = compute_object_geometry(
-        positions, probe_geometry, padding_px=initial.object_padding_px
-    )
 
     if initial.object_source == 'simulated':
         # Uniform and zero phase: a guess that asserts no structure, but carries the
-        # mean transmission the patterns imply so the exit wave predicts their totals.
+        # mean transmission the patterns imply so the exit wave predicts their detector sums.
         object_ = generate_uniform_object(object_geometry, amplitude=mean_amplitude_transmission)
 
         if num_slices > 1:
@@ -284,7 +308,7 @@ def reconstruct_one_scan(
     settings_text: str,
     registry: PluginRegistry,
     request: ScanRequest,
-    options: object,
+    resolved: ResolvedReconstruction,
     *,
     read_region: CropRegion | None,
     bad_pixels: BadPixels | None,
@@ -331,17 +355,24 @@ def reconstruct_one_scan(
         'metadata_overrides.far_field',
         level=logging.DEBUG,
     )
-    focus_object_distance_m = (
-        0.0
-        if far_field
-        else resolve_focus_object_distance_m(
-            logger,
-            overrides.focus_object_distance_m,
-            metadata.focus_object_distance_m,
-            settings.initial_probe.simulated_probe.fzp_defocus_m,
-            level=logging.DEBUG,
-        )
+    # The one statement of the defocus. Near field needs it now, for the probe geometry;
+    # far field estimates an unstated one per scan, so a drifting defocus is followed.
+    focus_source = 'metadata_overrides.focus_object_distance_m'
+    stated_focus_object_distance_m = resolve_stated_focus_object_distance_m(
+        logger,
+        overrides.focus_object_distance_m,
+        metadata.focus_object_distance_m,
+        source=focus_source,
+        level=logging.DEBUG,
     )
+    focus_object_distance_m = 0.0
+
+    if not far_field:
+        focus_object_distance_m = require_near_field_focus_object_distance_m(
+            stated_focus_object_distance_m, source=focus_source
+        )
+    elif stated_focus_object_distance_m is not None:
+        focus_object_distance_m = stated_focus_object_distance_m
 
     if metadata.detector_pixel_geometry is None:
         raise ValueError('The diffraction file records no detector pixel size!')
@@ -353,7 +384,7 @@ def reconstruct_one_scan(
     )
 
     max_valid_count = (
-        invalid_count_threshold(metadata.pattern_dtype)
+        invalid_count_threshold(metadata.pattern_dtype, LamNIDiffractionFileReader.INVALID_COUNTS)
         if settings.diffraction.max_valid_count is None
         else settings.diffraction.max_valid_count
     )
@@ -365,13 +396,16 @@ def reconstruct_one_scan(
         )
     )
 
+    # Accumulated as the arrays land, so the beam estimate below costs no second pass.
+    assembly_moments = AssemblyMomentAccumulator()
     assembled_data = assemble_dataset(
         raw_dataset,
         pipeline,
         bad_pixels=bad_pixels,
         raw_pixel_geometry=raw_pixel_geometry,
         read_region=read_region,
-        total_counts_lower_bound=settings.diffraction.min_total_counts,
+        detector_sum_lower_bound=settings.diffraction.min_total_counts,
+        on_array_assembled=assembly_moments.add_assembled,
     )
     num_patterns = assembled_data.get_num_patterns()
     num_raw_patterns = sum(metadata.num_patterns_per_array)
@@ -419,32 +453,52 @@ def reconstruct_one_scan(
             magnification=magnification,
         )
 
-    rng = numpy.random.default_rng(settings.misc.seed)
-    probe_ensemble = _build_initial_probe(
-        settings,
-        registry,
-        probe_geometry,
-        photon_wavelength_m=photon_wavelength_m,
-        num_positions=len(positions),
-        rng=rng,
-        far_field=far_field,
-        focus_object_distance_m=focus_object_distance_m,
+    object_geometry = compute_object_geometry(
+        positions, probe_geometry, padding_px=settings.initial_object.object_padding_px
     )
-    incident_beam = estimate_incident_beam_from_assembled_data(assembled_data, positions)
-    object_ = _build_initial_object(
-        settings,
-        registry,
-        positions,
-        probe_geometry,
-        incident_beam.mean_amplitude_transmission,
-    )
-    logger.info('Object geometry: %d layer(s)', object_.num_layers)
 
+    if far_field and stated_focus_object_distance_m is None:
+        focus_object_distance_m = estimate_focus_object_distance_m(
+            logger,
+            assembled_data,
+            positions,
+            object_geometry,
+            probe_geometry,
+            photon_wavelength_m=photon_wavelength_m,
+            detector_distance_m=detector_distance_m,
+            source=focus_source,
+        )
+
+    incident_beam = estimate_incident_beam_from_assembled_data(
+        assembled_data, positions, assembly_moments=assembly_moments
+    )
     probe_photon_count = (
         incident_beam.incident_photon_count
         if overrides.probe_photon_count is None
         else overrides.probe_photon_count
     )
+    rng = numpy.random.default_rng(settings.misc.seed)
+    probe_ensemble = _build_initial_probe(
+        settings,
+        registry,
+        probe_geometry,
+        assembled_data,
+        photon_wavelength_m=photon_wavelength_m,
+        detector_distance_m=detector_distance_m,
+        num_positions=len(positions),
+        rng=rng,
+        far_field=far_field,
+        focus_object_distance_m=focus_object_distance_m,
+        probe_photon_count=probe_photon_count,
+    )
+    object_ = _build_initial_object(
+        settings,
+        registry,
+        object_geometry,
+        incident_beam.mean_amplitude_transmission,
+    )
+    logger.info('Object geometry: %d layer(s)', object_.num_layers)
+
     tomography_angle_deg = (
         request.encoder_angle_deg
         if overrides.tomography_angle_deg is None
@@ -482,12 +536,7 @@ def reconstruct_one_scan(
     settings_file.write_text(settings_text)
 
     final_product = run_reconstruction(
-        logger,
-        reconstruct_input,
-        options,  # type: ignore[arg-type]
-        output_directory,
-        num_sync_epochs=settings.misc.num_sync_epochs,
-        cancellation=cancellation,
+        logger, resolved, reconstruct_input, output_directory, cancellation=cancellation
     )
 
     if final_product is None:

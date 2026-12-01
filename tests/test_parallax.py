@@ -30,25 +30,39 @@ import pytest
 
 from parallax_scan_fixtures import (
     DEPTH_OF_FOCUS_M,
+    METADATA,
     OBJECT_GEOMETRY,
+    PIXEL_GEOMETRY,
     PIXEL_SIZE_M,
     PROBE_GEOMETRY,
     WAVELENGTH_M,
     accumulate_scan,
     make_positions,
+    make_probe,
+    make_transmission,
     simulate_scan,
 )
 from ptychodus.api.accumulate import DiffractionMoments, compute_diffraction_moments
+from ptychodus.api.affine import AffineTransform
+from ptychodus.api.defocus import (
+    ParallaxEstimate,
+    estimate_defocus_from_assembled_data,
+    estimate_defocus_from_parallax,
+)
 from ptychodus.api.parallax import (
     DetectorOrientation,
-    ParallaxEstimate,
     ParallaxTransform,
-    estimate_defocus_from_parallax,
+    compute_geometry_mismatch,
     estimate_parallax_transform,
 )
 from ptychodus.api.preprocess.diffraction import BinningStep, DiffractionPrepPipeline
-from ptychodus.api.probe import ProbeGeometry
+from ptychodus.api.object import Object, ObjectCenter
+from ptychodus.api.probe import ProbeEnsemble, ProbeGeometry
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
+from ptychodus.api.product import Product
+from ptychodus.api.scattering.frame import compute_exit_frame_transform
+from ptychodus.api.scattering.geometry import ScatteringGeometry
+from ptychodus.api.simulate.diffraction import generate_scattering_data
 
 
 def _estimate(
@@ -72,6 +86,71 @@ def test_a_defocus_is_recovered_with_its_sign(defocus_m: float) -> None:
     # Measured within 4% at +-2 mm on this scan.
     assert estimate.defocus_distance_m == pytest.approx(defocus_m, rel=0.06)
     assert estimate.is_resolved()
+
+
+def test_the_assembled_data_estimate_is_the_binned_moments_estimate() -> None:
+    """One pass from the assembled patterns measures what their binned moments do."""
+    defocus_m = 2.0e-3
+    expected = _estimate(accumulate_scan(defocus_m, bin_size_px=2))
+
+    estimate = estimate_defocus_from_assembled_data(
+        simulate_scan(defocus_m),
+        ProbePositionSequence(make_positions()),
+        OBJECT_GEOMETRY,
+        PROBE_GEOMETRY,
+        photon_wavelength_m=WAVELENGTH_M,
+        bin_size_px=2,
+    )
+
+    assert estimate is not None and expected is not None
+    assert estimate.defocus_distance_m == pytest.approx(expected.defocus_distance_m)
+    assert estimate.standard_error_m == pytest.approx(expected.standard_error_m)
+
+
+def _estimate_capped(defocus_m: float, **kwargs: int) -> ParallaxEstimate | None:
+    return estimate_defocus_from_parallax(
+        accumulate_scan(defocus_m),
+        ProbePositionSequence(make_positions()),
+        OBJECT_GEOMETRY,
+        PROBE_GEOMETRY,
+        photon_wavelength_m=WAVELENGTH_M,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize('defocus_m', [2.0e-3, -2.0e-3])
+def test_capping_the_bins_still_recovers_the_defocus_with_its_sign(defocus_m: float) -> None:
+    """The fixture's bright field holds 20 bins; a cap of 12 keeps an even subset."""
+    estimate = _estimate_capped(defocus_m, max_bins=12)
+
+    assert estimate is not None
+    assert estimate.num_bins <= 12
+    # A bright field sampled in 12 bins puts the fit about 3% off.
+    assert estimate.defocus_distance_m == pytest.approx(defocus_m, rel=0.06)
+    assert estimate.is_resolved()
+
+
+def test_a_cap_above_the_bright_field_changes_nothing() -> None:
+    uncapped = _estimate_capped(2.0e-3, max_bins=1000)
+    default = _estimate_capped(2.0e-3)
+
+    assert uncapped is not None and default is not None
+    assert default.num_bins == uncapped.num_bins
+    assert default.defocus_distance_m == uncapped.defocus_distance_m
+
+
+def test_mapping_one_bin_at_a_time_changes_nothing() -> None:
+    one_at_a_time = _estimate_capped(2.0e-3, chunk_bins=1)
+    default = _estimate_capped(2.0e-3)
+
+    assert one_at_a_time is not None and default is not None
+    assert one_at_a_time.defocus_distance_m == default.defocus_distance_m
+    assert one_at_a_time.standard_error_m == default.standard_error_m
+
+
+def test_a_cap_below_the_minimum_is_refused() -> None:
+    with pytest.raises(ValueError, match='max_bins'):
+        _estimate_capped(2.0e-3, max_bins=3)
 
 
 def test_the_depth_of_focus_is_that_of_the_disk() -> None:
@@ -116,12 +195,12 @@ def test_moments_without_binned_patterns_are_rejected() -> None:
     moments = accumulate_scan(2.0e-3)
     unbinned = DiffractionMoments(
         num_patterns=moments.num_patterns,
-        minimum_frame=moments.minimum_frame,
-        mean_frame=moments.mean_frame,
-        maximum_frame=moments.maximum_frame,
+        minimum_pattern=moments.minimum_pattern,
+        mean_pattern=moments.mean_pattern,
+        maximum_pattern=moments.maximum_pattern,
         bad_pixels=moments.bad_pixels,
         indexes=moments.indexes,
-        total_counts=moments.total_counts,
+        detector_sums=moments.detector_sums,
         center_of_mass_x_px=moments.center_of_mass_x_px,
         center_of_mass_y_px=moments.center_of_mass_y_px,
     )
@@ -183,13 +262,19 @@ def test_a_half_turn_is_negation_and_an_involution(orientation: DetectorOrientat
     assert turned.rotated_by_half_turn() == orientation
 
 
+def _reflect(frames: numpy.ndarray, axis: int) -> numpy.ndarray:
+    """A detector reflected about the beam, which a crop centers on the DC pixel N // 2."""
+    size = frames.shape[axis]
+    return numpy.roll(numpy.flip(frames, axis), 2 * (size // 2) - (size - 1), axis)
+
+
 _RAW_FRAMES: dict[str, Callable[[numpy.ndarray], numpy.ndarray]] = {
     'identity': lambda frames: frames,
-    'hflip': lambda frames: numpy.flip(frames, -1),
-    'vflip': lambda frames: numpy.flip(frames, -2),
+    'hflip': lambda frames: _reflect(frames, -1),
+    'vflip': lambda frames: _reflect(frames, -2),
     'transpose': lambda frames: numpy.swapaxes(frames, -1, -2),
-    'hflip_then_transpose': lambda frames: numpy.swapaxes(numpy.flip(frames, -1), -1, -2),
-    'half_turn': lambda frames: numpy.flip(frames, (-2, -1)),
+    'hflip_then_transpose': lambda frames: numpy.swapaxes(_reflect(frames, -1), -1, -2),
+    'half_turn': lambda frames: _reflect(_reflect(frames, -1), -2),
 }
 _REFLECTIONS = {'hflip', 'vflip', 'transpose'}
 
@@ -297,3 +382,72 @@ def test_a_matrix_fit_needs_four_bins() -> None:
             photon_wavelength_m=WAVELENGTH_M,
             minimum_bins=3,
         )
+
+
+# --- scattering geometry -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    'geometry',
+    [
+        ScatteringGeometry(two_theta_deg=47.35, incidence_angle_deg=23.675),  # a mirror
+        ScatteringGeometry(two_theta_deg=45.0, incidence_angle_deg=90.0),  # cos 2θ along x
+        ScatteringGeometry(two_theta_deg=30.0, detector_gamma_deg=8.0, incidence_angle_deg=80.0),
+    ],
+)
+def test_the_parallax_of_an_off_axis_scan_matches_its_geometry(
+    geometry: ScatteringGeometry,
+) -> None:
+    probe = make_probe(2.0e-3)
+    product = Product(
+        metadata=METADATA,
+        probe_positions=ProbePositionSequence(make_positions()),
+        probes=ProbeEnsemble(
+            array=probe.get_array(), opr_weights=None, pixel_geometry=PIXEL_GEOMETRY
+        ),
+        object_=Object(
+            array=make_transmission(featureless=False)[numpy.newaxis],
+            pixel_geometry=PIXEL_GEOMETRY,
+            center=ObjectCenter(x_m=0.0, y_m=0.0),
+        ),
+        losses=[],
+    )
+    data, _ = generate_scattering_data(product, geometry, numpy.random.default_rng(0))
+    moments = compute_diffraction_moments(
+        numpy.array(data.get_indexes()),
+        numpy.array(data.get_patterns()),
+        bad_pixels=numpy.array(data.get_bad_pixels()),
+        binning=BinningStep(bin_size_x=2, bin_size_y=2),
+    )
+    assert moments is not None
+    transform = estimate_parallax_transform(
+        moments,
+        ProbePositionSequence(make_positions()),
+        OBJECT_GEOMETRY,
+        PROBE_GEOMETRY,
+        photon_wavelength_m=WAVELENGTH_M,
+    )
+    assert transform is not None
+
+    matching = compute_geometry_mismatch(transform, geometry)
+    forward = compute_geometry_mismatch(transform, ScatteringGeometry())
+
+    assert transform.is_reflection is geometry.is_reflection
+    assert matching < 0.1
+    assert forward > 3.0 * matching
+
+    if geometry.detector_gamma_deg != 0.0:
+        # Sheared, the transpose differs from both the inverse and the map itself; the
+        # parallax follows the transpose.
+        positions_to_exit = compute_exit_frame_transform(geometry)
+        assert compute_geometry_mismatch(transform, geometry) < 0.5 * min(
+            _mismatch_from(transform, positions_to_exit.inverted()),
+            _mismatch_from(transform, positions_to_exit),
+        )
+
+
+def _mismatch_from(transform: ParallaxTransform, predicted: AffineTransform) -> float:
+    matrix = numpy.array([[predicted.a00, predicted.a01], [predicted.a10, predicted.a11]])
+    matrix /= numpy.sqrt(abs(numpy.linalg.det(matrix)))
+    measured = transform.matrix_m2 / numpy.sqrt(abs(numpy.linalg.det(transform.matrix_m2)))
+    return float(min(numpy.linalg.norm(measured - matrix), numpy.linalg.norm(measured + matrix)))

@@ -1,7 +1,9 @@
 import { api, type ProductRead, type RenderParams } from '../api.js';
 import { createImagePanel } from '../components/image_panel.js';
+import { createMetricsPanel } from '../components/metrics_panel.js';
 import { createTree, type TreeNode } from '../components/tree.js';
 import { buildPageLayout, infoLabel } from '../layout.js';
+import { findLinked, showLink } from '../routes.js';
 import { fmt, fmtBytes, fmtInt, ingestRowState, infoText, scale } from '../format.js';
 
 const COLUMNS = [
@@ -15,12 +17,16 @@ const COLUMNS = [
   'Size',
 ];
 
-export async function mountObject(root: HTMLElement): Promise<void> {
+export async function mountObject(root: HTMLElement, uuid: string | null): Promise<void> {
   const { page, left, right, setActiveTab } = buildPageLayout('object');
   root.replaceChildren(page);
 
   const image = createImagePanel();
-  right.replaceChildren(image.el);
+  const metrics = createMetricsPanel('object');
+  const split = document.createElement('div');
+  split.className = 'with-metrics';
+  split.append(image.el, metrics.el);
+  right.replaceChildren(split);
   image.setEmpty('Select an object or one of its layers.');
 
   let redraw: ((params: Partial<RenderParams>) => void) | null = null;
@@ -40,7 +46,10 @@ export async function mountObject(root: HTMLElement): Promise<void> {
     return;
   }
 
-  // A layer of null is the object itself: the product of its layers, as the desktop
+  const found = await findLinked(items, uuid, api.getProduct);
+  items = found.items;
+
+  // A layer of null is the object itself: the product of its layers, as the GUI
   // shows when the object's own row is selected.
   const show = (p: ProductRead, layer: number | null) => {
     const label = p.name ?? p.uuid.slice(0, 8);
@@ -56,6 +65,8 @@ export async function mountObject(root: HTMLElement): Promise<void> {
         .catch((err: Error) => image.setError(err));
     };
     setActiveTab('right');
+    showLink('object', p.uuid);
+    metrics.show(p, items);
     redraw = draw;
     draw(image.params());
   };
@@ -83,7 +94,7 @@ export async function mountObject(root: HTMLElement): Promise<void> {
           label: `Layer ${i + 1}`,
           state,
           // N layers have N-1 spacings, so the last layer has no distance to the next
-          // and the desktop leaves it blank.
+          // and the GUI leaves it blank.
           cells: [
             i < p.object_layer_spacing_m.length ? fmt(p.object_layer_spacing_m[i], 6) : '',
             '',
@@ -99,6 +110,9 @@ export async function mountObject(root: HTMLElement): Promise<void> {
     })
   );
   left.appendChild(infoLabel(infoText('Objects', total, items.map((p) => p.object_nbytes))));
+
+  if (found.linked !== null) tree.activate(`object:${found.linked.uuid}`);
+  if (found.error !== null) image.setError(found.error);
 }
 
 function errorBlock(err: Error): HTMLElement {

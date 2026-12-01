@@ -25,6 +25,7 @@ from ptychodus.api.object import (
 )
 from ptychodus.api.probe import ProbeGeometry
 from ptychodus.api.probe_positions import ProbePosition
+from ptychodus.api.constants import TWO_PI, TWO_PI_J
 
 
 def _make_gaussian_feature(
@@ -49,8 +50,32 @@ def _fft_shift_2d(array_2d: numpy.ndarray, shift_yx: tuple[float, float]) -> num
     ky = numpy.fft.fftfreq(height)
     kx = numpy.fft.fftfreq(width)
     ky_grid, kx_grid = numpy.meshgrid(ky, kx, indexing='ij')
-    phase_ramp = numpy.exp(-2j * numpy.pi * (shift_yx[0] * ky_grid + shift_yx[1] * kx_grid))
+    phase_ramp = numpy.exp(-TWO_PI_J * (shift_yx[0] * ky_grid + shift_yx[1] * kx_grid))
     return numpy.fft.ifft2(numpy.fft.fft2(array_2d) * phase_ramp)
+
+
+def _shifted_crops(
+    canvas: numpy.ndarray,
+    shift_yx: tuple[float, float],
+    reference_shape: tuple[int, int],
+    moving_shape: tuple[int, int] | None = None,
+) -> tuple[numpy.ndarray, numpy.ndarray]:
+    """Central crops of *canvas* and of *canvas* shifted by *shift_yx*.
+
+    Neither crop is periodic, as two reconstructions of one sample are not; a
+    whole-array circular shift would let an untapered correlation be exact by
+    construction.
+    """
+    moving_shape = reference_shape if moving_shape is None else moving_shape
+    shifted = _fft_shift_2d(canvas, shift_yx)
+    crops = []
+
+    for array, (height, width) in ((canvas, reference_shape), (shifted, moving_shape)):
+        row = canvas.shape[0] // 2 - height // 2
+        column = canvas.shape[1] // 2 - width // 2
+        crops.append(array[row : row + height, column : column + width])
+
+    return crops[0], crops[1]
 
 
 def test_align_objects_identity_returns_unchanged_array_and_center() -> None:
@@ -193,16 +218,16 @@ def test_align_objects_probe_position_consistency_world_coordinate_invariant() -
 
 def test_align_objects_preserves_complex_phase() -> None:
     """The FFT phase-ramp shift must preserve complex phase content, not just amplitude."""
-    rng = numpy.random.default_rng(7)
     height, width = 32, 32
-    # Smooth complex pattern: amplitude AND non-trivial phase.
-    y = numpy.arange(height)[:, None]
-    x = numpy.arange(width)[None, :]
-    amplitude = numpy.exp(-(((y - 16) ** 2 + (x - 16) ** 2) / 50.0))
-    phase = 0.5 * numpy.sin(2 * numpy.pi * y / height) + 0.3 * numpy.cos(2 * numpy.pi * x / width)
-    reference_layer = (amplitude * numpy.exp(1j * phase)).astype(numpy.complex128)
+    # Smooth complex pattern on a larger canvas: amplitude AND non-trivial phase.
+    y = numpy.arange(3 * height)[:, None]
+    x = numpy.arange(3 * width)[None, :]
+    amplitude = numpy.exp(-(((y - 48) ** 2 + (x - 48) ** 2) / 50.0))
+    phase = 0.5 * numpy.sin(TWO_PI * y / height) + 0.3 * numpy.cos(TWO_PI * x / width)
+    canvas = (amplitude * numpy.exp(1j * phase)).astype(numpy.complex128)
     shift_yx = (2.0, -3.0)  # integer pixels keeps interpolation noise low
-    moving_layer = _fft_shift_2d(reference_layer, shift_yx=shift_yx)
+    reference_layer, moving_layer = _shifted_crops(canvas, shift_yx, (height, width))
+    amplitude = numpy.abs(reference_layer)
 
     pixel_geom = PixelGeometry(width_m=1.0e-9, height_m=1.0e-9)
     center = ObjectCenter(x_m=0.0, y_m=0.0)
@@ -211,7 +236,9 @@ def test_align_objects_preserves_complex_phase() -> None:
     )
     moving = Object(array=moving_layer[numpy.newaxis], pixel_geometry=pixel_geom, center=center)
 
-    _, aligned = align_objects(reference, moving)
+    # The feature fades out before the frame edge, so no taper is needed, and without one
+    # the estimate is exact; this test is about the shift preserving phase, not the estimate.
+    _, aligned = align_objects(reference, moving, taper_fraction=0.0)
     aligned_layer = aligned.get_array()[0]
 
     # Reference and aligned should match in both amplitude and phase across the support region.
@@ -224,8 +251,6 @@ def test_align_objects_preserves_complex_phase() -> None:
         numpy.angle(reference_layer)[support],
         atol=1.0e-5,
     )
-    # silence unused-rng warning
-    del rng
 
 
 def test_align_objects_new_center_independent_of_reference_center() -> None:
@@ -373,13 +398,12 @@ def test_align_objects_subpixel_alignment_survives_trimming() -> None:
     align_objects recovers the reference after center-cropping to the common
     shape and applying the sub-pixel Fourier shift.
     """
-    reference_layer = _make_gaussian_feature((1, 32, 32), center_yx=(16.0, 16.0), sigma_px=3.0)[0]
-    # Same content as reference, shifted sub-pixel; embed in a 34x34 array with a 1-pixel
-    # border on every side so center-cropping to 32x32 recovers the shifted content exactly.
+    canvas = _make_gaussian_feature((1, 96, 96), center_yx=(48.0, 48.0), sigma_px=3.0)[0]
+    # Same content as reference, shifted sub-pixel, cropped one pixel wider on every side
+    # so center-cropping to 32x32 recovers the shifted content exactly.
     shift_yx = (0.5, -0.25)
-    shifted_layer = _fft_shift_2d(reference_layer, shift_yx=shift_yx)
-    moving_layer_full = numpy.zeros((1, 34, 34), dtype=numpy.complex128)
-    moving_layer_full[0, 1:33, 1:33] = shifted_layer
+    reference_layer, moving_layer = _shifted_crops(canvas, shift_yx, (32, 32), (34, 34))
+    moving_layer_full = moving_layer[numpy.newaxis]
 
     pixel_geom = PixelGeometry(width_m=1.0e-9, height_m=1.0e-9)
     center = ObjectCenter(x_m=0.0, y_m=0.0)
@@ -421,10 +445,10 @@ def _phase_contrast_object(shape: tuple[int, int], seed: int) -> numpy.ndarray:
 )
 def test_estimate_shift_on_a_phase_only_object(quantity: RegistrationQuantity) -> None:
     """Amplitude is flat here, so a quantity that only sees it cannot register."""
-    shape = (64, 64)
-    reference_layer = _phase_contrast_object(shape, seed=3)
     shift_yx = (-1.5, 0.75)
-    moving_layer = _fft_shift_2d(reference_layer, shift_yx=shift_yx)
+    reference_layer, moving_layer = _shifted_crops(
+        _phase_contrast_object((192, 192), seed=3), shift_yx, (64, 64)
+    )
 
     pixel_geom = PixelGeometry(width_m=1.0e-9, height_m=1.0e-9)
     center = ObjectCenter(x_m=0.0, y_m=0.0)
@@ -438,6 +462,80 @@ def test_estimate_shift_on_a_phase_only_object(quantity: RegistrationQuantity) -
     # align_objects shifts the moving object back onto the reference, so the
     # estimate is the negative of the shift that produced it.
     numpy.testing.assert_allclose(estimated, (-shift_yx[0], -shift_yx[1]), atol=0.2)
+
+
+def _particles_on_vacuum(size: int, seed: int) -> numpy.ndarray:
+    """Weakly absorbing, phase-shifting particles scattered on vacuum near the canvas center."""
+    rng = numpy.random.default_rng(seed)
+    y, x = numpy.mgrid[:size, :size]
+    log_transmission = numpy.zeros((size, size), dtype=numpy.complex128)
+
+    for _ in range(30):
+        center_y, center_x = rng.uniform(size / 3 - 8, 2 * size / 3 + 8, size=2)
+        radius = rng.uniform(2.0, 5.0)
+        log_transmission += (-0.3 + 1.0j) * numpy.exp(
+            -((y - center_y) ** 2 + (x - center_x) ** 2) / (2 * radius**2)
+        )
+
+    return numpy.exp(log_transmission)
+
+
+@pytest.mark.parametrize('quantity', [RegistrationQuantity.COMPLEX, RegistrationQuantity.AMPLITUDE])
+def test_estimate_shift_on_particles_on_vacuum(quantity: RegistrationQuantity) -> None:
+    """Vacuum is a background both frames share at zero shift; it must not hold the estimate there.
+
+    Plain correlation of these broad blobs lands within a few tenths of a pixel; a
+    background left in, or a whitened spectrum, keeps the estimate near zero.
+    """
+    shift_yx = (2.4, -1.7)
+    reference_layer, moving_layer = _shifted_crops(
+        _particles_on_vacuum(192, seed=0), shift_yx, (64, 64)
+    )
+    pixel_geom = PixelGeometry(width_m=1.0e-9, height_m=1.0e-9)
+    center = ObjectCenter(x_m=0.0, y_m=0.0)
+    reference = Object(
+        array=reference_layer[numpy.newaxis], pixel_geometry=pixel_geom, center=center
+    )
+    moving = Object(array=moving_layer[numpy.newaxis], pixel_geometry=pixel_geom, center=center)
+
+    estimated = estimate_object_alignment_shift(reference, moving, registration_quantity=quantity)
+
+    # Both quantities land 0.28-0.31 px short along y and 0.18-0.19 px along x. An estimate
+    # held at zero misses by 1.7 px or more, so the bound separates the two with room for
+    # the blob draw, not with room for a defect.
+    numpy.testing.assert_allclose(estimated, (-shift_yx[0], -shift_yx[1]), atol=0.4)
+
+
+@pytest.mark.parametrize(
+    'quantity', [s for s in RegistrationQuantity if s is not RegistrationQuantity.PHASE]
+)
+def test_estimate_shift_is_invariant_to_a_global_phase_offset(
+    quantity: RegistrationQuantity,
+) -> None:
+    """A global phase offset is a reconstruction ambiguity; it must not move the estimate."""
+    reference_layer, moving_layer = _shifted_crops(
+        _particles_on_vacuum(192, seed=1), (1.3, 0.6), (64, 64)
+    )
+    pixel_geom = PixelGeometry(width_m=1.0e-9, height_m=1.0e-9)
+    center = ObjectCenter(x_m=0.0, y_m=0.0)
+    reference = Object(
+        array=reference_layer[numpy.newaxis], pixel_geometry=pixel_geom, center=center
+    )
+    estimates = [
+        estimate_object_alignment_shift(
+            reference,
+            Object(
+                array=moving_layer[numpy.newaxis] * numpy.exp(1j * offset_rad),
+                pixel_geometry=pixel_geom,
+                center=center,
+            ),
+            registration_quantity=quantity,
+        )
+        for offset_rad in (0.0, 0.7, 2.0, -2.9)
+    ]
+
+    for estimate in estimates[1:]:
+        numpy.testing.assert_allclose(estimate, estimates[0], atol=1.0e-12)
 
 
 def test_amplitude_quantity_cannot_register_a_phase_only_object() -> None:
@@ -471,7 +569,7 @@ def test_ramp_invariant_quantity_does_not_see_a_phase_ramp(
     moving_layer = _fft_shift_2d(reference_layer, shift_yx=shift_yx)
 
     row, column = numpy.mgrid[0 : shape[0], 0 : shape[1]]
-    ramp = numpy.exp(2j * numpy.pi * (3.0 * column / shape[1] - 2.0 * row / shape[0]))
+    ramp = numpy.exp(TWO_PI_J * (3.0 * column / shape[1] - 2.0 * row / shape[0]))
 
     pixel_geom = PixelGeometry(width_m=1.0e-9, height_m=1.0e-9)
     center = ObjectCenter(x_m=0.0, y_m=0.0)
@@ -531,16 +629,17 @@ class TestComputeObjectGeometry:
 
         geometry = compute_object_geometry(positions, probe)
 
-        # A single scan point has zero bounding-box extent, so the object is exactly
-        # the probe canvas centered on that point (rounded up by math.ceil).
-        assert geometry.width_px == 32
-        assert geometry.height_px == 32
+        # A single probe position has zero bounding-box extent, so the object is the probe
+        # canvas centered on that point, plus one pixel per even axis: the probe's axis,
+        # pixel N // 2, leaves it half a pixel longer before the axis than after.
+        assert geometry.width_px == 33
+        assert geometry.height_px == 33
         numpy.testing.assert_allclose(geometry.center_x_m, 5.0e-7)
         numpy.testing.assert_allclose(geometry.center_y_m, -3.0e-7)
         numpy.testing.assert_allclose(geometry.pixel_width_m, 1.0e-8)
         numpy.testing.assert_allclose(geometry.pixel_height_m, 1.0e-8)
 
-    def test_bounding_box_arithmetic_expands_canvas_by_scan_span(self) -> None:
+    def test_bounding_box_arithmetic_expands_canvas_by_position_span(self) -> None:
         probe = _make_probe_geometry(width_px=32, pixel_m=1.0e-8)
         # scan spans 200 nm in x, 100 nm in y around (100 nm, 50 nm)
         positions = _make_positions(
@@ -550,12 +649,19 @@ class TestComputeObjectGeometry:
 
         geometry = compute_object_geometry(positions, probe)
 
-        # width_m = scan_span + probe_width = 2e-7 + 32 * 1e-8 = 5.2e-7 -> 52 px
-        # height_m = scan_span + probe_height = 1e-7 + 32 * 1e-8 = 4.2e-7 -> 42 px
-        assert geometry.width_px == 52
-        assert geometry.height_px == 42
+        # width_m = position_span + probe_width = 2e-7 + 32 * 1e-8 = 5.2e-7 -> 52 px, + 1
+        # height_m = position_span + probe_height = 1e-7 + 32 * 1e-8 = 4.2e-7 -> 42 px, + 1
+        assert geometry.width_px == 53
+        assert geometry.height_px == 43
         numpy.testing.assert_allclose(geometry.center_x_m, 1.0e-7)
         numpy.testing.assert_allclose(geometry.center_y_m, 5.0e-8)
+
+    def test_an_odd_probe_needs_no_extra_pixel(self) -> None:
+        probe = _make_probe_geometry(width_px=31, pixel_m=1.0e-8)
+
+        geometry = compute_object_geometry(_make_positions((0.0, 0.0)), probe)
+
+        assert geometry.width_px == 31
 
     def test_padding_widens_the_canvas_on_both_sides(self) -> None:
         probe = _make_probe_geometry(width_px=32, pixel_m=1.0e-8)
@@ -668,7 +774,7 @@ def _make_smooth_object(
 ) -> Object:
     """A band-limited complex object, the content resampling is expected to preserve."""
     y, x = numpy.mgrid[:height_px, :width_px]
-    amplitude = 1.0 - 0.1 * numpy.cos(2.0 * numpy.pi * x / 40.0)
+    amplitude = 1.0 - 0.1 * numpy.cos(TWO_PI * x / 40.0)
     phase = 0.01 * (x + y)
     array = (amplitude * numpy.exp(1j * phase))[numpy.newaxis, ...]
     return Object(
@@ -681,7 +787,7 @@ def _make_smooth_object(
 def test_resample_to_the_same_pixel_size_returns_the_input_itself() -> None:
     obj = _make_smooth_object()
     same = resample_object_to_pixel_size(obj, PixelGeometry(width_m=2.0e-8, height_m=2.0e-8))
-    # Identity, not equality: PCHIP at its own nodes is exact only to round-off, so the
+    # Identity, not equality: the spline at its own nodes is exact only to round-off, so the
     # tolerance guard is what makes a repeated rebuild non-destructive.
     assert same is obj
 
@@ -712,25 +818,66 @@ def test_resample_round_trip_recovers_smooth_content() -> None:
     back = resample_object_to_pixel_size(fine, PixelGeometry(width_m=2.0e-8, height_m=2.0e-8))
 
     assert back.get_array().shape == obj.get_array().shape
-    # The border samples the vacuum fill beyond the source, so compare the interior.
-    error = numpy.abs(back.get_array() - obj.get_array())[:, 2:-2, 2:-2]
-    assert error.max() < 1.0e-3
+    # The fine grid reaches half a pixel past the source into the vacuum fill, and the cubic
+    # spline spreads that sliver a few pixels inward, decaying about fourfold per pixel, so
+    # compare from four pixels in.
+    error = numpy.abs(back.get_array() - obj.get_array())[:, 4:-4, 4:-4]
+    assert error.max() < 1.0e-4
 
 
-def test_resample_of_a_monotone_ramp_does_not_overshoot() -> None:
-    """The property PCHIP is chosen for; an unconstrained cubic fails this."""
-    ramp = numpy.linspace(0.0, 1.0, 64)[None, :] * numpy.ones((64, 1))
-    obj = Object(
-        array=(ramp + 0j)[numpy.newaxis, ...],
-        pixel_geometry=PixelGeometry(width_m=2.0e-8, height_m=2.0e-8),
-        center=ObjectCenter(x_m=0.0, y_m=0.0),
+def test_resample_commutes_with_a_global_phase() -> None:
+    """A reconstruction's global phase is arbitrary, so resampling must not depend on it."""
+    obj = _make_smooth_object()
+    phase = numpy.exp(0.9j)
+    rotated = Object(
+        array=phase * obj.get_array(),
+        pixel_geometry=obj.get_pixel_geometry(),
+        center=obj.get_center(),
+    )
+    target = ObjectGeometry(
+        width_px=80,
+        height_px=80,
+        pixel_width_m=1.3e-8,
+        pixel_height_m=1.3e-8,
+        center_x_m=1.0e-6,
+        center_y_m=-2.0e-6,
     )
 
-    resampled = resample_object_to_pixel_size(obj, PixelGeometry(width_m=1.3e-8, height_m=1.3e-8))
-    interior = resampled.get_array().real[:, 2:-2, 2:-2]
+    numpy.testing.assert_allclose(
+        resample_object(rotated, target).get_array(),
+        phase * resample_object(obj, target).get_array(),
+        atol=1e-12,
+    )
 
-    assert interior.min() >= 0.0
-    assert interior.max() <= 1.0
+
+def test_resample_keeps_fringes() -> None:
+    """A strain-like phase grating, compared with the field itself at the target pitch."""
+    pixel_m = 2.0e-8
+
+    def grating(x_px: numpy.ndarray, y_px: numpy.ndarray) -> numpy.ndarray:
+        return numpy.exp(1.5j * numpy.sin(TWO_PI * (x_px + 0.3 * y_px) / 9.0))
+
+    y, x = numpy.mgrid[:64, :64] - 31.5
+    obj = Object(
+        array=grating(x, y)[numpy.newaxis, ...],
+        pixel_geometry=PixelGeometry(width_m=pixel_m, height_m=pixel_m),
+        center=ObjectCenter(x_m=0.0, y_m=0.0),
+    )
+    target = ObjectGeometry(
+        width_px=48,
+        height_px=48,
+        pixel_width_m=0.73 * pixel_m,
+        pixel_height_m=0.73 * pixel_m,
+        center_x_m=0.0,
+        center_y_m=0.0,
+    )
+    target_y, target_x = 0.73 * (numpy.mgrid[:48, :48] - 23.5)
+
+    resampled = resample_object(obj, target).get_array()[0]
+    expected = grating(target_x, target_y)
+    error = numpy.linalg.norm(resampled - expected) / numpy.linalg.norm(expected)
+
+    assert error < 2.0e-2
 
 
 def test_resample_passes_through_an_object_without_a_pixel_geometry() -> None:

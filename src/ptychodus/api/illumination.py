@@ -12,12 +12,14 @@ import scipy.ndimage
 import scipy.signal
 from scipy.spatial import KDTree
 
+from .accumulate import compute_i0_scale
 from .typing import RealArrayType
 from .geometry import PixelGeometry
 from .object import ObjectCenter
 from .patch import accumulate_probe_intensity, iter_probe_patches
 from .product import Product
 from .propagate import compute_product_geometry
+from .constants import PI
 
 
 @dataclass(frozen=True)
@@ -78,32 +80,32 @@ class IlluminationMap:
 def compute_illumination_map(
     product: Product,
     *,
-    probe_photon_counts_by_index: Mapping[int, float] | None = None,
+    i0_by_index: Mapping[int, float] | None = None,
 ) -> IlluminationMap:
     """Build a per-object-pixel photon-count canvas by summing the subpixel-shifted
-    probe intensities at every scan position, packaged with the metadata needed to
+    probe intensities at every probe position, packaged with the metadata needed to
     derive fluence and dose quantities.
 
-    Pass ``probe_photon_counts_by_index`` (per-scan-index photon counts) to weight
-    each scan-point contribution by its true exposure. Weights are normalized to
-    the mean of the provided counts so the total photon budget across the canvas
-    matches the uniform-weight case; a scan index missing from the mapping gets
-    the unit weight. Without a mapping the accumulation is uniform, matching the
-    prior behavior.
+    Pass ``i0_by_index`` (I0 readings keyed by scan index) to weight each
+    probe-position contribution by its exposure, ``I0_j / mean(I0)`` -- the inverse of
+    :func:`~ptychodus.api.accumulate.compute_i0_scale`, under the same rule: the mean is
+    over the usable (finite, positive) readings paired with the probe positions, so the
+    photon budget across the canvas matches the uniform-weight case, and a position
+    whose reading is unusable or missing takes unit weight. Without a mapping the
+    accumulation is uniform.
     """
     object_geometry = product.object_.get_geometry()
     weights: RealArrayType | None = None
 
-    if probe_photon_counts_by_index:
-        mean_counts = float(numpy.mean(list(probe_photon_counts_by_index.values())))
-
-        if mean_counts > 0.0:
-            weights = numpy.array(
-                [
-                    probe_photon_counts_by_index.get(position.index, mean_counts) / mean_counts
-                    for position in product.probe_positions
-                ]
-            )
+    if i0_by_index:
+        position_indexes = numpy.array(
+            [position.index for position in product.probe_positions], dtype=numpy.intp
+        )
+        weights = 1.0 / compute_i0_scale(
+            position_indexes,
+            numpy.fromiter(i0_by_index.keys(), dtype=numpy.intp),
+            numpy.fromiter(i0_by_index.values(), dtype=numpy.float64),
+        )
 
     canvas = accumulate_probe_intensity(product, weights=weights)
 
@@ -177,7 +179,7 @@ def _compute_pairwise_overlap(
     if pairs.size == 0:
         return overlap
 
-    probe = product.probes.get_probe_no_opr()
+    probe = product.probes.get_mean_probe()
     pixel_geometry = probe.get_pixel_geometry()
     footprint = probe.get_intensity()
     # Linear (zero-padded) autocorrelation, so lag (0, 0) lands at (height_px - 1, width_px - 1).
@@ -225,7 +227,7 @@ class ProbeOverlapMetrics:
     """Participation-ratio area of the accumulated illumination canvas."""
 
     num_positions: int
-    """Number of scan positions the metrics were computed over."""
+    """Number of probe positions the metrics were computed over."""
 
     pixel_geometry: PixelGeometry
     """Object pixel geometry, matching :attr:`redundancy`."""
@@ -236,17 +238,17 @@ class ProbeOverlapMetrics:
     @property
     def effective_probe_diameter_m(self) -> float:
         """Diameter of the disc whose area is :attr:`effective_probe_area_m2`."""
-        return 2.0 * math.sqrt(self.effective_probe_area_m2 / math.pi)
+        return 2.0 * math.sqrt(self.effective_probe_area_m2 / PI)
 
     @property
     def effective_step_size_m(self) -> float:
-        """Side of the square whose area is the covered area per scan position."""
+        """Side of the square whose area is the covered area per probe position."""
         return math.sqrt(self.effective_covered_area_m2 / self.num_positions)
 
     @property
     def areal_redundancy(self) -> float:
         """Total probe footprint area divided by the area actually covered: the number of
-        probes illuminating a typical point. Only meaningful for many scan positions."""
+        probes illuminating a typical point. Only meaningful for many probe positions."""
         if not self.effective_covered_area_m2 > 0.0:
             return float('nan')
 
@@ -296,25 +298,6 @@ class ProbeOverlapMetrics:
 
         return float(numpy.max(self.pairwise_overlap_by_position))
 
-    def save_npz(self, file_path: Path) -> None:
-        numpy.savez_compressed(
-            file_path,
-            allow_pickle=False,
-            redundancy=self.redundancy,
-            pairwise_overlap_by_position=self.pairwise_overlap_by_position,
-            effective_probe_area_m2=self.effective_probe_area_m2,
-            effective_covered_area_m2=self.effective_covered_area_m2,
-            effective_probe_diameter_m=self.effective_probe_diameter_m,
-            effective_step_size_m=self.effective_step_size_m,
-            areal_redundancy=self.areal_redundancy,
-            equivalent_linear_overlap=self.equivalent_linear_overlap,
-            num_positions=self.num_positions,
-            pixel_height_m=self.pixel_geometry.height_m,
-            pixel_width_m=self.pixel_geometry.width_m,
-            center_x_m=self.center.x_m,
-            center_y_m=self.center.y_m,
-        )
-
 
 def compute_probe_overlap(
     product: Product, *, roundoff_floor: float = 1.0e-12
@@ -336,7 +319,7 @@ def compute_probe_overlap(
     weakly constrained points that a global average hides.
 
     The pairwise numerator is sampled from the autocorrelation of the representative
-    probe returned by :meth:`ProbeEnsemble.get_probe_no_opr`, which keeps the cost at
+    probe returned by :meth:`ProbeEnsemble.get_mean_probe`, which keeps the cost at
     ``O(N log N)`` instead of ``O(N^2)``; orthogonal-probe-relaxation variation between
     positions therefore affects the exact per-position normalization but not the shared
     numerator. Treat the pairwise numbers as a scan-geometry diagnostic rather than a
@@ -393,7 +376,7 @@ def compute_probe_overlap(
         pairwise_overlap_by_position=_compute_pairwise_overlap(
             product,
             footprint_power,
-            neighbor_radius_m=2.0 * math.sqrt(effective_probe_area_m2 / math.pi),
+            neighbor_radius_m=2.0 * math.sqrt(effective_probe_area_m2 / PI),
         ),
         effective_probe_area_m2=effective_probe_area_m2,
         effective_covered_area_m2=_participation_ratio(canvas) * pixel_area_m2,

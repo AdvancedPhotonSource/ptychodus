@@ -26,14 +26,13 @@ from PyQt5.QtWidgets import (
 )
 
 from . import resources  # noqa
-from .agent import AgentView, AgentChatView
 from .diffraction import DiffractionView, DiffractionImageView
 from .fluorescence import FluorescenceView
+from .dashboard import PlotView
 from .image import ImageView
 from .product import ProductRightPanelView, ProductView, ProductVisualizationView
 from .processing import ProcessingStatusView
 from .repository import RepositoryTableView, RepositoryTreeView
-from .probe_positions import ProbePositionsPlotView
 from .settings import SettingsView
 
 logger = logging.getLogger(__name__)
@@ -224,7 +223,7 @@ class ViewCore(QMainWindow):
         )
 
         self.probe_positions_view = RepositoryTableView()
-        self.probe_positions_plot_view = ProbePositionsPlotView()
+        self.probe_positions_plot_view = PlotView()
         self.positions_action = self.navigation.add_panel(
             QIcon(':/icons/positions'),
             'Positions',
@@ -277,15 +276,6 @@ class ViewCore(QMainWindow):
             right=self.genesis_status_view,
         )
 
-        self.automation_view = QWidget()
-        self.automation_widget = QWidget()
-        self.automation_action = self.navigation.add_panel(
-            QIcon(':/icons/automate'),
-            'Automation',
-            left=self.automation_view,
-            right=self.automation_widget,
-        )
-
         self.fluorescence_view = FluorescenceView()
         self.fluorescence_image_view = ImageView()
         self.fluorescence_action = self.navigation.add_panel(
@@ -293,15 +283,6 @@ class ViewCore(QMainWindow):
             'Fluorescence',
             left=self.fluorescence_view,
             right=self.fluorescence_image_view,
-        )
-
-        self.agent_view = AgentView()
-        self.agent_chat_view = AgentChatView()
-        self.agent_action = self.navigation.add_panel(
-            QIcon(':/icons/sparkles'),
-            'Agent',
-            left=self.agent_view,
-            right=self.agent_chat_view,
         )
 
         #####
@@ -325,7 +306,7 @@ class ViewCore(QMainWindow):
         )
         # Children of Processing.
         self.navigation.add_subview_group(
-            child_actions=(self.globus_action, self.genesis_action, self.automation_action),
+            child_actions=(self.globus_action, self.genesis_action),
             insert_before=self.fluorescence_action,
             child_icon_size=QSize(24, 24),
         )

@@ -27,10 +27,11 @@ from .typing import (
     RealArrayType,
 )
 from .diffraction import BadPixels, DiffractionPatterns
-from .illumination import IlluminationMap
+from .illumination import IlluminationMap, compute_illumination_map
 from .patch import accumulate_probe_intensity
 from .simulate.diffraction import generate_diffraction_data
 from .geometry import PixelGeometry
+from .moments import compute_ring_indexes
 from .object import (
     ObjectCenter,
     RegistrationQuantity,
@@ -38,9 +39,10 @@ from .object import (
     estimate_object_alignment_shift,
     shift_object,
 )
-from .probe import Probe, ProbeEnsemble, shift_probe
+from .probe import Probe, shift_probe
 from .product import Product
 from .reconstruct import ReconstructionAmbiguities
+from .constants import PI
 
 logger = logging.getLogger(__name__)
 
@@ -55,8 +57,7 @@ def _validate_weights(
     weights_arr = numpy.asarray(weights, dtype=numpy.float64)
     if weights_arr.shape != expected_shape:
         raise ValueError(
-            f'weights shape {weights_arr.shape} does not match'
-            f' object layer 0 shape {expected_shape}!'
+            f'weights shape {weights_arr.shape} does not match object shape {expected_shape}!'
         )
     if not numpy.all(numpy.isfinite(weights_arr)):
         raise ValueError('weights must all be finite!')
@@ -80,7 +81,8 @@ def _estimate_phase_offset_and_ramp(
     high-frequency content; its magnitude provides the natural amplitude
     weighting. The ramp is recovered from per-pixel complex differences along
     each axis (so unwrapping is unnecessary), then ``phi`` is recovered as the
-    weighted circular mean of the de-ramped signal.
+    weighted circular mean of the de-ramped signal. The differences recover a ramp only
+    while it advances by less than pi per pixel; a steeper one aliases.
     """
     # Differential phase along x: arg(S[:, x+1] * conj(S[:, x])) carries
     # k_x * pixel_width_m modulo 2pi without ever wrapping per-pair.
@@ -125,8 +127,14 @@ def estimate_reconstruction_ambiguities(
 ) -> ReconstructionAmbiguities:
     """Estimate the ambiguities present in ``product``.
 
-    Without ``reference``: estimate ``(phi, k_x, k_y)`` that flatten layer
-    0's phase in the amplitude-weighted circular-mean sense.
+    The estimate is fitted to the projection of the object -- the product of its
+    layers, :meth:`Object.get_layers_flattened` -- which every multislice
+    reconstruction of the same sample shares however it splits the phase between
+    slices. :meth:`ReconstructionAmbiguities.standardize_product` applies the
+    correction to layer 0, which corrects that projection exactly.
+
+    Without ``reference``: estimate ``(phi, k_x, k_y)`` that flatten the projected
+    phase in the amplitude-weighted circular-mean sense.
     ``object_scale_factor`` is fixed at ``1.0`` because there is no
     reference amplitude to normalize against.
 
@@ -134,8 +142,8 @@ def estimate_reconstruction_ambiguities(
     on ``product`` such that
     ``estimate.standardize_product(product)`` best matches ``reference`` in
     the weighted least-squares sense. The two products must agree in
-    layer-0 shape and object pixel geometry. The driving signal becomes
-    ``S = product[0] * conj(reference[0])``, whose phase is exactly
+    object shape and pixel geometry. The driving signal becomes
+    ``S = projection * conj(reference projection)``, whose phase is exactly
     ``phi + k_x*x + k_y*y`` and whose magnitude ``|product| * |reference|``
     provides natural amplitude weighting (pixels where either product is
     weak contribute little).
@@ -145,32 +153,37 @@ def estimate_reconstruction_ambiguities(
     of zero amplitude contribute exactly zero to the relevant sums and are
     therefore ignored automatically.
 
+    The ramp is measured from the phase step between neighbouring pixels, so it must
+    advance by less than pi per pixel along each axis (``|k_x| * dx < pi``, likewise in
+    y); a steeper ramp aliases to a shallower one. A mean phase gradient genuinely in
+    the sample is indistinguishable from the ramp ambiguity and is removed with it.
+
     Args:
         product: Product whose ambiguities are being measured. The result
             is returned in this product's coordinate frame.
         reference: Optional anchor product. When supplied, the scale factor
             is estimated too; when ``None``, scale is fixed at ``1.0``.
         weights: Optional non-negative per-pixel weight array, shape
-            ``(height_px, width_px)`` matching layer 0. Multiplies the
+            ``(height_px, width_px)`` matching the object. Multiplies the
             natural amplitude weighting. Pass a 0/1 mask to restrict the
             estimate to a region of interest.
     """
     obj = product.object_
-    layer_zero = obj.get_array()[0].astype(numpy.complex128)
+    projection = obj.get_layers_flattened().astype(numpy.complex128)
     pixel_geometry = obj.get_pixel_geometry()
     coords = obj.get_geometry().get_transverse_coordinates()
-    weights_arr = _validate_weights(weights, layer_zero.shape)
+    weights_arr = _validate_weights(weights, projection.shape)
 
     if reference is None:
-        ref_layer_zero = None
-        signal = layer_zero
+        ref_projection = None
+        signal = projection
     else:
         ref_obj = reference.object_
         ref_shape = ref_obj.get_array().shape[-2:]
 
-        if ref_shape != layer_zero.shape:
+        if ref_shape != projection.shape:
             raise ValueError(
-                f'Object layer-0 shape mismatch: reference {ref_shape} vs product {layer_zero.shape}!'
+                f'Object shape mismatch: reference {ref_shape} vs product {projection.shape}!'
             )
 
         ref_pixel_geometry = ref_obj.get_pixel_geometry()
@@ -180,8 +193,8 @@ def estimate_reconstruction_ambiguities(
                 f'Object pixel geometry mismatch: reference {ref_pixel_geometry} vs product {pixel_geometry}!'
             )
 
-        ref_layer_zero = ref_obj.get_array()[0].astype(numpy.complex128)
-        signal = layer_zero * numpy.conj(ref_layer_zero)
+        ref_projection = ref_obj.get_layers_flattened().astype(numpy.complex128)
+        signal = projection * numpy.conj(ref_projection)
 
     phi, k_x, k_y = _estimate_phase_offset_and_ramp(
         signal=signal,
@@ -192,14 +205,14 @@ def estimate_reconstruction_ambiguities(
         position_y_m=coords.y_m,
     )
 
-    if ref_layer_zero is None:
+    if ref_projection is None:
         s = 1.0
     else:
         # Weighted-LS solution for s in product ≈ s * exp(i(phi + k·r)) * ref:
         # s = Re(sum w * signal * exp(-i(phi + ramp))) / sum(w * |ref|^2).
         ramp = k_x * coords.x_m + k_y * coords.y_m
         correction = numpy.exp(-1j * (phi + ramp))
-        ref_intensity = numpy.square(numpy.abs(ref_layer_zero))
+        ref_intensity = numpy.square(numpy.abs(ref_projection))
 
         if weights_arr is None:
             numerator = numpy.real(numpy.sum(signal * correction))
@@ -216,7 +229,7 @@ def estimate_reconstruction_ambiguities(
         # Convention: keep object_scale_factor > 0. Fold any sign flip into phi.
         if s < 0.0:
             s = -s
-            phi = phi + numpy.pi
+            phi = phi + PI
 
     return ReconstructionAmbiguities(
         object_scale_factor=float(s),
@@ -299,7 +312,7 @@ def compute_object_comparison(
         upsample_factor: Sub-pixel precision for the phase-cross-correlation
             registration.
         weights: Optional non-negative per-pixel weights for the ambiguity
-            estimate, shape ``(height_px, width_px)`` matching layer 0. Pass
+            estimate, shape ``(height_px, width_px)`` matching the object. Pass
             a 0/1 mask to restrict the estimate to a region of interest.
         registration_quantity: Which quantity derived from the complex object is
             correlated; see :class:`ptychodus.api.object.RegistrationQuantity`.
@@ -428,27 +441,16 @@ class ProbeComparison:
     object_shift_x_px: float
     """Horizontal translation that registered the objects, in pixels.
 
-    When the reconstructions share their scan positions, a shared translation of object
+    When the reconstructions share their probe positions, a shared translation of object
     and probe is itself an ambiguity, and the two shifts agree. A large difference means
     the reconstructions disagree about the positions rather than about the probe.
     """
     object_shift_y_px: float
     """Vertical translation that registered the objects, in pixels."""
+    reference_probe: Probe
+    """The reference probe the test was compared against, :meth:`ProbeEnsemble.get_mean_probe`."""
     test_probe: Probe
     """The test probe, standardized and registered onto the reference."""
-
-
-def _representative_probe(probes: ProbeEnsemble) -> Probe:
-    """Return one probe standing for the ensemble: the OPR mean, or the probe itself."""
-    opr_weights = probes.get_opr_weights_or_none()
-    probe = probes.get_probe_no_opr()
-
-    if opr_weights is None:
-        return probe
-
-    array = probe.get_array().copy()
-    array[0, :, :] = probes.compose_opr_field(opr_weights.mean(axis=0))
-    return Probe(array, probes.get_pixel_geometry())
 
 
 def compute_probe_comparison(
@@ -479,8 +481,8 @@ def compute_probe_comparison(
         ValueError: If the probes differ in shape or pixel geometry, or either carries
             no power.
     """
-    reference_probe = _representative_probe(reference.probes)
-    test_raw = _representative_probe(test.probes)
+    reference_probe = reference.probes.get_mean_probe()
+    test_raw = test.probes.get_mean_probe()
 
     if reference_probe.get_array().shape[-2:] != test_raw.get_array().shape[-2:]:
         raise ValueError(
@@ -494,11 +496,16 @@ def compute_probe_comparison(
             f' vs test {test_raw.get_pixel_geometry()}!'
         )
 
+    # Refused before either registration, which has nothing to correlate in an empty probe.
+    for probe in (reference_probe, test_raw):
+        if not numpy.any(probe.get_array()):
+            raise ValueError('Cannot compare probes: a probe carries no power.')
+
     object_comparison = compute_object_comparison(
         reference, test, upsample_factor=upsample_factor, weights=weights
     )
     standardized_test = object_comparison.ambiguities.standardize_product(test)
-    test_probe = _representative_probe(standardized_test.probes)
+    test_probe = standardized_test.probes.get_mean_probe()
 
     # Plain rather than phase-normalized cross-correlation: a probe's intensity is smooth
     # and sits well inside its frame, so whitening its spectrum only amplifies the weak
@@ -539,6 +546,7 @@ def compute_probe_comparison(
         probe_shift_y_px=probe_shift_y_px,
         object_shift_x_px=object_comparison.shift_x_px,
         object_shift_y_px=object_comparison.shift_y_px,
+        reference_probe=reference_probe,
         test_probe=test_probe,
     )
 
@@ -667,8 +675,8 @@ def _compute_ring_geometry(
         if bin_size_per_m <= 0.0:
             raise ValueError('Arrays must have at least two pixels along one axis!')
 
-        rings = numpy.floor(inside_radii_per_m / bin_size_per_m + ring_edge_tolerance).astype(
-            numpy.intp, copy=False
+        rings = compute_ring_indexes(
+            inside_radii_per_m, bin_size_per_m, ring_edge_tolerance=ring_edge_tolerance
         )
         resolved_num_bins = int(rings.max()) + 1
     else:
@@ -677,8 +685,8 @@ def _compute_ring_geometry(
 
         resolved_num_bins = num_bins
         bin_size_per_m = nyquist_per_m / num_bins
-        rings = numpy.floor(inside_radii_per_m / bin_size_per_m + ring_edge_tolerance).astype(
-            numpy.intp, copy=False
+        rings = compute_ring_indexes(
+            inside_radii_per_m, bin_size_per_m, ring_edge_tolerance=ring_edge_tolerance
         )
         numpy.clip(rings, 0, num_bins - 1, out=rings)
 
@@ -1008,8 +1016,10 @@ def compute_power_spectral_density(
     The 2D density is ``dx dy |F|^2 / (N mean(w^2))``. Dividing by the mean
     squared window compensates the power the apodization removes, so the
     reported level does not depend on the window choice. Because nothing is
-    zero-padded, Parseval holds exactly: integrating the unwindowed density over
-    spatial frequency recovers ``mean(|array - mean(array)|^2)``. Units are the
+    zero-padded, Parseval holds exactly for the 2D density: integrating it, unwindowed,
+    over the whole frequency grid recovers ``mean(|array - mean(array)|^2)``. The radial
+    profile covers only the inscribed Nyquist circle, so integrating it omits the power
+    in the grid's corners. Units are the
     input units squared times m^2; a reconstructed object is a dimensionless
     complex transmission, so the result is in m^2.
 
@@ -1110,14 +1120,13 @@ def _largest_true_rectangle(mask: BooleanArrayType) -> tuple[int, int, int, int]
     """
     grid = numpy.asarray(mask, dtype=bool)
     height_px, width_px = grid.shape
-    heights = [0] * (width_px + 1)
+    column_heights = numpy.zeros(width_px + 1, dtype=numpy.intp)
     best_area = 0
     best = (0, 0, 0, 0)
 
     for row in range(height_px):
-        for column in range(width_px):
-            heights[column] = heights[column] + 1 if grid[row, column] else 0
-
+        column_heights[:width_px] = numpy.where(grid[row], column_heights[:width_px] + 1, 0)
+        heights = column_heights.tolist()
         stack: list[int] = []
 
         for column in range(width_px + 1):
@@ -1144,6 +1153,7 @@ def compute_illumination_scoring_region(
     smoothing_px: float = 0.0,
     taper_fraction: float = 0.2,
     min_region_px: int = 8,
+    roundoff_floor: float = 1.0e-12,
 ) -> ScoringRegion:
     """Derive a rectangular, tapered scoring window from where the probe actually was.
 
@@ -1155,8 +1165,9 @@ def compute_illumination_scoring_region(
     both.
 
     The mask is ``photon_number > threshold_fraction * mean(photon_number)``
-    over the illuminated pixels, optionally smoothed and eroded to pull the
-    boundary in off the ragged edge of the outermost probe positions, and then
+    over the illuminated pixels -- those above ``roundoff_floor`` times the
+    peak -- optionally smoothed and eroded to pull the boundary in off the
+    ragged edge of the outermost probe positions, and then
     reduced to its largest inscribed rectangle so the result is still FFT-able.
     The rectangle is finally multiplied by a Tukey taper.
 
@@ -1177,12 +1188,16 @@ def compute_illumination_scoring_region(
         min_region_px: Smallest rectangle edge, in pixels, worth returning.
             Below this an FFT has too few rings to say anything, and the
             caller is better off scoring the whole array.
+        roundoff_floor: Fraction of the peak below which a pixel counts as
+            unilluminated. Subpixel Fourier shifts leave round-off of order 1e-16
+            relative to the peak on pixels no probe reaches; counted as illuminated,
+            they would lower the mean and with it the threshold. The default sits
+            far under any physical signal and far over double-precision round-off.
 
     Raises:
         ValueError: If the illumination map is smaller than ``array_shape``,
             carries no photons, or leaves a rectangle too small to carry a
-            meaningful spectrum. Callers are expected to catch the last case
-            and fall back to scoring the whole array.
+            meaningful spectrum.
     """
     photon_number = numpy.asarray(illumination_map.photon_number, dtype=float)
     target_height_px, target_width_px = array_shape
@@ -1205,7 +1220,7 @@ def compute_illumination_scoring_region(
     if smoothing_px > 0.0:
         photon_number = gaussian_filter(photon_number, smoothing_px)
 
-    illuminated = photon_number > 0.0
+    illuminated = photon_number > numpy.max(photon_number) * roundoff_floor
 
     if not illuminated.any():
         raise ValueError('Illumination map carries no photons!')
@@ -1241,6 +1256,40 @@ def compute_illumination_scoring_region(
         column_begin=column_begin,
         column_end=column_end,
         weights=weights,
+    )
+
+
+def compute_product_scoring_region(
+    product: Product,
+    array_shape: tuple[int, int],
+    *,
+    erosion_divisor: int = 8,
+) -> ScoringRegion:
+    """Derive the region to score ``product``'s object over from its own illumination.
+
+    The illumination map of the product's probe and probe positions is reduced by
+    :func:`compute_illumination_scoring_region`, with the mask eroded by the probe
+    extent divided by ``erosion_divisor``. The outermost probe positions leave a rim
+    that only part of the probe ever covered, so the photon count there is real but
+    the reconstruction is not converged.
+
+    Args:
+        product: Supplies the probe and probe positions that define the illuminated area.
+        array_shape: Shape of the object array the region will be applied to.
+        erosion_divisor: Erode the illuminated mask by the smaller probe extent divided
+            by this. Larger values erode less.
+
+    Raises:
+        ValueError: If ``erosion_divisor`` is not positive, or the product's
+            illumination leaves no region worth scoring.
+    """
+    if erosion_divisor < 1:
+        raise ValueError(f'erosion_divisor must be positive, got {erosion_divisor}!')
+
+    illumination_map = compute_illumination_map(product)
+    probe_extent_px = min(product.probes.width_px, product.probes.height_px)
+    return compute_illumination_scoring_region(
+        illumination_map, array_shape, erosion_px=probe_extent_px // erosion_divisor
     )
 
 
@@ -1324,13 +1373,19 @@ def compute_peak_signal_to_noise_ratio(
     Real-valued inputs only. When ``data_range`` is ``None``, infers
     ``reference.max() - reference.min()`` so floating-point inputs do not
     trigger scikit-image's data-range warning. Returns ``+inf`` when the two
-    arrays are identical.
+    arrays are identical, and NaN when the data range is not positive -- a constant
+    reference, say -- since there is no peak to measure the error against.
     """
     if reference.shape != test.shape:
         raise ValueError(f'Arrays must have same shape; got {reference.shape} vs {test.shape}!')
 
     effective_range = _infer_data_range(reference) if data_range is None else data_range
-    return float(peak_signal_noise_ratio(reference, test, data_range=effective_range))
+
+    if not effective_range > 0.0:
+        return float('nan')
+
+    with numpy.errstate(divide='ignore'):  # identical arrays divide by a zero error
+        return float(peak_signal_noise_ratio(reference, test, data_range=effective_range))
 
 
 def compute_structural_similarity(
@@ -1343,12 +1398,17 @@ def compute_structural_similarity(
 
     Real-valued inputs only. When ``data_range`` is ``None``, infers
     ``reference.max() - reference.min()``. Returns a scalar in ``[-1, 1]``;
-    ``1.0`` for identical inputs.
+    ``1.0`` for identical inputs, and NaN when the data range is not positive, which
+    leaves the index's stabilizing constants at zero and its ratio undefined.
     """
     if reference.shape != test.shape:
         raise ValueError(f'Arrays must have same shape; got {reference.shape} vs {test.shape}!')
 
     effective_range = _infer_data_range(reference) if data_range is None else data_range
+
+    if not effective_range > 0.0:
+        return float('nan')
+
     return float(structural_similarity(reference, test, data_range=effective_range))
 
 
@@ -1357,6 +1417,7 @@ def compute_normalized_mutual_information(
     test: RealArrayType,
     *,
     bins: int = 100,
+    relative_range_floor: float = 1e-6,
 ) -> float:
     """Normalized mutual information via :func:`skimage.metrics.normalized_mutual_information`.
 
@@ -1366,12 +1427,123 @@ def compute_normalized_mutual_information(
     SSIM/PSNR, NMI is insensitive to monotonic intensity remappings, so it
     scores residual amplitude scale ambiguity less harshly. ``bins`` controls
     the joint-histogram resolution; the scikit-image default of 100 is
-    preserved.
+    preserved. Returns NaN for a constant reference, which carries no information
+    for the test to share: one whose range is at most ``relative_range_floor`` times
+    its largest magnitude, which counts a constant rounded to single precision, such as
+    a pure-phase object's amplitude, as the constant it is.
     """
     if reference.shape != test.shape:
         raise ValueError(f'Arrays must have same shape; got {reference.shape} vs {test.shape}!')
 
+    if not numpy.ptp(reference) > relative_range_floor * numpy.max(numpy.abs(reference)):
+        return float('nan')
+
     return float(normalized_mutual_information(reference, test, bins=bins))
+
+
+@dataclass(frozen=True)
+class PixelwiseMetrics:
+    """Pixelwise agreement of two real images of the same quantity, after any alignment."""
+
+    root_mean_square_error: float
+    """``sqrt(mean((test - reference)**2))``, in the images' units."""
+    mean_absolute_error: float
+    """``mean(|test - reference|)``, in the images' units."""
+    peak_signal_to_noise_ratio_dB: float  # noqa: N815
+    """Peak signal-to-noise ratio over the data range; ``inf`` for identical images, NaN
+    when the data range is not positive."""
+    structural_similarity: float
+    """Mean structural similarity, in ``[-1, 1]``; NaN when the images are too small or
+    the data range is not positive."""
+    normalized_mutual_information: float
+    """Studholme normalized mutual information, from 1 (independent) to 2 (identical);
+    NaN for a constant reference."""
+
+
+def compute_pixelwise_metrics(
+    reference: RealArrayType,
+    test: RealArrayType,
+    *,
+    mask: BooleanArrayType | None = None,
+    data_range: float | None = None,
+) -> PixelwiseMetrics:
+    """Score ``test`` against ``reference`` pixel by pixel.
+
+    Every metric is taken over the pixels ``mask`` selects, or over all of them. The
+    structural similarity is computed on the whole images, since its window needs
+    neighbours, and its per-pixel map is averaged over the mask; it is NaN when either
+    side of the images is shorter than the 7-pixel window. A reference constant over the
+    scored pixels has no data range, so without an explicit ``data_range`` the peak
+    signal-to-noise ratio, structural similarity and mutual information are NaN.
+
+    Args:
+        reference: The image treated as ground truth.
+        test: The image being evaluated, the same shape as ``reference``.
+        mask: Optional pixels to score.
+        data_range: Span of values the peak signal-to-noise ratio and structural
+            similarity are measured against; ``None`` takes the reference's span over
+            the scored pixels.
+
+    Raises:
+        ValueError: If the shapes differ or the mask selects no pixel.
+    """
+    if reference.shape != test.shape:
+        raise ValueError(f'Arrays must have same shape; got {reference.shape} vs {test.shape}!')
+
+    if mask is not None and mask.shape != reference.shape:
+        raise ValueError(f'Mask shape {mask.shape} does not match array shape {reference.shape}!')
+
+    scored = numpy.ones(reference.shape, dtype=bool) if mask is None else mask
+
+    if not scored.any():
+        raise ValueError('Cannot score an empty set of pixels!')
+
+    reference_scored = reference[scored]
+    test_scored = test[scored]
+    effective_range = _infer_data_range(reference_scored) if data_range is None else data_range
+
+    if min(reference.shape) < 7 or not effective_range > 0.0:
+        similarity = float('nan')
+    else:
+        _, similarity_map = structural_similarity(
+            reference, test, data_range=effective_range, full=True
+        )
+        similarity = float(numpy.mean(similarity_map[scored]))
+
+    return PixelwiseMetrics(
+        root_mean_square_error=compute_root_mean_square_error(reference_scored, test_scored),
+        mean_absolute_error=compute_mean_absolute_error(reference_scored, test_scored),
+        peak_signal_to_noise_ratio_dB=compute_peak_signal_to_noise_ratio(
+            reference_scored, test_scored, data_range=effective_range
+        ),
+        structural_similarity=similarity,
+        normalized_mutual_information=compute_normalized_mutual_information(
+            reference_scored, test_scored
+        ),
+    )
+
+
+def compute_phase_pixelwise_metrics(
+    reference: ComplexArrayType,
+    test: ComplexArrayType,
+    *,
+    mask: BooleanArrayType | None = None,
+) -> PixelwiseMetrics:
+    """Score the phase of ``test`` against the phase of ``reference``, pixel by pixel.
+
+    Phase is defined modulo 2pi, so ``arg(test)`` is compared as
+    ``arg(reference) + arg(test * conj(reference))``: the wrapped difference is added to
+    the reference rather than unwrapping either side, and two phases on opposite sides
+    of the +-pi cut agree. The data range is the full 2pi of a wrapped phase, so scores
+    compare across products however flat the reference is. See
+    :func:`compute_pixelwise_metrics` for ``mask``.
+    """
+    if reference.shape != test.shape:
+        raise ValueError(f'Arrays must have same shape; got {reference.shape} vs {test.shape}!')
+
+    reference_phase = numpy.angle(reference)
+    test_phase = reference_phase + numpy.angle(test * numpy.conj(reference))
+    return compute_pixelwise_metrics(reference_phase, test_phase, mask=mask, data_range=2.0 * PI)
 
 
 @dataclass(frozen=True)
@@ -1399,16 +1571,16 @@ class ReconstructionResiduals:
     real_space_error_map: RealArrayType
     """2D amplitude R-factor on the object grid.
 
-    NaN where the R-factor is undefined: un-illuminated pixels (no frame contributed) and
-    object regions touched only by frames with zero measured signal (``Σ √I_meas = 0``).
+    NaN where the R-factor is undefined: un-illuminated pixels (no pattern contributed) and
+    object regions touched only by patterns with zero measured signal (``Σ √I_meas = 0``).
     """
     object_pixel_geometry: PixelGeometry
     object_center: ObjectCenter
     reciprocal_space_error_map: RealArrayType
     """2D amplitude R-factor on the detector grid.
 
-    Each pixel is ``Σ_n |√I_meas,n − √I_pred,n| / Σ_n √I_meas,n``, summed across frames. NaN
-    at bad pixels and at detector pixels with no measured signal across any frame.
+    Each pixel is ``Σ_n |√I_meas,n − √I_pred,n| / Σ_n √I_meas,n``, summed across patterns. NaN
+    at bad pixels and at detector pixels with no measured signal across any pattern.
     """
     detector_pixel_geometry: PixelGeometry
 
@@ -1428,15 +1600,15 @@ def compute_reconstruction_residuals(
     denominator together so brightness and thickness cancel — only model
     misfit moves the value.
 
-    The reciprocal-space map sums numerator and denominator over all frames at
+    The reciprocal-space map sums numerator and denominator over all patterns at
     each detector pixel; bad pixels become NaN. The real-space map aggregates
-    per-frame amplitude residual sums and per-frame measured-amplitude sums
-    onto the object grid, both weighted by the same per-frame-normalized
-    probe-intensity patch (each frame's ``|probe|²`` divided by its own total),
-    then divides. The shared probe-weighting makes the ratio scan-density
-    invariant (variable-probe frames included) and ensures every frame
+    per-pattern amplitude residual sums and per-pattern measured-amplitude sums
+    onto the object grid, both weighted by the same per-pattern-normalized
+    probe-intensity patch (each pattern's ``|probe|²`` divided by its own total),
+    then divides. The shared probe-weighting makes the ratio position-density
+    invariant (variable-probe patterns included) and ensures every pattern
     contributes equal total weight regardless of probe power. Un-illuminated
-    pixels and detector pixels with no measured signal across any frame both
+    pixels and detector pixels with no measured signal across any pattern both
     remain zero.
 
     Inputs must already be aligned: ``measured_patterns`` is shape ``(N, H, W)``
@@ -1461,8 +1633,8 @@ def compute_reconstruction_residuals(
 
     if measured_patterns.shape[1:] != bad_pixels.shape:
         raise ValueError(
-            'measured_patterns frame shape does not match bad_pixels shape '
-            f'(measured frame={measured_patterns.shape[1:]} vs bad_pixels={bad_pixels.shape})'
+            'measured_patterns pattern shape does not match bad_pixels shape '
+            f'(measured pattern={measured_patterns.shape[1:]} vs bad_pixels={bad_pixels.shape})'
         )
 
     simulated = generate_diffraction_data(product)
@@ -1493,15 +1665,15 @@ def compute_reconstruction_residuals(
     reciprocal_map = numpy.where(valid, recip_ratio, numpy.nan)
 
     valid_f = valid.astype(abs_amp_diff.dtype)
-    per_frame_numerator = numpy.einsum('nhw,hw->n', abs_amp_diff, valid_f)  # (N,)
-    per_frame_denominator = numpy.einsum('nhw,hw->n', meas_amp, valid_f)  # (N,)
+    per_pattern_numerator = numpy.einsum('nhw,hw->n', abs_amp_diff, valid_f)  # (N,)
+    per_pattern_denominator = numpy.einsum('nhw,hw->n', meas_amp, valid_f)  # (N,)
 
     object_geometry = product.object_.get_geometry()
     # Both splats spread the same normalized probe intensity and differ only in the
-    # per-frame scale, so they accumulate together in one pass.
+    # per-pattern scale, so they accumulate together in one pass.
     numerator_splat, denominator_splat = accumulate_probe_intensity(
         product,
-        weights=numpy.stack([per_frame_numerator, per_frame_denominator]),
+        weights=numpy.stack([per_pattern_numerator, per_pattern_denominator]),
         normalize=True,
     )
 

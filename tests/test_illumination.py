@@ -21,6 +21,7 @@ from ptychodus.api.object import Object, ObjectCenter
 from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
+from ptychodus.api.constants import PI
 
 
 # ---------------------------------------------------------------------------
@@ -53,13 +54,21 @@ def _make_product(
     probe_array: numpy.ndarray,
     positions: list[ProbePosition],
     pixel_size_m: float = 1.0e-7,
-    object_center: tuple[float, float] = (0.0, 0.0),
+    object_center: tuple[float, float] | None = None,
     metadata: ProductMetadata | None = None,
     opr_weights: numpy.ndarray | None = None,
 ) -> Product:
     """Build a minimal Product. ``probe_array`` may be 2D (single mode) or
     3D (multi-mode); supply ``opr_weights`` of shape (N, num_coherent_modes)
-    when iterating over multiple positions."""
+    when iterating over multiple positions.
+
+    The default object center sits half a pixel before the world origin, so the origin
+    falls on an object pixel of the even canvases used here, and an even probe's axis,
+    pixel N // 2, lands exactly on it: a position at whole pixels needs no subpixel shift.
+    """
+    if object_center is None:
+        object_center = (-0.5 * pixel_size_m, -0.5 * pixel_size_m)
+
     pixel_geometry = PixelGeometry(width_m=pixel_size_m, height_m=pixel_size_m)
     obj = Object(
         array=object_array.astype(complex),
@@ -177,7 +186,7 @@ class TestComputeIlluminationMap:
         zero subpixel residual), the canvas patch equals sum(|probe|^2) over modes."""
         probe = _gaussian_probe(8, 8, sigma=1.5)
         # Object is 16x16, probe is 8x8. Object center is at world (0, 0) so the world
-        # origin maps to object-pixel (8, 8). A scan position at world (0, 0) puts the
+        # origin maps to object-pixel (8, 8). A probe position at world (0, 0) puts the
         # probe corner at object-pixel (4, 4) — an integer-aligned placement.
         product = _make_product(
             object_array=_delta_object(16, 16),
@@ -217,7 +226,7 @@ class TestComputeIlluminationMap:
         assert total_out == pytest.approx(total_in, rel=1e-6)
 
     def test_two_disjoint_positions_accumulate_additively(self) -> None:
-        """With two well-separated scan positions, each contributes its own probe
+        """With two well-separated probe positions, each contributes its own probe
         intensity to the canvas independently of the other."""
         probe = _gaussian_probe(8, 8, sigma=1.0)
         pixel_size_m = 1.0e-7
@@ -334,7 +343,7 @@ class TestComputeIlluminationMap:
         expected_patch = numpy.abs(mode_a) ** 2 + numpy.abs(mode_b) ** 2
         numpy.testing.assert_allclose(m.photon_number[4:12, 4:12], expected_patch, atol=1e-12)
 
-    def test_probe_photon_counts_weight_patches_and_preserve_budget(self) -> None:
+    def test_i0_weight_patches_and_preserve_budget(self) -> None:
         """Per-scan-index weights redistribute photons across positions without
         changing the total photon budget on the canvas."""
         probe = _gaussian_probe(8, 8, sigma=1.0)
@@ -351,9 +360,7 @@ class TestComputeIlluminationMap:
         )
         uniform = compute_illumination_map(product)
         # Weight index 0 at 100, index 1 at 300 -> mean 200 -> factors 0.5, 1.5.
-        weighted = compute_illumination_map(
-            product, probe_photon_counts_by_index={0: 100.0, 1: 300.0}
-        )
+        weighted = compute_illumination_map(product, i0_by_index={0: 100.0, 1: 300.0})
         expected_patch = numpy.abs(probe) ** 2
         numpy.testing.assert_allclose(weighted.photon_number[4:12, 4:12], 0.5 * expected_patch)
         numpy.testing.assert_allclose(weighted.photon_number[4:12, 20:28], 1.5 * expected_patch)
@@ -362,8 +369,8 @@ class TestComputeIlluminationMap:
             float(uniform.photon_number.sum())
         )
 
-    def test_probe_photon_counts_missing_index_gets_unit_weight(self) -> None:
-        """A scan index absent from the mapping is weighted by the provided mean."""
+    def test_i0_missing_index_gets_unit_weight(self) -> None:
+        """A scan index absent from the mapping takes unit weight."""
         probe = _gaussian_probe(8, 8, sigma=1.0)
         pixel_size_m = 1.0e-7
         positions = [
@@ -376,10 +383,30 @@ class TestComputeIlluminationMap:
             positions=positions,
             pixel_size_m=pixel_size_m,
         )
-        # Only index 0 is in the mapping; index 1 gets the mean of the mapping (=100)
-        # divided by the mean (=100) -> unit weight.
-        weighted = compute_illumination_map(product, probe_photon_counts_by_index={0: 100.0})
+        # Only index 0 is in the mapping; index 1 has no reading, so unit weight.
+        weighted = compute_illumination_map(product, i0_by_index={0: 100.0})
         expected_patch = numpy.abs(probe) ** 2
+        numpy.testing.assert_allclose(weighted.photon_number[4:12, 20:28], expected_patch)
+
+    @pytest.mark.parametrize('unusable', [-5.0, 0.0, float('nan')])
+    def test_i0_unusable_and_off_scan_readings_do_not_weight(self, unusable: float) -> None:
+        """Only finite, positive readings paired with a position enter the mean."""
+        probe = _gaussian_probe(8, 8, sigma=1.0)
+        pixel_size_m = 1.0e-7
+        positions = [
+            ProbePosition(index=0, x_m=-8 * pixel_size_m, y_m=0.0),
+            ProbePosition(index=1, x_m=+8 * pixel_size_m, y_m=0.0),
+        ]
+        product = _make_product(
+            object_array=_delta_object(16, 32),
+            probe_array=probe,
+            positions=positions,
+            pixel_size_m=pixel_size_m,
+        )
+        # Index 7 is off the scan; index 1's reading cannot weight anything.
+        weighted = compute_illumination_map(product, i0_by_index={0: 100.0, 1: unusable, 7: 900.0})
+        expected_patch = numpy.abs(probe) ** 2
+        numpy.testing.assert_allclose(weighted.photon_number[4:12, 4:12], expected_patch)
         numpy.testing.assert_allclose(weighted.photon_number[4:12, 20:28], expected_patch)
 
 
@@ -435,7 +462,7 @@ def _make_overlap_metrics(
 class TestProbeOverlapMetrics:
     def test_effective_diameter_is_the_equal_area_disc(self) -> None:
         m = _make_overlap_metrics(effective_probe_area_m2=4.0e-14)
-        assert m.effective_probe_diameter_m == pytest.approx(2.0 * math.sqrt(4.0e-14 / math.pi))
+        assert m.effective_probe_diameter_m == pytest.approx(2.0 * math.sqrt(4.0e-14 / PI))
 
     def test_effective_step_is_the_equal_area_square_per_position(self) -> None:
         m = _make_overlap_metrics(effective_covered_area_m2=1.6e-13, num_positions=4)
@@ -454,7 +481,7 @@ class TestProbeOverlapMetrics:
             1.0 - m.effective_step_size_m / m.effective_probe_diameter_m
         )
         assert m.equivalent_linear_overlap == pytest.approx(
-            1.0 - math.sqrt(math.pi / (4.0 * m.areal_redundancy))
+            1.0 - math.sqrt(PI / (4.0 * m.areal_redundancy))
         )
 
     def test_equivalent_linear_overlap_goes_negative_when_footprints_leave_gaps(self) -> None:
@@ -462,7 +489,7 @@ class TestProbeOverlapMetrics:
         m = _make_overlap_metrics(
             effective_probe_area_m2=1.0e-14, effective_covered_area_m2=1.0e-12, num_positions=4
         )
-        assert m.areal_redundancy < math.pi / 4.0
+        assert m.areal_redundancy < PI / 4.0
         assert m.equivalent_linear_overlap < 0.0
 
     def test_pairwise_statistics(self) -> None:
@@ -482,22 +509,6 @@ class TestProbeOverlapMetrics:
     def test_areal_redundancy_is_nan_without_coverage(self) -> None:
         m = _make_overlap_metrics(effective_covered_area_m2=0.0)
         assert math.isnan(m.areal_redundancy)
-
-    def test_save_npz_round_trip(self, tmp_path: Path) -> None:
-        m = _make_overlap_metrics()
-        file_path = tmp_path / 'overlap.npz'
-        m.save_npz(file_path)
-
-        with numpy.load(file_path) as contents:
-            numpy.testing.assert_allclose(contents['redundancy'], m.redundancy)
-            numpy.testing.assert_allclose(
-                contents['pairwise_overlap_by_position'], m.pairwise_overlap_by_position
-            )
-            assert float(contents['areal_redundancy']) == pytest.approx(m.areal_redundancy)
-            assert float(contents['equivalent_linear_overlap']) == pytest.approx(
-                m.equivalent_linear_overlap
-            )
-            assert int(contents['num_positions']) == m.num_positions
 
 
 # ---------------------------------------------------------------------------
@@ -598,7 +609,7 @@ class TestComputeProbeOverlap:
         m = compute_probe_overlap(product)
         assert m.effective_probe_area_m2 == pytest.approx(num_probe_px * pixel_size_m**2)
         assert m.effective_probe_diameter_m == pytest.approx(
-            2.0 * math.sqrt(num_probe_px / math.pi) * pixel_size_m
+            2.0 * math.sqrt(num_probe_px / PI) * pixel_size_m
         )
 
     def test_raster_interior_redundancy_is_probe_area_over_step_squared(self) -> None:
@@ -614,7 +625,9 @@ class TestComputeProbeOverlap:
         )
         m = compute_probe_overlap(product)
         interior = m.redundancy[70:90, 70:90]
-        assert float(numpy.nanmean(interior)) == pytest.approx(num_probe_px / step_px**2, rel=0.01)
+        # Exact: the 20 px window spans whole 4 px cells of the lattice, over each of which the
+        # shifted footprints sum to the footprint once.
+        assert float(numpy.nanmean(interior)) == pytest.approx(num_probe_px / step_px**2)
 
     def test_denser_raster_gives_larger_equivalent_overlap(self) -> None:
         probe = _disc_probe(32, 32, radius_px=8.0)
@@ -628,7 +641,7 @@ class TestComputeProbeOverlap:
             )
             m = compute_probe_overlap(product)
             assert m.equivalent_linear_overlap == pytest.approx(
-                1.0 - math.sqrt(math.pi / (4.0 * m.areal_redundancy))
+                1.0 - math.sqrt(PI / (4.0 * m.areal_redundancy))
             )
             overlaps.append(m.equivalent_linear_overlap)
 

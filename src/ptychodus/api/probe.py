@@ -15,11 +15,11 @@ from scipy.fft import fft2
 
 from .accumulate import DiffractionMoments
 from .assemble import AssembledDiffractionData
-from .constants import format_length
+from .constants import PI, format_length
 from .files import FileReader, FileWriter
 from .fourier import fourier_shift_2d
 from .geometry import ImageExtent, PixelGeometry
-from .interpolate import resample_along_axis
+from .interpolate import resample_complex_on_grid, split_whole_pixel
 from .moments import compute_intensity_moments
 from .preprocess.diffraction import inpaint_bad_pixels
 from .preprocess.noise import subtract_noise_floor
@@ -30,6 +30,7 @@ from .propagate import (
     compute_near_field_pixel_geometry,
     intensity,
 )
+from .scattering.geometry import ScatteringGeometry
 from .typing import BooleanArrayType, ComplexArrayType, RealArrayType
 
 logger = logging.getLogger(__name__)
@@ -103,13 +104,7 @@ def compute_amplitude_deviation(wavefield: ComplexArrayType) -> float:
         The normalized amplitude deviation, or ``0.0`` when the mean amplitude is not
         positive.
     """
-    amplitude = numpy.absolute(numpy.asarray(wavefield))
-    mean = amplitude.mean()
-
-    if mean <= 0.0:
-        return 0.0
-
-    return float(amplitude.std() / mean)
+    return compute_rms_contrast(numpy.absolute(numpy.asarray(wavefield)))
 
 
 def compute_phase_deviation_rad(wavefield: ComplexArrayType) -> float:
@@ -235,6 +230,15 @@ def _projected_fwhm(
     return float(right_x - left_x)
 
 
+def _compute_axis_tilt_rad(axis: RealArrayType) -> float:
+    """The angle of *axis* from the x axis, folded into ``[-pi/2, pi/2)``.
+
+    An eigenvector's direction is sign-ambiguous, so its angle is only defined modulo pi.
+    """
+    angle = numpy.arctan2(axis[1], axis[0])
+    return float((angle + PI / 2.0) % PI - PI / 2.0)
+
+
 def estimate_probe_size(
     probe_intensity: RealArrayType,
     pixel_geometry: PixelGeometry,
@@ -337,8 +341,8 @@ def estimate_probe_size(
     pixel_width_m = pixel_geometry.width_m
     pixel_height_m = pixel_geometry.height_m
     y_idx, x_idx = numpy.mgrid[:height_px, :width_px]  # noqa: N806
-    dx = (x_idx - (width_px - 1) / 2.0 - moments.centroid_x_px) * pixel_width_m
-    dy = (y_idx - (height_px - 1) / 2.0 - moments.centroid_y_px) * pixel_height_m
+    dx = (x_idx - width_px // 2 - moments.centroid_x_px) * pixel_width_m
+    dy = (y_idx - height_px // 2 - moments.centroid_y_px) * pixel_height_m
 
     mxx = moments.covariance_xx_px2 * pixel_width_m**2
     myy = moments.covariance_yy_px2 * pixel_height_m**2
@@ -351,13 +355,8 @@ def estimate_probe_size(
     minor_axis = eigenvectors[:, 0]
     major_axis = eigenvectors[:, 1]
 
-    def _axis_tilt(axis: RealArrayType) -> float:
-        # axis direction is sign-ambiguous; fold the angle into [-pi/2, pi/2)
-        angle = numpy.arctan2(axis[1], axis[0])
-        return float((angle + numpy.pi / 2.0) % numpy.pi - numpy.pi / 2.0)
-
-    major_tilt = _axis_tilt(major_axis)
-    minor_tilt = _axis_tilt(minor_axis)
+    major_tilt = _compute_axis_tilt_rad(major_axis)
+    minor_tilt = _compute_axis_tilt_rad(minor_axis)
 
     num_bins = max(height_px, width_px)
     projection_major = dx * major_axis[0] + dy * major_axis[1]
@@ -428,14 +427,14 @@ class ProbeExtent:
     defocus_distance_m: float
 
     def _beam_width_m(self, spread_per_m: float) -> float:
-        waist_m = 1.0 / (4.0 * math.pi * spread_per_m)
+        waist_m = 1.0 / (4.0 * PI * spread_per_m)
         return math.hypot(
             waist_m, self.photon_wavelength_m * self.defocus_distance_m * spread_per_m
         )
 
     def _aperture_width_m(self, spread_per_m: float) -> float:
         if self.defocus_distance_m == 0.0:
-            return 1.0 / (4.0 * math.pi * spread_per_m)
+            return 1.0 / (4.0 * PI * spread_per_m)
 
         return self.photon_wavelength_m * abs(self.defocus_distance_m) * spread_per_m
 
@@ -756,8 +755,9 @@ def estimate_focal_plane(
     if numpy.absolute(offset) > 1.0:
         return grid_plane
 
-    # Half the span of the bracketing pair, so a locally uneven grid still gives the
-    # right step size without assuming the whole axis is uniform.
+    # The vertex formula assumes the even spacing the coordinates are documented to
+    # have, which half the span of the bracketing pair measures; on an uneven grid the
+    # refinement is only approximate.
     spacing_m = 0.5 * (coordinates[index + 1] - coordinates[index - 1])
     focus_m = coordinates[index] + offset * spacing_m
     # Vertex of the same parabola: y(x*) = y_here - (y_left - y_right) * x* / 4.
@@ -864,6 +864,11 @@ class ProbeTransverseCoordinates:
         return numpy.arctan2(self.y_m, self.x_m)
 
 
+def _axis_offset_px(size_px: int) -> float:
+    """How far pixel ``size_px // 2`` lies past the midpoint ``(size_px - 1) / 2``."""
+    return size_px // 2 - (size_px - 1) / 2
+
+
 @dataclass(frozen=True)
 class PatchBounds:
     """Indexing bounds and sub-pixel offset for a probe-sized patch anchored at a float object-pixel center.
@@ -945,36 +950,54 @@ class ProbeGeometry:
             height_m=self.pixel_height_m,
         )
 
+    @property
+    def axis_offset_x_px(self) -> float:
+        """How far the beam axis, pixel ``width_px // 2``, lies from the array midpoint.
+
+        0.5 on an even axis and 0 on an odd one, where the two coincide. The axis sits on
+        the FFT bin convention's origin, the same index as a detector's DC pixel, so a
+        flat-phase pupil transforms to a probe centered on it with no phase ramp.
+        """
+        return _axis_offset_px(self.width_px)
+
+    @property
+    def axis_offset_y_px(self) -> float:
+        """See :attr:`axis_offset_x_px`; along the rows."""
+        return _axis_offset_px(self.height_px)
+
     def get_transverse_coordinates(self) -> ProbeTransverseCoordinates:
+        """Coordinates of every pixel, measured from the beam axis at pixel ``N // 2``."""
         Y, X = numpy.mgrid[: self.height_px, : self.width_px]  # noqa: N806
-        x_px = X - (self.width_px - 1) / 2
-        y_px = Y - (self.height_px - 1) / 2
+        x_px = X - self.width_px // 2
+        y_px = Y - self.height_px // 2
         return ProbeTransverseCoordinates(
             x_m=x_px * self.pixel_width_m, y_m=y_px * self.pixel_height_m
         )
 
-    def resolve_patch_bounds(self, cx: float, cy: float) -> PatchBounds:
-        """Locate a ``height_px x width_px`` patch anchored at object-pixel center ``(cx, cy)``.
+    def resolve_patch_bounds(
+        self, cx: float, cy: float, *, snap_tolerance_px: float = 1.0e-9
+    ) -> PatchBounds:
+        """Locate a ``height_px x width_px`` patch whose beam axis falls at ``(cx, cy)``.
 
-        Under the (N-1)/2 centered-pixel convention shared with
-        ``get_transverse_coordinates``, returns the numpy slices for the
-        integer lower-left corner and the residual sub-pixel offset that a
-        Fourier shift must apply.
-
-        The integer split uses Python ``int()`` (truncate toward zero), which
-        equals ``math.floor`` when ``cx - (width_px - 1) / 2`` and
-        ``cy - (height_px - 1) / 2`` are non-negative — the standard case for
-        object-canvas coordinates. Behavior differs for negative arguments.
+        The probe's axis, pixel ``N // 2`` of each axis as in
+        ``get_transverse_coordinates``, is placed on the object-pixel center. Returns the
+        numpy slices for the floored lower-left corner and the residual sub-pixel offset
+        in ``[0, 1)`` that a Fourier shift must apply. A residual within
+        *snap_tolerance_px* of a whole pixel is taken as that pixel, so round-off in the
+        coordinate does not turn an aligned placement into a near-full-pixel Fourier
+        shift that wraps an edge of the probe.
         """
-        rx_px = (self.width_px - 1) / 2
-        ry_px = (self.height_px - 1) / 2
-        x_lower = int(cx - rx_px)
-        y_lower = int(cy - ry_px)
+        x_lower, dx = split_whole_pixel(
+            cx - self.width_px // 2, snap_tolerance_px=snap_tolerance_px
+        )
+        y_lower, dy = split_whole_pixel(
+            cy - self.height_px // 2, snap_tolerance_px=snap_tolerance_px
+        )
         return PatchBounds(
             x_slice=slice(x_lower, x_lower + self.width_px),
             y_slice=slice(y_lower, y_lower + self.height_px),
-            dx=cx - (x_lower + rx_px),
-            dy=cy - (y_lower + ry_px),
+            dx=dx,
+            dy=dy,
         )
 
     def __str__(self) -> str:
@@ -1014,6 +1037,16 @@ class ProbeGeometryProvider(ABC):
         """
 
     @property
+    def defocus_distance_m(self) -> float:
+        """How far past its focus the probe is sampled, the negated `focus_object_distance_m`.
+
+        Positive downstream of the focus, where the beam diverges, and negative upstream of
+        it. This is the one statement of that displacement, restated in the probe's frame;
+        zero means no focusing optic.
+        """
+        return -self.focus_object_distance_m
+
+    @property
     @abstractmethod
     def probe_photon_count(self) -> float:
         pass
@@ -1030,7 +1063,7 @@ class ProbeGeometryProvider(ABC):
 
     @property
     @abstractmethod
-    def num_scan_points(self) -> int:
+    def num_probe_positions(self) -> int:
         pass
 
     @abstractmethod
@@ -1045,17 +1078,26 @@ class ProbeGeometryProvider(ABC):
     def get_assembled_data(self) -> AssembledDiffractionData | None:
         """The diffraction data the product is bound to, or None while it is bound to none.
 
-        Read at the point of use rather than kept, so a builder copied into another
-        product, or a product rebound to other data, sees the data it has now.
+        Read at the point of use rather than kept, so a generator run for another
+        product, or for a product rebound to other data, sees the data it has now.
         """
 
     @abstractmethod
     def get_diffraction_moments(self) -> DiffractionMoments | None:
         """The bound data's diffraction moments, or None while unbound or not yet computed.
 
-        Accumulated once from the assembled patterns, so a builder needing only their
+        Accumulated once from the assembled patterns, so a generator needing only their
         statistics does not pass over every pattern itself.
         """
+
+    @property
+    def scattering_geometry(self) -> ScatteringGeometry:
+        """The geometry a model probe is carried into the exit frame of; forward by default.
+
+        A provider describing an off-axis product overrides this, so a probe generated
+        across the incident beam can be resampled onto the exit frame the product is in.
+        """
+        return ScatteringGeometry()
 
 
 class Probe:
@@ -1137,7 +1179,17 @@ class Probe:
         return self._mode_relative_power[number]
 
     def get_coherence(self) -> float:
-        return numpy.sqrt(numpy.sum(numpy.square(self._mode_relative_power)))
+        """The purity of the probe's state: ``sum(p**2)`` over the relative powers of its
+        orthogonalized modes, one when coherent and ``1/N`` for N equally powerful modes.
+
+        The orthogonalized powers do not depend on how a reconstruction split the state
+        into modes; see :func:`compute_probe_mode_spectrum`. NaN when the probe carries no
+        power.
+        """
+        try:
+            return compute_probe_mode_spectrum(self).purity
+        except ValueError:
+            return float('nan')
 
     def get_intensity(self) -> RealArrayType:
         return numpy.sum(intensity(self._array), axis=-3)
@@ -1165,6 +1217,68 @@ def estimate_probe_entropy(probe: Probe) -> ProbeEntropyMetrics:
     )
 
 
+def orthogonalize_probe_modes(probe: Probe) -> Probe:
+    """Re-express ``probe``'s incoherent modes as the eigenmodes of the state they describe.
+
+    Any set of modes that mix incoherently describes one mutual coherence function, and
+    so do infinitely many others: reordered, rotated into another orthogonal basis, or
+    split into a different number of non-orthogonal modes. The singular value
+    decomposition of the stacked modes picks the one orthogonal set sorted by
+    descending power, unique up to a global phase per mode, so the result no longer
+    depends on how a reconstruction happened to split the state. The total power and
+    the incoherent intensity are unchanged.
+    """
+    array = probe.get_array()
+    stacked = array.reshape(array.shape[0], -1).astype(numpy.complex128)
+    _, singular_values, right = numpy.linalg.svd(stacked, full_matrices=False)
+    orthogonal = (singular_values[:, numpy.newaxis] * right).reshape(array.shape)
+    return Probe(orthogonal.astype(array.dtype), probe.get_pixel_geometry())
+
+
+@dataclass(frozen=True)
+class ProbeModeSpectrum:
+    """Power spectrum of a probe's orthogonalized incoherent modes."""
+
+    relative_power: RealArrayType
+    """Fraction of the total power in each orthogonal mode, descending; sums to one."""
+    purity: float
+    """``sum(p**2)`` of the relative powers: one for a coherent probe, ``1/N`` for N equal modes."""
+    von_neumann_entropy: float
+    """``-sum(p log p)`` of the relative powers, in nats: zero for a coherent probe."""
+    effective_mode_count: float
+    """``exp(von_neumann_entropy)``: the number of equally powerful modes with that entropy."""
+
+
+def compute_probe_mode_spectrum(probe: Probe) -> ProbeModeSpectrum:
+    """Measure how ``probe``'s power divides among its orthogonalized modes.
+
+    The powers are the squared singular values of the stacked modes, the eigenvalues of
+    the density matrix they describe, so every figure here is independent of how the
+    state was split into modes; see :func:`orthogonalize_probe_modes`.
+
+    Raises:
+        ValueError: If the probe carries no power.
+    """
+    array = probe.get_array()
+    stacked = array.reshape(array.shape[0], -1).astype(numpy.complex128)
+    power = numpy.square(numpy.linalg.svd(stacked, compute_uv=False))
+    total_power = numpy.sum(power)
+
+    if not total_power > 0.0:
+        raise ValueError('Cannot compute a mode spectrum: the probe carries no power.')
+
+    relative_power = power / total_power
+    nonzero = relative_power[relative_power > 0.0]
+    entropy = -numpy.sum(nonzero * numpy.log(nonzero))
+
+    return ProbeModeSpectrum(
+        relative_power=relative_power,
+        purity=float(numpy.sum(numpy.square(relative_power))),
+        von_neumann_entropy=float(entropy),
+        effective_mode_count=float(numpy.exp(entropy)),
+    )
+
+
 def shift_probe(probe: Probe, *, shift_y_px: float, shift_x_px: float) -> Probe:
     """Translate every incoherent mode of ``probe`` by ``(shift_y_px, shift_x_px)``.
 
@@ -1188,7 +1302,7 @@ class ProbeEnsemble:
 
     Supports optional OPR (orthogonal probe relaxation) weights for per-position probe
     variation. Deliberately not a sequence: without OPR weights a single probe describes
-    every scan position, so there is no element count to report and no index that is out
+    every probe position, so there is no element count to report and no index that is out
     of range. :meth:`get_probe` names what an index means instead, and
     :attr:`num_opr_positions` answers how many positions the weights describe.
     """
@@ -1302,6 +1416,16 @@ class ProbeEnsemble:
         return self._array.shape[3]
 
     @property
+    def axis_offset_x_px(self) -> float:
+        """See :attr:`ProbeGeometry.axis_offset_x_px`; needs no pixel geometry."""
+        return _axis_offset_px(self.width_px)
+
+    @property
+    def axis_offset_y_px(self) -> float:
+        """See :attr:`ProbeGeometry.axis_offset_y_px`; needs no pixel geometry."""
+        return _axis_offset_px(self.height_px)
+
+    @property
     def num_opr_positions(self) -> int | None:
         """Probe positions the OPR weights describe.
 
@@ -1313,7 +1437,7 @@ class ProbeEnsemble:
     def iter_position_probes(
         self, positions: Sequence[ProbePosition]
     ) -> Iterator[tuple[ProbePosition, Probe]]:
-        """Yield ``(scan_position, probe)`` pairs for every scan position, in order.
+        """Yield ``(probe_position, probe)`` pairs for every probe position, in order.
 
         Without OPR weights one probe describes the whole scan and is yielded at every
         position. With them each position takes its own weight row, and weights carrying
@@ -1338,7 +1462,7 @@ class ProbeEnsemble:
             yield position, self.get_probe(index)
 
     def get_probe(self, position_index: int) -> Probe:
-        """Return the probe at scan position ``position_index``.
+        """Return the probe at probe position ``position_index``.
 
         Without OPR weights one probe describes the whole scan and every position
         yields it. With them the index selects a weight row, which is why the valid
@@ -1388,8 +1512,21 @@ class ProbeEnsemble:
         """
         return numpy.tensordot(weights, self.get_opr_basis(), axes=1)
 
-    def get_probe_no_opr(self) -> Probe:
+    def get_mean_probe(self) -> Probe:
+        """Return the one probe standing for the whole scan.
+
+        Without OPR weights that is the probe itself. With them, the dominant incoherent
+        mode is the field composed at the across-scan mean weights, and the stable
+        incoherent modes are kept as they are. Mixing the fields before squaring carries
+        slightly less power than averaging the per-position intensities would, since
+        ``|mean field|^2 <= mean |field|^2``; shot-to-shot variation is a property of the
+        ensemble, not of this probe.
+        """
         array = self._array[0, :, :, :].copy()
+
+        if self._opr_weights is not None and self._opr_weights.shape[0] > 0:
+            array[0, :, :] = self.compose_opr_field(self._opr_weights.mean(axis=0))
+
         return Probe(array, self.get_pixel_geometry())
 
     def get_geometry(self) -> ProbeGeometry:
@@ -1651,17 +1788,21 @@ def compute_opr_mode_series(
 def _centered_grid_indexes(
     source_pixel_m: float, source_px: int, target_pixel_m: float, target_px: int
 ) -> RealArrayType:
-    """Fractional source indexes sampled by each target pixel of a co-centered grid.
+    """Fractional source indexes sampled by each target pixel of a grid sharing its axis.
 
-    Centered-pixel convention: the center of a grid sits at index ``(N - 1) / 2``, so the
-    two grids share a center and differ only in pitch and extent.
+    A probe grid's beam axis sits at index ``N // 2``, so the two grids share an axis and
+    differ only in pitch and extent.
     """
-    offsets_px = numpy.arange(target_px) - (target_px - 1) / 2
-    return offsets_px * (target_pixel_m / source_pixel_m) + (source_px - 1) / 2
+    offsets_px = numpy.arange(target_px) - target_px // 2
+    return offsets_px * (target_pixel_m / source_pixel_m) + source_px // 2
 
 
 def resample_probe_ensemble(
-    probes: ProbeEnsemble, target_geometry: ProbeGeometry, *, rel_tol: float = 1.0e-9
+    probes: ProbeEnsemble,
+    target_geometry: ProbeGeometry,
+    *,
+    rel_tol: float = 1.0e-9,
+    interpolation_order: int = 3,
 ) -> ProbeEnsemble:
     """Re-express ``probes`` on ``target_geometry``, preserving the integrated power.
 
@@ -1672,7 +1813,11 @@ def resample_probe_ensemble(
     interpolates every coherent and incoherent mode onto the target grid.
 
     A probe carries no world center, so both grids are centered on their own arrays and
-    the resampling separates into one monotone-cubic pass per axis. Content beyond the
+    the resampling separates into one pass per axis
+    (:func:`ptychodus.api.interpolate.resample_complex_on_grid`). The interpolant is a
+    B-spline on the real and imaginary parts, linear in the field, so every mode is
+    resampled consistently with its OPR weights and the result does not depend on the
+    probe's arbitrary global phase. Content beyond the
     source is zero: outside the frame there is no illumination, which is the answer, not
     a filler. That is what distinguishes this from an object, where the same fill would
     assert an opaque border.
@@ -1690,6 +1835,8 @@ def resample_probe_ensemble(
         probes: Probe ensemble to re-express, typically an initial guess read from a file.
         target_geometry: Grid implied by the run's detector and illumination geometry.
         rel_tol: Largest relative pitch difference that still names the same sampling.
+        interpolation_order: Spline order of the resampling. Lowering it is faster and
+            blurs the probe's fringes.
     """
     try:
         pixel_geometry = probes.get_pixel_geometry()
@@ -1740,12 +1887,9 @@ def resample_probe_ensemble(
         target_geometry.height_px,
     )
 
-    resampled = probes.get_array()
-
-    for indexes, axis in ((columns, -1), (rows, -2)):
-        real = resample_along_axis(resampled.real, indexes, axis=axis, fill_value=0.0)
-        imaginary = resample_along_axis(resampled.imag, indexes, axis=axis, fill_value=0.0)
-        resampled = real + 1j * imaginary
+    resampled = resample_complex_on_grid(
+        probes.get_array(), rows, columns, order=interpolation_order
+    )
 
     source_area_m2 = pixel_geometry.width_m * pixel_geometry.height_m
     target_area_m2 = target_geometry.pixel_width_m * target_geometry.pixel_height_m
@@ -1808,7 +1952,7 @@ def conform_opr_weights(
     """Re-express ``probes`` so its OPR weights describe ``num_positions`` probe positions.
 
     OPR weights carry one row per probe position, so a probe solved on one scan cannot
-    initialize a reconstruction of another without a decision about what those rows mean
+    be the initial guess for a reconstruction of another without a decision about what those rows mean
     there. ``policy`` names that decision; see :class:`OPRWeightPolicy`.
 
     The transform is unconditional: a probe whose weights already have ``num_positions``

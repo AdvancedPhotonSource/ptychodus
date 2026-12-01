@@ -10,11 +10,13 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ptychodus.api.processing import RunRecord, RunState
+from ptychodus.api.scattering.geometry import ScatteringGeometry
 from ptychodus.webapp.db import repositories as repo
 from ptychodus.webapp.db.base import IngestState
 from ptychodus.webapp.storage import h5_introspect
-from ptychodus.webapp.storage.layout import LayoutError, StoreLayout
-from ptychodus.webapp.storage.manifest import (
+from ptychodus.api.storage import LayoutError, StorageLayout
+from ptychodus.api.storage import (
     CampaignManifest,
     DiffractionManifest,
     FluorescenceManifest,
@@ -25,6 +27,19 @@ from ptychodus.webapp.storage.manifest import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _scattering_regime(h5: dict[str, Any]) -> str:
+    """Transmission, Bragg or Laue, from the angles; a file without them is forward."""
+    two_theta_deg = h5.get('two_theta_deg')
+    detector_gamma_deg = h5.get('detector_gamma_deg')
+    incidence_angle_deg = h5.get('incidence_angle_deg')
+    geometry = ScatteringGeometry(
+        two_theta_deg=0.0 if two_theta_deg is None else two_theta_deg,
+        detector_gamma_deg=0.0 if detector_gamma_deg is None else detector_gamma_deg,
+        incidence_angle_deg=90.0 if incidence_angle_deg is None else incidence_angle_deg,
+    )
+    return geometry.regime.value
 
 
 def _mtime(path: Path) -> datetime | None:
@@ -53,6 +68,17 @@ def _common_bookkeeping(
     }
 
 
+def _run_values(run: RunRecord | None) -> dict[str, Any]:
+    return {
+        'run_state': None if run is None else run.state.value,
+        'run_reason': None if run is None else run.reason,
+        'run_progress': None if run is None else run.progress,
+        'run_progress_goal': None if run is None else run.progress_goal,
+        'run_command': None if run is None else run.command,
+        'run_updated_at': None if run is None else run.updated_at,
+    }
+
+
 def _values_for_campaign(m: CampaignManifest, **bookkeeping: Any) -> dict[str, Any]:
     return {
         **bookkeeping,
@@ -71,6 +97,7 @@ def _values_for_diffraction(
     pattern_shape = h5.get('pattern_shape')
     return {
         **bookkeeping,
+        **_run_values(m.run),
         'label': m.label,
         'comments': m.comments,
         'campaign_uuid': m.campaign_uuid,
@@ -102,6 +129,7 @@ def _values_for_product(
     probe_shape = h5.get('probe_shape') or (None, None, None)
     return {
         **bookkeeping,
+        **_run_values(m.run),
         'name': h5.get('name'),
         'comments': h5.get('comments'),
         'detector_distance_m': h5.get('detector_distance_m'),
@@ -115,6 +143,10 @@ def _values_for_product(
         'tomography_angle_deg': h5.get('tomography_angle_deg'),
         'tilt_angle_deg': h5.get('tilt_angle_deg'),
         'polarization': h5.get('polarization'),
+        'two_theta_deg': h5.get('two_theta_deg'),
+        'detector_gamma_deg': h5.get('detector_gamma_deg'),
+        'incidence_angle_deg': h5.get('incidence_angle_deg'),
+        'scattering_regime': _scattering_regime(h5),
         'object_layers': obj_shape[0],
         'object_height_px': obj_shape[1],
         'object_width_px': obj_shape[2],
@@ -126,14 +158,14 @@ def _values_for_product(
         'probe_pixel_width_m': h5.get('probe_pixel_width_m'),
         'probe_pixel_height_m': h5.get('probe_pixel_height_m'),
         'probe_coherence': h5.get('probe_coherence'),
-        'num_scan_points': h5.get('num_scan_points'),
+        'num_probe_positions': h5.get('num_probe_positions'),
         'num_loss_epochs': h5.get('num_loss_epochs'),
-        'scan_length_m': h5.get('scan_length_m'),
+        'probe_path_length_m': h5.get('probe_path_length_m'),
         'probe_dtype': h5.get('probe_dtype'),
         'object_dtype': h5.get('object_dtype'),
         'probe_nbytes': h5.get('probe_nbytes'),
         'object_nbytes': h5.get('object_nbytes'),
-        'scan_nbytes': h5.get('scan_nbytes'),
+        'probe_positions_nbytes': h5.get('probe_positions_nbytes'),
         'probe_mode_relative_power': h5.get('probe_mode_relative_power') or [],
         'object_layer_spacing_m': h5.get('object_layer_spacing_m') or [],
     }
@@ -146,6 +178,7 @@ def _values_for_fluorescence(
     map_shape = h5.get('map_shape')
     return {
         **bookkeeping,
+        **_run_values(m.run),
         'label': m.label,
         'comments': m.comments,
         'element_names': list(h5.get('element_names') or []),
@@ -177,12 +210,17 @@ def _declared_file(folder: Path, files: dict[str, str], key: str, default: str) 
 
 
 def _introspect(
-    kind: str, folder: Path, files: dict[str, str]
+    kind: str, folder: Path, files: dict[str, str], run: RunRecord | None
 ) -> tuple[dict[str, Any] | None, IngestState, str | None]:
     """Open declared HDF5 file(s) and pull HDF5-derived metadata.
 
+    A running resource whose manifest names no data yet is awaiting it, not missing it.
+
     Returns (introspected_dict, state, error_message).
     """
+    if run is not None and run.state == RunState.RUNNING and kind not in files:
+        return None, IngestState.AWAITING_DATA, None
+
     try:
         if kind == ResourceKind.DIFFRACTION:
             target = _declared_file(folder, files, 'diffraction', 'diffraction.h5')
@@ -212,7 +250,11 @@ def _introspect(
 async def _reevaluate_orphan(session: AsyncSession, kind: str, uuid: UUID) -> None:
     """Flip VALID↔ORPHANED for one row based on whether its outgoing edges resolve."""
     row = await repo.get_row_by_kind(session, kind, uuid)
-    if row is None or row.ingest_state in (IngestState.INVALID, IngestState.MISSING_FILES):
+    if row is None or row.ingest_state in (
+        IngestState.INVALID,
+        IngestState.MISSING_FILES,
+        IngestState.AWAITING_DATA,
+    ):
         return
     edges = await repo.outgoing_edges(session, uuid)
     has_unresolved = False
@@ -231,7 +273,9 @@ async def _propagate_orphan_to_referrers(session: AsyncSession, uuid: UUID) -> N
         await _reevaluate_orphan(session, edge.source_kind, edge.source_uuid)
 
 
-async def ingest_manifest(session: AsyncSession, layout: StoreLayout, manifest_path: Path) -> None:
+async def ingest_manifest(
+    session: AsyncSession, layout: StorageLayout, manifest_path: Path
+) -> None:
     """Parse a manifest at `manifest_path`, validate, introspect HDF5, upsert the row."""
     try:
         location = layout.parse_manifest_path(manifest_path)
@@ -258,7 +302,7 @@ async def ingest_manifest(session: AsyncSession, layout: StoreLayout, manifest_p
         return
 
     files = getattr(manifest, 'files', {}) or {}
-    h5, state, error_message = _introspect(location.kind, location.folder, files)
+    h5, state, error_message = _introspect(location.kind, location.folder, files, manifest.run)
 
     bookkeeping = _common_bookkeeping(
         uuid=location.uuid,
@@ -315,7 +359,9 @@ async def _upsert_minimal(session: AsyncSession, kind: str, bookkeeping: dict[st
     await repo.upsert_row(session, kind, values)
 
 
-async def delete_manifest(session: AsyncSession, layout: StoreLayout, manifest_path: Path) -> None:
+async def delete_manifest(
+    session: AsyncSession, layout: StorageLayout, manifest_path: Path
+) -> None:
     """Handle a manifest delete event: drop the row, clear edges, propagate orphan state."""
     try:
         location = layout.parse_manifest_path(manifest_path)

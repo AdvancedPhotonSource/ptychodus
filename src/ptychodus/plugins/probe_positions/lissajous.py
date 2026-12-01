@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 from pydantic import BaseModel, Field
 
+from ptychodus.api.options import expect_options
 from ptychodus.api.probe_positions import ProbePosition
 from ptychodus.api.simulate.probe_positions import (
     ProbePositionsGenerator,
@@ -19,9 +20,9 @@ class LissajousOptions(BaseModel):
     amplitude_x_m: float = Field(4.5e-6, ge=0.0, title='Amplitude X:')
     amplitude_y_m: float = Field(4.5e-6, ge=0.0, title='Amplitude Y:')
     # Unbounded, and so signed: a negative step reverses the sweep.
-    angular_step_x_tr: float = Field(0.03, title='Angular Step X:')
-    angular_step_y_tr: float = Field(0.04, title='Angular Step Y:')
-    angular_shift_tr: float = Field(0.25, title='Angular Shift:')
+    angular_step_x_deg: float = Field(10.8, title='Angular Step X:')
+    angular_step_y_deg: float = Field(14.4, title='Angular Step Y:')
+    angular_shift_deg: float = Field(90.0, title='Angular Shift:')
 
 
 class LissajousProbePositionsGenerator(ProbePositionsGenerator):
@@ -29,16 +30,14 @@ class LissajousProbePositionsGenerator(ProbePositionsGenerator):
         return LissajousOptions()
 
     def generate(self, options: BaseModel) -> Sequence[ProbePosition]:
-        if not isinstance(options, LissajousOptions):
-            raise TypeError(f'Expected LissajousOptions, got {type(options).__name__}.')
-
+        lissajous = expect_options(options, LissajousOptions)
         return [
             *generate_lissajous_probe_positions(
-                options.num_points,
-                options.amplitude_x_m,
-                options.amplitude_y_m,
-                options.angular_step_x_tr,
-                options.angular_step_y_tr,
-                options.angular_shift_tr,
+                lissajous.num_points,
+                lissajous.amplitude_x_m,
+                lissajous.amplitude_y_m,
+                lissajous.angular_step_x_deg,
+                lissajous.angular_step_y_deg,
+                lissajous.angular_shift_deg,
             )
         ]

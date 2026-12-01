@@ -21,7 +21,6 @@ import logging
 import argparse
 import math
 import operator
-from pathlib import Path
 
 import numpy
 import pytest
@@ -60,14 +59,15 @@ from ptychodus.plugins.ptychi.algorithms import (  # noqa: E402
 )
 from ptychodus.plugins.ptychi.options import apply_to_task  # noqa: E402
 
-# The name pty-chi registers itself under, which is how the store files it.
+# The name pty-chi registers itself under, which is how the parameter store files it.
 _LIBRARY = 'pty-chi'
+from ptychodus.api.plugins import PluginRegistry  # noqa: E402
 from ptychodus.cli._reconstruct_common import (  # noqa: E402
-    _DATA_DERIVED_OPTION_FIELDS,
-    add_print_ptychi_options_argument,
-    format_ptychi_options_defaults,
-    load_ptychi_options,
+    add_print_options_argument,
+    default_reconstruction,
+    parse_reconstruction,
 )
+from ptychodus.plugins.ptychi.options import _DATA_DERIVED_TASK_FIELDS  # noqa: E402
 from ptychodus.plugins.ptychi.algorithms import task_options_classes  # noqa: E402
 from ptychodus.plugins.ptychi.task import (  # noqa: E402
     _build_ptychi_propagator,
@@ -197,8 +197,16 @@ class _Harness:
 
 
 def test_default_settings_build_valid_options() -> None:
-    """Every reconstructor's default options must satisfy pty-chi's validators."""
-    _Harness().all_task_options(_make_reconstruct_input().product)
+    """Every reconstructor's default options must satisfy pty-chi's validators.
+
+    Building them is what runs the validators; the type check proves each algorithm built
+    its own task options rather than a shared default.
+    """
+    harness = _Harness()
+    options = harness.all_task_options(_make_reconstruct_input().product)
+
+    classes = task_options_classes()
+    assert [type(task) for task in options] == [classes[name] for name in harness.names]
 
 
 def test_boundary_values_build_valid_options() -> None:
@@ -240,7 +248,8 @@ def test_hard_limits_are_serialized_as_lists() -> None:
     assert isinstance(hard_limits.phase_lim, list)
     # Other serializable-array object fields must also be plain lists/tuples.
     assert isinstance(options.object_options.position_origin_coords, (list, tuple))
-    assert list(options.object_options.position_origin_coords) == [0.0, 0.0]
+    # The test probe is even on both axes, so its axis lies half a pixel past its midpoint.
+    assert list(options.object_options.position_origin_coords) == [0.5, 0.5]
     assert (
         options.object_options.determine_position_origin_coords_by
         is ObjectPosOriginCoordsMethods.SPECIFIED
@@ -291,7 +300,7 @@ def _make_probes(num_coherent_modes: int, opr_weights: numpy.ndarray | None) -> 
 
 
 def test_initial_opr_mode_weights_falls_back_to_primary_mode() -> None:
-    """A probe with no OPR weights must yield all weight on the primary mode.
+    """A multi-mode probe with no OPR weights must yield all weight on the primary mode.
 
     ``reconstruct_with_ptychi`` runs only inside the GPU subprocess, so this
     fallback is otherwise reachable only from a real reconstruction. Importing
@@ -304,14 +313,23 @@ def test_initial_opr_mode_weights_falls_back_to_primary_mode() -> None:
         probes.get_opr_weights()
 
     weights = _initial_opr_mode_weights(probes)
+    assert weights is not None
     assert weights.shape == (probes.num_coherent_modes,)
     assert weights == pytest.approx([1.0, 0.0, 0.0])
 
 
-def test_initial_opr_mode_weights_passes_through_existing_weights() -> None:
+def test_initial_opr_mode_weights_defers_single_mode_to_ptychi() -> None:
+    """A single-mode probe with no OPR weights must leave pty-chi its default of ones."""
+    assert _initial_opr_mode_weights(_make_probes(1, opr_weights=None)) is None
+
+
+@pytest.mark.parametrize('num_coherent_modes', [1, 2])
+def test_initial_opr_mode_weights_passes_through_existing_weights(
+    num_coherent_modes: int,
+) -> None:
     """A probe that carries OPR weights must have them used as-is, not replaced."""
-    opr_weights = numpy.random.default_rng(2).random((NUM_PATTERNS, 2))
-    probes = _make_probes(2, opr_weights=opr_weights)
+    opr_weights = numpy.random.default_rng(2).random((NUM_PATTERNS, num_coherent_modes))
+    probes = _make_probes(num_coherent_modes, opr_weights=opr_weights)
 
     assert _initial_opr_mode_weights(probes) is probes.get_opr_weights()
 
@@ -511,65 +529,55 @@ def test_yaml_options_preserve_pty_chi_field_order() -> None:
     assert list(yaml.safe_load(text)) == list(json.loads(dump_task_options(options)))
 
 
-def test_load_ptychi_options_reads_yaml_and_json_alike(tmp_path: Path) -> None:
-    """Both encodings of one options object load to the same thing."""
-    options = LSQMLOptions()
-
-    yaml_file = tmp_path / 'options.yaml'
-    yaml_file.write_text(dump_task_options_yaml(options))
-    json_file = tmp_path / 'options.json'
-    json_file.write_text(dump_task_options(options))
-
-    from_yaml = load_ptychi_options(yaml_file)
-    from_json = load_ptychi_options(json_file)
-
-    assert type(from_yaml) is type(from_json) is LSQMLOptions
-    assert json.loads(dump_task_options(from_yaml)) == json.loads(dump_task_options(from_json))
+# --- --print-options ---------------------------------------------------------------------
 
 
-# --- --print-ptychi-options --------------------------------------------------------
+def _print_options(capsys: pytest.CaptureFixture[str], *argv: str) -> str:
+    parser = argparse.ArgumentParser()
+    add_print_options_argument(parser, library='PtyChi')
+
+    with pytest.raises(SystemExit) as caught:
+        parser.parse_args(['--print-options', *argv])
+
+    assert caught.value.code == 0
+    return capsys.readouterr().out
 
 
 def test_printed_defaults_name_the_same_data_derived_fields_as_alignment() -> None:
-    """The printed header's warning list must be the fields alignment actually writes.
+    """The printed warning list must be the fields alignment actually writes.
 
-    The header tells a reader which values are pointless to edit. That list is written
-    out by hand -- a reader of the file cannot introspect anything -- so this is what
-    keeps it honest against ``_PRODUCT_DERIVED_FIELDS``, which the test above proves is
-    what alignment really sets.
+    The task's description tells a reader which values are pointless to edit. That list is
+    written out by hand -- a reader of the file cannot introspect anything -- so this is
+    what keeps it honest against ``_PRODUCT_DERIVED_FIELDS``, which the test above proves
+    is what alignment really sets.
     """
-    assert set(_DATA_DERIVED_OPTION_FIELDS) == {path for path, _ in _PRODUCT_DERIVED_FIELDS}
+    assert set(_DATA_DERIVED_TASK_FIELDS) == {path for path, _ in _PRODUCT_DERIVED_FIELDS}
 
 
 @pytest.mark.parametrize('algorithm', list(task_options_classes()))
-def test_printed_defaults_round_trip_to_that_algorithm(algorithm: str) -> None:
-    """Printing then loading must give back the algorithm that was asked for.
+def test_printed_defaults_round_trip_to_that_algorithm(
+    capsys: pytest.CaptureFixture[str], algorithm: str
+) -> None:
+    """Printing then reading must give back the algorithm that was asked for.
 
     This is the loop the flag exists for, and it covers the ``options_class_name``
     stamp: PIE, ePIE and rPIE serialize identical field sets, so only the stamp keeps
     them apart.
     """
-    loaded = load_task_options_from_mapping(
-        yaml.safe_load(format_ptychi_options_defaults(algorithm))
+    printed = _print_options(capsys, algorithm)
+    resolved = parse_reconstruction(
+        PluginRegistry.load_plugins().reconstructor_libraries, printed, source='printed'
     )
 
-    assert type(loaded) is task_options_classes()[algorithm]
+    assert resolved.selectors() == {'library': 'PtyChi', 'algorithm': algorithm}
+    assert type(resolved.options.task) is task_options_classes()[algorithm]  # type: ignore[attr-defined]
 
 
-@pytest.mark.parametrize('algorithm', list(task_options_classes()))
-def test_the_printed_header_is_transparent_to_loading(algorithm: str) -> None:
-    """Comments must not change what the file means, or redirecting it would not work."""
-    options = task_options_classes()[algorithm]()
+def test_the_printed_header_is_only_comments(capsys: pytest.CaptureFixture[str]) -> None:
+    printed = _print_options(capsys, 'LSQML')
+    header = printed.split('library:', 1)[0]
 
-    assert yaml.safe_load(format_ptychi_options_defaults(algorithm)) == yaml.safe_load(
-        dump_task_options_yaml(options)
-    )
-
-
-def test_the_printed_header_is_only_comments() -> None:
-    header = format_ptychi_options_defaults('LSQML').split('\n\n', 1)[0]
-
-    assert all(line.startswith('#') for line in header.splitlines())
+    assert header and all(line.startswith('#') for line in header.splitlines())
 
 
 def test_printing_defaults_needs_no_other_argument() -> None:
@@ -581,52 +589,49 @@ def test_printing_defaults_needs_no_other_argument() -> None:
     """
     parser = argparse.ArgumentParser(exit_on_error=False)
     parser.add_argument('--diffraction-file', required=True)
-    add_print_ptychi_options_argument(parser)
+    add_print_options_argument(parser, library='PtyChi')
 
     with pytest.raises(SystemExit) as caught:
-        parser.parse_args(['--print-ptychi-options'])
+        parser.parse_args(['--print-options'])
 
     assert caught.value.code == 0
 
 
 def test_printing_defaults_writes_to_stdout(capsys: pytest.CaptureFixture[str]) -> None:
-    """Not stderr: the flag is useless if ``cmd --print-ptychi-options > file`` is empty.
-
-    ``parser.exit(message=...)`` would write to stderr, so this pins the stream rather
-    than merely that something was printed.
-    """
+    """Not stderr: the flag is useless if ``cmd --print-options > file`` is empty."""
     parser = argparse.ArgumentParser()
-    add_print_ptychi_options_argument(parser)
+    add_print_options_argument(parser, library='PtyChi')
 
     with pytest.raises(SystemExit):
-        parser.parse_args(['--print-ptychi-options', 'DM'])
+        parser.parse_args(['--print-options', 'DM'])
 
     captured = capsys.readouterr()
 
     assert captured.err == ''
-    assert yaml.safe_load(captured.out)['options_class_name'] == 'DMOptions'
+    assert yaml.safe_load(captured.out)['options']['task']['options_class_name'] == 'DMOptions'
 
 
 def test_printing_defaults_rejects_an_unknown_algorithm(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     parser = argparse.ArgumentParser()
-    add_print_ptychi_options_argument(parser)
+    add_print_options_argument(parser, library='PtyChi')
 
     with pytest.raises(SystemExit) as caught:
-        parser.parse_args(['--print-ptychi-options', 'NotAnAlgorithm'])
+        parser.parse_args(['--print-options', 'NotAnAlgorithm'])
 
     assert caught.value.code != 0
     assert 'LSQML' in capsys.readouterr().err
 
 
-def test_the_default_printed_algorithm_is_the_driver_fallback() -> None:
+def test_the_default_printed_algorithm_is_the_driver_fallback(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """Printing with no argument must describe the run you get with no options file."""
-    printed = load_task_options_from_mapping(
-        yaml.safe_load(format_ptychi_options_defaults('LSQML'))
-    )
+    libraries = PluginRegistry.load_plugins().reconstructor_libraries
+    printed = parse_reconstruction(libraries, _print_options(capsys), source='printed')
 
-    assert type(printed) is type(load_ptychi_options(None))
+    assert printed.selectors() == default_reconstruction(libraries, far_field=True).selectors()
 
 
 def test_load_task_options_rejects_a_non_object_payload() -> None:
@@ -686,7 +691,8 @@ _PRODUCT_DERIVED_FIELDS = [
         'object_options.determine_position_origin_coords_by',
         ObjectPosOriginCoordsMethods.SPECIFIED,
     ),
-    ('object_options.position_origin_coords', [0.0, 0.0]),
+    # The axis offset of the test's even probe, (y, x): see `_to_ptychi_positions_px`.
+    ('object_options.position_origin_coords', [0.5, 0.5]),
     ('data_options.wavelength_m', _make_reconstruct_input().product.metadata.photon_wavelength_m),
     ('data_options.free_space_propagation_distance_m', numpy.inf),
     # True for this far-field product; a near-field one clears it.
@@ -836,7 +842,7 @@ def test_align_writes_the_near_field_distance_from_the_product() -> None:
 
 
 def test_align_overwrites_a_contradicting_caller_distance_and_warns(caplog) -> None:
-    """A ptychi_options.yaml that hard-codes a distance disagreeing with the product
+    """An options document that hard-codes a distance disagreeing with the product
     is corrected, loudly -- the product owns the field outright."""
     parameters = _make_reconstruct_input()
     options = LSQMLOptions()
@@ -1217,10 +1223,13 @@ def _gauge_input(
     probe_array *= numpy.sqrt(_GAUGE_PHOTONS / numpy.sum(numpy.abs(probe_array) ** 2))
     probe_array *= probe_factor
 
+    # Half a pixel before the origin, so the positions at the origin put the even
+    # probe's axis, pixel N // 2, exactly on an object pixel and the patterns below need
+    # no subpixel shift to match.
     obj = Object(
         array=numpy.full((1, OBJ_HEIGHT_PX, OBJ_WIDTH_PX), object_amplitude, dtype=complex),
         pixel_geometry=PixelGeometry(width_m=pixel_m, height_m=pixel_m),
-        center=ObjectCenter(x_m=0.0, y_m=0.0),
+        center=ObjectCenter(x_m=-0.5 * pixel_m, y_m=-0.5 * pixel_m),
         layer_spacing_m=[],
     )
     probes = ProbeEnsemble(
@@ -1294,6 +1303,34 @@ def test_probe_gauge_of_a_matched_product_is_the_propagator_convention(
     assert gauge.sampled_positions == NUM_PATTERNS
 
 
+@pytest.mark.parametrize(
+    'kwargs',
+    [
+        pytest.param({}, id='far-field-fft'),
+        pytest.param(
+            {
+                'far_field': False,
+                'pixel_m': _NEAR_FIELD_PIXEL_M,
+                'distance_m': _NEAR_FIELD_DISTANCE_M,
+            },
+            id='near-field-angular-spectrum',
+        ),
+        pytest.param({'far_field': False}, id='near-field-fresnel-transform'),
+    ],
+)
+def test_fft_shift_agrees_with_the_propagator_ptychi_builds(kwargs: dict[str, object]) -> None:
+    """pty-chi rolls the patterns on `fft_shift`, but leaves setting it to the caller.
+
+    Alignment derives it from the regime; this pins that the regime rule still names
+    exactly the propagator whose plane keeps its DC component at a corner.
+    """
+    parameters = _gauge_input(**kwargs)  # type: ignore[arg-type]
+    aligned = _aligned_for(parameters)
+    propagator = _build_ptychi_propagator(aligned, parameters.product.probes)
+
+    assert aligned.data_options.fft_shift == propagator.is_coordinate_shifted
+
+
 def _gauge_input_matched_per_pixel(
     *,
     far_field: bool = True,
@@ -1327,7 +1364,7 @@ def _gauge_input_matched_per_pixel(
     )
     product = dataclasses.replace(product, probes=probes)
 
-    propagator, corner_ordered = _build_ptychi_propagator(
+    propagator = _build_ptychi_propagator(
         align_task_options_with_product(LSQMLOptions(), product), probes
     )
     import torch
@@ -1336,7 +1373,7 @@ def _gauge_input_matched_per_pixel(
         propagated = propagator.propagate_forward(torch.as_tensor(probe_array[0]))
         intensity = numpy.sum(numpy.abs(propagated.numpy()) ** 2, axis=0)
 
-    if corner_ordered:
+    if propagator.is_coordinate_shifted:
         intensity = numpy.fft.fftshift(intensity, axes=(-2, -1))
 
     pattern = intensity * (_GAUGE_PHOTONS / numpy.sum(intensity))
@@ -1516,3 +1553,29 @@ def test_applying_the_gauge_leaves_the_original_options_alone() -> None:
     apply_probe_gauge_to_options(aligned, gauge)
 
     assert aligned.probe_options.power_constraint.probe_power == _GAUGE_PHOTONS
+
+
+# --- device -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ('requested', 'visible', 'resolved'),
+    [('gpu', True, 'gpu'), ('gpu', False, 'cpu'), ('cpu', True, 'cpu'), ('cpu', False, 'cpu')],
+)
+def test_the_device_falls_back_but_is_never_promoted(
+    monkeypatch: pytest.MonkeyPatch, requested: str, visible: bool, resolved: str
+) -> None:
+    """An explicit CPU stays the CPU; a GPU falls back only when none is visible."""
+    import torch
+    from ptychi.api.enums import Devices
+
+    from ptychodus.plugins.ptychi.algorithms import _resolve_default_device
+
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: visible)
+    monkeypatch.setattr(torch, 'xpu', None, raising=False)
+    options = LSQMLOptions()
+    options.reconstructor_options.default_device = Devices(requested)
+
+    _resolve_default_device(options)
+
+    assert options.reconstructor_options.default_device == Devices(resolved)

@@ -2,14 +2,20 @@ from __future__ import annotations
 import logging
 
 from PyQt5.QtCore import QModelIndex, QStringListModel
-from PyQt5.QtWidgets import QAbstractItemView, QDialog, QMessageBox
+from PyQt5.QtWidgets import QAbstractItemView, QDialog
 
+from ptychodus.api.affine import AffineTransform
 from ptychodus.model.observer import SequenceObserver
 
+from ...model.analysis import (
+    AffineTransformEstimator,
+    AffineTransformEstimatorSettings,
+    ProbePositionsAnalyzer,
+)
 from ...model.product import ProbePositionsAPI, ProbePositionsRepository
 from ...model.product.probe_positions import ProbePositionsRepositoryItem
 from ...view.repository import RepositoryTableView
-from ...view.probe_positions import ProbePositionsPlotView
+from ...view.dashboard import PlotView
 from ...view.widgets import ComboBoxItemDelegate, ExceptionDialog
 from ..data import FileDialogFactory
 from ..helpers import (
@@ -18,7 +24,10 @@ from ..helpers import (
     connect_triggered_signal,
     create_brush_for_editable_cell,
 )
+from .affine import AffineTransformViewController
+from .compare import ProbePositionsCompareViewController
 from .editor_factory import ProbePositionsEditorViewControllerFactory
+from .metrics import ProbePositionsMetricsViewController
 from .table_model import Column, ProbePositionsTableModel
 
 logger = logging.getLogger(__name__)
@@ -30,10 +39,11 @@ class ProbePositionsController(SequenceObserver[ProbePositionsRepositoryItem]):
         repository: ProbePositionsRepository,
         api: ProbePositionsAPI,
         view: RepositoryTableView,
-        plot_view: ProbePositionsPlotView,
+        plot_view: PlotView,
+        analyzer: ProbePositionsAnalyzer,
+        affine_transform_estimator: AffineTransformEstimator,
+        affine_transform_estimator_settings: AffineTransformEstimatorSettings,
         file_dialog_factory: FileDialogFactory,
-        *,
-        is_developer_mode_enabled: bool,
     ) -> None:
         super().__init__()
         self._repository = repository
@@ -46,6 +56,15 @@ class ProbePositionsController(SequenceObserver[ProbePositionsRepositoryItem]):
         )
         self._table_proxy_model = UserRoleSortFilterProxyModel()
         self._editor_factory = ProbePositionsEditorViewControllerFactory()
+        self._metrics_view_controller = ProbePositionsMetricsViewController(
+            analyzer, self._table_model
+        )
+        self._compare_view_controller = ProbePositionsCompareViewController(
+            analyzer, self._table_model
+        )
+        self._affine_view_controller = AffineTransformViewController(
+            affine_transform_estimator, affine_transform_estimator_settings, self._table_model
+        )
 
         self._table_proxy_model.setSourceModel(self._table_model)
         self._table_proxy_model.dataChanged.connect(
@@ -72,27 +91,38 @@ class ProbePositionsController(SequenceObserver[ProbePositionsRepositoryItem]):
         )
 
         load_from_file_action = view.button_box.load_menu.addAction('Open File...')
-        connect_triggered_signal(load_from_file_action, self._load_current_scan_from_file)
+        connect_triggered_signal(
+            load_from_file_action, self._load_current_probe_positions_from_file
+        )
 
         copy_action = view.button_box.load_menu.addAction('Copy...')
-        connect_triggered_signal(copy_action, self._copy_to_current_scan)
+        connect_triggered_signal(copy_action, self._copy_to_current_probe_positions)
 
         save_to_file_action = view.button_box.save_menu.addAction('Save File...')
-        connect_triggered_signal(save_to_file_action, self._save_current_scan_to_file)
+        connect_triggered_signal(save_to_file_action, self._save_current_probe_positions_to_file)
 
         sync_to_settings_action = view.button_box.save_menu.addAction('Sync To Settings')
-        connect_triggered_signal(sync_to_settings_action, self._sync_current_scan_to_settings)
+        connect_triggered_signal(
+            sync_to_settings_action, self._sync_current_probe_positions_to_settings
+        )
 
-        view.copier_dialog.setWindowTitle('Copy Scan')
+        view.copier_dialog.setWindowTitle('Copy Probe Positions')
         view.copier_dialog.source_combo_box.setModel(self._table_model)
         view.copier_dialog.destination_combo_box.setModel(self._table_model)
-        view.copier_dialog.finished.connect(self._finish_copying_scan)
+        view.copier_dialog.finished.connect(self._finish_copying_probe_positions)
 
-        view.button_box.edit_button.clicked.connect(self._edit_current_scan)
+        view.button_box.edit_button.clicked.connect(self._edit_current_probe_positions)
+
+        metrics_action = view.button_box.analyze_menu.addAction('Metrics...')
+        connect_triggered_signal(metrics_action, self._show_metrics)
+
+        compare_action = view.button_box.analyze_menu.addAction('Compare...')
+        connect_triggered_signal(compare_action, self._compare_positions)
+
+        view.button_box.analyze_menu.addSeparator()
 
         estimate_transform_action = view.button_box.analyze_menu.addAction('Estimate Transform...')
         connect_triggered_signal(estimate_transform_action, self._estimate_transform)
-        estimate_transform_action.setEnabled(is_developer_mode_enabled)
 
     def _get_current_item_index(self) -> int:
         proxy_index = self._view.table_view.currentIndex()
@@ -104,7 +134,7 @@ class ProbePositionsController(SequenceObserver[ProbePositionsRepositoryItem]):
         logger.warning('No current index!')
         return -1
 
-    def _load_current_scan_from_file(self) -> None:
+    def _load_current_probe_positions_from_file(self) -> None:
         item_index = self._get_current_item_index()
 
         if item_index < 0:
@@ -112,7 +142,7 @@ class ProbePositionsController(SequenceObserver[ProbePositionsRepositoryItem]):
 
         file_path, name_filter = self._file_dialog_factory.get_open_file_path(
             self._view,
-            'Open Scan',
+            'Open Probe Positions',
             name_filters=self._api.file_readers.get_filters(),
             selected_name_filter=self._api.file_readers.get_filter(),
         )
@@ -124,20 +154,20 @@ class ProbePositionsController(SequenceObserver[ProbePositionsRepositoryItem]):
                 logger.exception(err)
                 ExceptionDialog.show_exception('File Reader', err)
 
-    def _copy_to_current_scan(self) -> None:
+    def _copy_to_current_probe_positions(self) -> None:
         item_index = self._get_current_item_index()
 
         if item_index >= 0:
             self._view.copier_dialog.destination_combo_box.setCurrentIndex(item_index)
             self._view.copier_dialog.open()
 
-    def _finish_copying_scan(self, result: int) -> None:
+    def _finish_copying_probe_positions(self, result: int) -> None:
         if result == QDialog.DialogCode.Accepted:
             source_index = self._view.copier_dialog.source_combo_box.currentIndex()
             destination_index = self._view.copier_dialog.destination_combo_box.currentIndex()
-            self._api.copy_scan(source_index, destination_index)
+            self._api.copy_probe_positions(source_index, destination_index)
 
-    def _edit_current_scan(self) -> None:
+    def _edit_current_probe_positions(self) -> None:
         item_index = self._get_current_item_index()
 
         if item_index < 0:
@@ -148,7 +178,7 @@ class ProbePositionsController(SequenceObserver[ProbePositionsRepositoryItem]):
         dialog = self._editor_factory.create_editor_dialog(item_name, item, self._view)
         dialog.open()
 
-    def _save_current_scan_to_file(self) -> None:
+    def _save_current_probe_positions_to_file(self) -> None:
         item_index = self._get_current_item_index()
 
         if item_index < 0:
@@ -156,19 +186,19 @@ class ProbePositionsController(SequenceObserver[ProbePositionsRepositoryItem]):
 
         file_path, name_filter = self._file_dialog_factory.get_save_file_path(
             self._view,
-            'Save Scan',
+            'Save Probe Positions',
             name_filters=self._api.file_writers.get_filters(),
             selected_name_filter=self._api.file_writers.get_filter(),
         )
 
         if file_path:
             try:
-                self._api.save_scan(item_index, file_path, name_filter)
+                self._api.save_probe_positions(item_index, file_path, name_filter)
             except Exception as err:
                 logger.exception(err)
                 ExceptionDialog.show_exception('File Writer', err)
 
-    def _sync_current_scan_to_settings(self) -> None:
+    def _sync_current_probe_positions_to_settings(self) -> None:
         item_index = self._get_current_item_index()
 
         if item_index < 0:
@@ -179,6 +209,7 @@ class ProbePositionsController(SequenceObserver[ProbePositionsRepositoryItem]):
 
     def _redraw_plot(self) -> None:
         self._plot_view.axes.clear()
+        is_any_exit_frame = False
 
         for row in range(self._table_proxy_model.rowCount()):
             proxy_index = self._table_proxy_model.index(row, 0)
@@ -186,34 +217,50 @@ class ProbePositionsController(SequenceObserver[ProbePositionsRepositoryItem]):
 
             if self._table_model.is_item_checked(item_index):
                 item_name = self._repository.get_name(item_index)
-                probe_positions = self._repository[item_index].get_probe_positions()
+                item = self._repository[item_index]
+                probe_positions = item.get_probe_positions()
                 x = [point.x_m for point in probe_positions]
                 y = [point.y_m for point in probe_positions]
                 self._plot_view.axes.plot(x, y, '.-', label=item_name, linewidth=1.5)
+                is_any_exit_frame |= item.get_exit_transform() != AffineTransform.create_identity()
 
+        # Off axis, positions are shown where the detector's Fourier relation places them,
+        # not where the scan recorded them.
+        frame = ' (exit frame)' if is_any_exit_frame else ''
         self._plot_view.axes.invert_yaxis()
         self._plot_view.axes.axis('equal')
         self._plot_view.axes.grid(True)
-        self._plot_view.axes.set_xlabel('X [m]')
-        self._plot_view.axes.set_ylabel('Y [m]')
+        self._plot_view.axes.set_xlabel(f'X{frame} [m]')
+        self._plot_view.axes.set_ylabel(f'Y{frame} [m]')
 
         if len(self._plot_view.axes.lines) > 0:
             self._plot_view.axes.legend(loc='best')
 
         self._plot_view.figure_canvas.draw()
 
-    def _estimate_transform(self) -> None:  # TODO
+    def _show_metrics(self) -> None:
         item_index = self._get_current_item_index()
 
         if item_index < 0:
             logger.warning('No current item!')
-            return
+        else:
+            self._metrics_view_controller.analyze(item_index)
 
-        _ = QMessageBox.information(
-            self._view,
-            'Not Implemented',
-            'Affine transform estimator is not yet implemented.',
-        )
+    def _compare_positions(self) -> None:
+        item_index = self._get_current_item_index()
+
+        if item_index < 0:
+            logger.warning('No current item!')
+        else:
+            self._compare_view_controller.compare(item_index)
+
+    def _estimate_transform(self) -> None:
+        item_index = self._get_current_item_index()
+
+        if item_index < 0:
+            logger.warning('No current item!')
+        else:
+            self._affine_view_controller.launch(item_index)
 
     def _update_view(self, current: QModelIndex, previous: QModelIndex) -> None:
         enabled = current.isValid()

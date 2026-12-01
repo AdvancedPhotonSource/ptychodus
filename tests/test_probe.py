@@ -20,15 +20,18 @@ from ptychodus.api.probe import (
     conform_opr_weights,
     compute_phase_deviation_rad,
     compute_probe_focus_curves,
+    compute_probe_mode_spectrum,
     compute_rms_contrast,
     compute_shannon_entropy,
     estimate_focal_plane,
     estimate_probe_entropy,
     estimate_probe_size,
+    orthogonalize_probe_modes,
     resample_probe_ensemble,
     shift_probe,
 )
 from ptychodus.api.propagate import PropagatedWavefield
+from ptychodus.api.constants import PI, TWO_PI_J
 
 
 PIXEL_M = 1e-9  # 1 nm per pixel — keeps lengths interpretable as "px == nm"
@@ -66,12 +69,15 @@ class TestEstimateProbeSize:
         # 2D Gaussian encircled-energy radius at fraction f: r = sigma * sqrt(-2 ln(1 - f))
         expected_encircled = 2.0 * sigma_px * numpy.sqrt(-2.0 * numpy.log(0.2)) * PIXEL_M
 
-        numpy.testing.assert_allclose(metrics.rms_major_axis_length_m, expected_2sigma, rtol=0.02)
-        numpy.testing.assert_allclose(metrics.rms_minor_axis_length_m, expected_2sigma, rtol=0.02)
-        numpy.testing.assert_allclose(metrics.fwhm_major_axis_length_m, expected_fwhm, rtol=0.05)
-        numpy.testing.assert_allclose(metrics.fwhm_minor_axis_length_m, expected_fwhm, rtol=0.05)
+        # The second moments are good to 7e-5.
+        numpy.testing.assert_allclose(metrics.rms_major_axis_length_m, expected_2sigma, rtol=2e-4)
+        numpy.testing.assert_allclose(metrics.rms_minor_axis_length_m, expected_2sigma, rtol=2e-4)
+        # The FWHM and the encircled diameter are read off the sampled profile, 0.6 % and 0.5 %
+        # long at a 10 px sigma: twice that.
+        numpy.testing.assert_allclose(metrics.fwhm_major_axis_length_m, expected_fwhm, rtol=0.02)
+        numpy.testing.assert_allclose(metrics.fwhm_minor_axis_length_m, expected_fwhm, rtol=0.02)
         numpy.testing.assert_allclose(
-            metrics.encircled_energy_diameter_m, expected_encircled, rtol=0.05
+            metrics.encircled_energy_diameter_m, expected_encircled, rtol=0.02
         )
 
     def test_rms_and_fwhm_share_full_width_scale(self) -> None:
@@ -82,13 +88,14 @@ class TestEstimateProbeSize:
         metrics = estimate_probe_size(intensity, PIXEL_GEOMETRY)
 
         ratio = metrics.fwhm_major_axis_length_m / metrics.rms_major_axis_length_m
-        numpy.testing.assert_allclose(ratio, numpy.sqrt(2.0 * numpy.log(2.0)), rtol=0.03)
+        # Carries the FWHM's 0.6 % sampling error.
+        numpy.testing.assert_allclose(ratio, numpy.sqrt(2.0 * numpy.log(2.0)), rtol=0.02)
 
     def test_anisotropic_tilted_gaussian_round_trip(self) -> None:
         """Major/minor axis lengths, ordering, and tilt should all round-trip."""
         sigma_major_px = 12.0
         sigma_minor_px = 6.0
-        tilt = numpy.pi / 6.0  # 30 deg, comfortably inside [-pi/2, pi/2)
+        tilt = PI / 6.0  # 30 deg, comfortably inside [-pi/2, pi/2)
         intensity = _gaussian_2d(128, 128, sigma_major_px, sigma_minor_px, tilt)
 
         metrics = estimate_probe_size(intensity, PIXEL_GEOMETRY)
@@ -96,14 +103,16 @@ class TestEstimateProbeSize:
         assert metrics.rms_major_axis_length_m > metrics.rms_minor_axis_length_m
         assert metrics.fwhm_major_axis_length_m > metrics.fwhm_minor_axis_length_m
 
+        # The 6 px minor axis is sampled more coarsely than the 12 px major one: 7e-4 against
+        # 5e-5 from the continuous Gaussian.
         numpy.testing.assert_allclose(
-            metrics.rms_major_axis_length_m, 2.0 * sigma_major_px * PIXEL_M, rtol=0.02
+            metrics.rms_major_axis_length_m, 2.0 * sigma_major_px * PIXEL_M, rtol=2e-4
         )
         numpy.testing.assert_allclose(
-            metrics.rms_minor_axis_length_m, 2.0 * sigma_minor_px * PIXEL_M, rtol=0.02
+            metrics.rms_minor_axis_length_m, 2.0 * sigma_minor_px * PIXEL_M, rtol=2e-3
         )
 
-        numpy.testing.assert_allclose(metrics.major_axis_tilt_rad, tilt, atol=0.05)
+        numpy.testing.assert_allclose(metrics.major_axis_tilt_rad, tilt, atol=1.0e-4)
         # Minor axis is perpendicular to major: |sin(major - minor)| ~ 1.
         delta = metrics.major_axis_tilt_rad - metrics.minor_axis_tilt_rad
         numpy.testing.assert_allclose(abs(numpy.sin(delta)), 1.0, atol=0.02)
@@ -125,12 +134,14 @@ class TestEstimateProbeSize:
         expected_fwhm = radius_px * numpy.sqrt(3.0) * PIXEL_M
         expected_encircled = 2.0 * radius_px * numpy.sqrt(0.8) * PIXEL_M
 
-        numpy.testing.assert_allclose(metrics.rms_major_axis_length_m, expected_2sigma, rtol=0.05)
-        numpy.testing.assert_allclose(metrics.rms_minor_axis_length_m, expected_2sigma, rtol=0.05)
-        numpy.testing.assert_allclose(metrics.fwhm_major_axis_length_m, expected_fwhm, rtol=0.05)
-        numpy.testing.assert_allclose(metrics.fwhm_minor_axis_length_m, expected_fwhm, rtol=0.05)
+        # A pixelated disk of 20 px radius: its second moments are 0.29 % and its FWHM and
+        # encircled diameter 0.25 % from the continuous disk's.
+        numpy.testing.assert_allclose(metrics.rms_major_axis_length_m, expected_2sigma, rtol=0.01)
+        numpy.testing.assert_allclose(metrics.rms_minor_axis_length_m, expected_2sigma, rtol=0.01)
+        numpy.testing.assert_allclose(metrics.fwhm_major_axis_length_m, expected_fwhm, rtol=5e-3)
+        numpy.testing.assert_allclose(metrics.fwhm_minor_axis_length_m, expected_fwhm, rtol=5e-3)
         numpy.testing.assert_allclose(
-            metrics.encircled_energy_diameter_m, expected_encircled, rtol=0.05
+            metrics.encircled_energy_diameter_m, expected_encircled, rtol=5e-3
         )
 
     def test_uniform_disk_rms_to_fwhm_ratio(self) -> None:
@@ -147,7 +158,7 @@ class TestEstimateProbeSize:
         metrics = estimate_probe_size(disk, PIXEL_GEOMETRY)
 
         ratio = metrics.rms_major_axis_length_m / metrics.fwhm_major_axis_length_m
-        numpy.testing.assert_allclose(ratio, 1.0 / numpy.sqrt(3.0), rtol=0.05)
+        numpy.testing.assert_allclose(ratio, 1.0 / numpy.sqrt(3.0), rtol=1.0e-3)
 
     def test_elliptical_disk_round_trip(self) -> None:
         """For an axis-aligned uniform ellipse with semi-axes a >= b: the variance
@@ -165,28 +176,40 @@ class TestEstimateProbeSize:
         metrics = estimate_probe_size(ellipse, PIXEL_GEOMETRY)
 
         assert metrics.rms_major_axis_length_m > metrics.rms_minor_axis_length_m
-        numpy.testing.assert_allclose(metrics.rms_major_axis_length_m, a_px * PIXEL_M, rtol=0.05)
-        numpy.testing.assert_allclose(metrics.rms_minor_axis_length_m, b_px * PIXEL_M, rtol=0.05)
-        numpy.testing.assert_allclose(metrics.major_axis_tilt_rad, 0.0, atol=0.05)
+        # Pixelated: 0.17 % and 0.26 % from the continuous ellipse's.
+        numpy.testing.assert_allclose(metrics.rms_major_axis_length_m, a_px * PIXEL_M, rtol=5e-3)
+        numpy.testing.assert_allclose(metrics.rms_minor_axis_length_m, b_px * PIXEL_M, rtol=0.01)
+        # An axis-aligned ellipse is symmetric, so its tilt is zero up to roundoff.
+        numpy.testing.assert_allclose(metrics.major_axis_tilt_rad, 0.0, atol=1.0e-9)
 
     @pytest.mark.parametrize('peak', [300.0, 2000.0])
     def test_noisy_gaussian_over_a_pedestal_keeps_its_widths(self, peak: float) -> None:
         """Pixels above the noise floor keep their full height above the background, so
         the half maximum is that of the measured profile at any signal level, and the
         second moments lose only the wings that sink into the noise.
+
+        One Poisson draw at a peak of 300 spreads the FWHM by 1.2 %, comparable to the 4.9 %
+        a pedestal left in would add, so the widths are averaged over eight draws: the mean
+        spreads 0.3 % about a 0.3 % low bias, and 2 % separates the two.
         """
         sigma_px = 10.0
         expected = _gaussian_2d(128, 128, sigma_px, sigma_px, tilt_rad=0.0)
-        rng = numpy.random.default_rng(0)
-        intensity = rng.poisson(peak * expected + 20.0).astype(numpy.float64)
+        fwhm_m: list[float] = []
+        rms_minor_m: list[float] = []
+        rms_major_m: list[float] = []
 
-        metrics = estimate_probe_size(intensity, PIXEL_GEOMETRY)
+        for seed in range(8):
+            rng = numpy.random.default_rng(seed)
+            intensity = rng.poisson(peak * expected + 20.0).astype(numpy.float64)
+            metrics = estimate_probe_size(intensity, PIXEL_GEOMETRY)
+            fwhm_m += [metrics.fwhm_major_axis_length_m, metrics.fwhm_minor_axis_length_m]
+            rms_minor_m.append(metrics.rms_minor_axis_length_m)
+            rms_major_m.append(metrics.rms_major_axis_length_m)
 
         expected_fwhm = 2.0 * numpy.sqrt(2.0 * numpy.log(2.0)) * sigma_px * PIXEL_M
-        numpy.testing.assert_allclose(metrics.fwhm_major_axis_length_m, expected_fwhm, rtol=0.03)
-        numpy.testing.assert_allclose(metrics.fwhm_minor_axis_length_m, expected_fwhm, rtol=0.03)
-        assert 0.93 * 2.0 * sigma_px * PIXEL_M < metrics.rms_minor_axis_length_m
-        assert metrics.rms_major_axis_length_m < 1.01 * 2.0 * sigma_px * PIXEL_M
+        assert numpy.mean(fwhm_m) == pytest.approx(expected_fwhm, rel=0.02)
+        assert 0.93 * 2.0 * sigma_px * PIXEL_M < numpy.mean(rms_minor_m)
+        assert numpy.mean(rms_major_m) < 1.01 * 2.0 * sigma_px * PIXEL_M
 
     def test_zero_signal_returns_all_zeros(self) -> None:
         """When the cleaned image has no power, all metrics fall through to 0.0."""
@@ -387,53 +410,105 @@ class TestProbeGeometryStr:
 
 
 class TestProbeGeometryResolvePatchBounds:
-    """The (N-1)/2 patch-center split shared with ``get_transverse_coordinates``."""
+    """The beam axis, pixel ``N // 2``, lands on the object-pixel center."""
 
     def test_even_extent_integer_center_yields_zero_offset(self) -> None:
         geometry = ProbeGeometry(
             width_px=4, height_px=4, pixel_width_m=PIXEL_M, pixel_height_m=PIXEL_M
         )
 
-        bounds = geometry.resolve_patch_bounds(cx=10.5, cy=10.5)
+        bounds = geometry.resolve_patch_bounds(cx=10.0, cy=10.0)
 
         assert bounds == PatchBounds(
-            x_slice=slice(9, 13),
-            y_slice=slice(9, 13),
+            x_slice=slice(8, 12),
+            y_slice=slice(8, 12),
             dx=0.0,
             dy=0.0,
         )
 
-    def test_odd_extent_integer_center_yields_half_pixel_offset(self) -> None:
+    def test_even_extent_half_pixel_center_yields_half_pixel_offset(self) -> None:
         geometry = ProbeGeometry(
-            width_px=5, height_px=5, pixel_width_m=PIXEL_M, pixel_height_m=PIXEL_M
+            width_px=4, height_px=4, pixel_width_m=PIXEL_M, pixel_height_m=PIXEL_M
         )
 
         bounds = geometry.resolve_patch_bounds(cx=10.5, cy=10.5)
 
-        assert bounds.x_slice == slice(8, 13)
-        assert bounds.y_slice == slice(8, 13)
+        assert bounds.x_slice == slice(8, 12)
+        assert bounds.y_slice == slice(8, 12)
         numpy.testing.assert_allclose(bounds.dx, 0.5, rtol=1.0e-12)
         numpy.testing.assert_allclose(bounds.dy, 0.5, rtol=1.0e-12)
 
-    def test_negative_center_truncates_toward_zero_not_floor(self) -> None:
-        """Pins Python ``int()`` semantics: for ``cx - (W-1)/2 < 0`` the lower
-        corner is ``ceil``, not ``floor``. Callers must keep object-canvas
-        coordinates non-negative in practice; the helper's docstring says so.
-        """
+    def test_odd_extent_integer_center_yields_zero_offset(self) -> None:
+        geometry = ProbeGeometry(
+            width_px=5, height_px=5, pixel_width_m=PIXEL_M, pixel_height_m=PIXEL_M
+        )
+
+        bounds = geometry.resolve_patch_bounds(cx=10.0, cy=10.0)
+
+        assert bounds == PatchBounds(
+            x_slice=slice(8, 13),
+            y_slice=slice(8, 13),
+            dx=0.0,
+            dy=0.0,
+        )
+
+    def test_the_axis_pixel_lands_on_the_center(self) -> None:
+        for width_px in (4, 5):
+            geometry = ProbeGeometry(
+                width_px=width_px, height_px=4, pixel_width_m=PIXEL_M, pixel_height_m=PIXEL_M
+            )
+
+            bounds = geometry.resolve_patch_bounds(cx=10.25, cy=7.0)
+
+            assert bounds.x_slice.start + width_px // 2 + bounds.dx == pytest.approx(10.25)
+            assert bounds.y_slice.start + 2 + bounds.dy == pytest.approx(7.0)
+
+    def test_negative_center_floors(self) -> None:
         geometry = ProbeGeometry(
             width_px=3, height_px=5, pixel_width_m=PIXEL_M, pixel_height_m=2 * PIXEL_M
         )
 
         bounds = geometry.resolve_patch_bounds(cx=-0.4, cy=-1.6)
 
-        # int(-0.4 - 1.0) == int(-1.4) == -1  (floor would be -2)
-        # int(-1.6 - 2.0) == int(-3.6) == -3  (floor would be -4)
-        assert bounds.x_slice == slice(-1, 2)
-        assert bounds.y_slice == slice(-3, 2)
-        # dx = cx - (x_lower + rx) = -0.4 - (-1 + 1.0) = -0.4
-        # dy = cy - (y_lower + ry) = -1.6 - (-3 + 2.0) = -0.6
-        numpy.testing.assert_allclose(bounds.dx, -0.4, atol=1.0e-12)
-        numpy.testing.assert_allclose(bounds.dy, -0.6, atol=1.0e-12)
+        # floor(-0.4 - 1) == -2 and floor(-1.6 - 2) == -4, with residuals in [0, 1).
+        assert bounds.x_slice == slice(-2, 1)
+        assert bounds.y_slice == slice(-4, 1)
+        numpy.testing.assert_allclose(bounds.dx, 0.6, atol=1.0e-12)
+        numpy.testing.assert_allclose(bounds.dy, 0.4, atol=1.0e-12)
+
+    @pytest.mark.parametrize('cx', [10.0 - 1.0e-12, 10.0 + 1.0e-12])
+    def test_round_off_near_a_whole_pixel_snaps_to_it(self, cx: float) -> None:
+        geometry = ProbeGeometry(
+            width_px=4, height_px=4, pixel_width_m=PIXEL_M, pixel_height_m=PIXEL_M
+        )
+
+        bounds = geometry.resolve_patch_bounds(cx=cx, cy=10.0)
+
+        assert bounds.x_slice == slice(8, 12)
+        assert bounds.dx == 0.0
+
+
+class TestProbeGeometryAxis:
+    """The beam axis is the FFT bin origin, N // 2, on even and odd grids."""
+
+    @pytest.mark.parametrize(('size', 'offset'), [(4, 0.5), (5, 0.0), (64, 0.5), (65, 0.0)])
+    def test_the_axis_offset_from_the_midpoint(self, size: int, offset: float) -> None:
+        geometry = ProbeGeometry(
+            width_px=size, height_px=size, pixel_width_m=PIXEL_M, pixel_height_m=PIXEL_M
+        )
+
+        assert geometry.axis_offset_x_px == offset
+        assert geometry.axis_offset_y_px == offset
+
+    @pytest.mark.parametrize('size', [4, 5])
+    def test_the_coordinates_are_zero_on_the_axis(self, size: int) -> None:
+        geometry = ProbeGeometry(
+            width_px=size, height_px=size, pixel_width_m=PIXEL_M, pixel_height_m=PIXEL_M
+        )
+        coords = geometry.get_transverse_coordinates()
+
+        assert coords.x_m[size // 2, size // 2] == 0.0
+        assert coords.y_m[size // 2, size // 2] == 0.0
 
 
 class TestProbeEnsembleFromProbe:
@@ -452,7 +527,7 @@ class TestProbeEnsembleFromProbe:
         assert sequence.num_incoherent_modes == 3
         assert sequence.get_opr_weights_or_none() is None
         assert sequence.get_pixel_geometry() == pixel_geometry
-        numpy.testing.assert_array_equal(sequence.get_probe_no_opr().get_array(), array)
+        numpy.testing.assert_array_equal(sequence.get_mean_probe().get_array(), array)
 
 
 def _gaussian_caustic_stack(
@@ -573,33 +648,36 @@ class TestComputePhaseDeviation:
         rng = numpy.random.default_rng(5)
         wavefield = numpy.exp(1j * rng.normal(0.0, sigma, size=1 << 16))
 
-        numpy.testing.assert_allclose(compute_phase_deviation_rad(wavefield), sigma, rtol=0.02)
+        # The resultant of 65536 draws has standard error 2.4e-4, so the estimate's relative
+        # standard error is 2.4e-4 / (sigma**2 R) = 2.8e-3: the bound is about four of them.
+        numpy.testing.assert_allclose(compute_phase_deviation_rad(wavefield), sigma, rtol=0.011)
 
     def test_is_insensitive_to_the_branch_cut(self) -> None:
         """Phase tightly clustered about pi straddles the +/-pi wrap. The circular
         statistic must see a narrow distribution where a plain standard deviation of
         the angle sees a maximally wide one."""
         rng = numpy.random.default_rng(6)
-        phase = numpy.pi + rng.normal(0.0, 0.05, size=(64, 64))
+        phase = PI + rng.normal(0.0, 0.05, size=(64, 64))
         wavefield = numpy.exp(1j * phase)
 
         deviation = compute_phase_deviation_rad(wavefield)
 
-        numpy.testing.assert_allclose(deviation, 0.05, rtol=0.1)
+        # The sample deviation of 4096 draws has a relative standard error of 1/sqrt(8192).
+        numpy.testing.assert_allclose(deviation, 0.05, rtol=0.05)
         assert numpy.std(numpy.angle(wavefield)) > 3.0  # what the naive approach reports
 
     def test_is_dominated_by_the_bright_pixels(self) -> None:
         """A bright coherent core plus a dim incoherent halo is a low-deviation
         wavefield, because the weighting is by intensity."""
         rng = numpy.random.default_rng(7)
-        wavefield = 1e-3 * numpy.exp(2j * numpy.pi * rng.random((32, 32)))
+        wavefield = 1e-3 * numpy.exp(TWO_PI_J * rng.random((32, 32)))
         wavefield[12:20, 12:20] = 1.0
 
         assert compute_phase_deviation_rad(wavefield) < 0.01
 
     def test_scattered_phase_exceeds_clustered_phase(self) -> None:
         rng = numpy.random.default_rng(8)
-        scattered = numpy.exp(2j * numpy.pi * rng.random((64, 64)))
+        scattered = numpy.exp(TWO_PI_J * rng.random((64, 64)))
         clustered = numpy.exp(1j * rng.normal(0.0, 0.1, size=(64, 64)))
 
         assert compute_phase_deviation_rad(scattered) > compute_phase_deviation_rad(clustered)
@@ -716,7 +794,8 @@ class TestComputeProbeFocusCurves:
         plane = curves.get_focal_plane(ProbeFocusMetric.RMS_MAJOR)
 
         assert ProbeFocusMetric.RMS_MAJOR.si_unit == 'm'
-        numpy.testing.assert_allclose(plane.value, 8.0 * PIXEL_M, rtol=0.05)
+        # A sampled waist reads within a fraction of a percent of w.
+        numpy.testing.assert_allclose(plane.value, 8.0 * PIXEL_M, rtol=5.0e-3)
 
     def test_get_series_and_get_focal_plane_reject_an_unsampled_metric(self) -> None:
         curves = compute_probe_focus_curves(_caustic_probe(0.0))
@@ -766,9 +845,9 @@ class TestShiftProbe:
         """The reason for a phase ramp rather than bilinear interpolation."""
         n = 16
         x = numpy.arange(n)
-        array = numpy.exp(2j * numpy.pi * x / n)[None, None, :] * numpy.ones((1, n, 1))
+        array = numpy.exp(TWO_PI_J * x / n)[None, None, :] * numpy.ones((1, n, 1))
         shifted = shift_probe(self._probe(array), shift_y_px=0.0, shift_x_px=0.5)
-        expected = numpy.exp(2j * numpy.pi * (x - 0.5) / n)[None, None, :] * numpy.ones((1, n, 1))
+        expected = numpy.exp(TWO_PI_J * (x - 0.5) / n)[None, None, :] * numpy.ones((1, n, 1))
 
         numpy.testing.assert_allclose(shifted.get_array(), expected, atol=1e-10)
 
@@ -872,6 +951,48 @@ def test_resample_probe_ensemble_carries_opr_weights_through() -> None:
 
     assert resampled_weights is not None
     numpy.testing.assert_array_equal(resampled_weights, weights)
+
+
+def test_resample_probe_ensemble_commutes_with_a_global_phase() -> None:
+    probes = _make_gaussian_probe_ensemble()
+    phase = numpy.exp(0.9j)
+    rotated = ProbeEnsemble(
+        array=phase * probes.get_array(),
+        opr_weights=None,
+        pixel_geometry=probes.get_pixel_geometry(),
+    )
+    target = ProbeGeometry(width_px=48, height_px=48, pixel_width_m=1.3e-8, pixel_height_m=1.3e-8)
+
+    numpy.testing.assert_allclose(
+        resample_probe_ensemble(rotated, target).get_array(),
+        phase * resample_probe_ensemble(probes, target).get_array(),
+        atol=1e-12,
+    )
+
+
+def test_resample_probe_ensemble_keeps_opr_superposition() -> None:
+    """Resampled modes must still mix by their weights as the originals did."""
+    rng = numpy.random.default_rng(6)
+    basis = rng.standard_normal((3, 1, 32, 32)) + 1j * rng.standard_normal((3, 1, 32, 32))
+    weights = numpy.array([1.0, -0.4, 0.25])
+    pixel_geometry = PixelGeometry(width_m=2.0e-8, height_m=2.0e-8)
+    target = ProbeGeometry(width_px=48, height_px=48, pixel_width_m=1.3e-8, pixel_height_m=1.3e-8)
+
+    resampled_basis = resample_probe_ensemble(
+        ProbeEnsemble(array=basis, opr_weights=None, pixel_geometry=pixel_geometry), target
+    ).get_array()
+    resampled_mix = resample_probe_ensemble(
+        ProbeEnsemble(
+            array=numpy.tensordot(weights, basis, axes=1)[numpy.newaxis],
+            opr_weights=None,
+            pixel_geometry=pixel_geometry,
+        ),
+        target,
+    ).get_array()[0]
+
+    numpy.testing.assert_allclose(
+        resampled_mix, numpy.tensordot(weights, resampled_basis, axes=1), atol=1e-12
+    )
 
 
 def test_resample_probe_ensemble_passes_through_without_a_pixel_geometry() -> None:
@@ -1137,7 +1258,7 @@ class TestComputeOPRModeSeries:
         numpy.testing.assert_allclose(series.opr_weight, [[1.0, 0.0, 0.0]])
         numpy.testing.assert_allclose(
             series.total_photon_count,
-            [probes.get_probe_no_opr().get_intensity().sum()],
+            [probes.get_mean_probe().get_intensity().sum()],
             rtol=1e-6,
         )
         assert series.deviation_photon_count == pytest.approx(0.0)
@@ -1264,7 +1385,7 @@ class TestComputeOPRModeSeries:
 
 
 class TestProbeEnsembleGetProbe:
-    """A probe ensemble is addressed by scan position, not as a Python sequence.
+    """A probe ensemble is addressed by probe position, not as a Python sequence.
 
     Without OPR weights one probe describes the whole scan, so every position index is
     valid and there is no element count to report; with them the index selects a weight
@@ -1365,3 +1486,122 @@ def test_opr_mode_series_mean_weight_matches_the_row_mean() -> None:
     numpy.testing.assert_allclose(
         series.get_mean_weight(), series.opr_weight.mean(axis=0), rtol=0.0, atol=0.0
     )
+
+
+def _random_modes(num_modes: int, *, seed: int = 0, shape: tuple[int, int] = (12, 10)) -> Probe:
+    rng = numpy.random.default_rng(seed)
+    array = rng.standard_normal((num_modes, *shape)) + 1j * rng.standard_normal((num_modes, *shape))
+    return Probe(array.astype(numpy.complex128), PixelGeometry(width_m=1.0e-8, height_m=1.0e-8))
+
+
+def _random_unitary(size: int, *, seed: int) -> numpy.ndarray:
+    rng = numpy.random.default_rng(seed)
+    q, _ = numpy.linalg.qr(
+        rng.standard_normal((size, size)) + 1j * rng.standard_normal((size, size))
+    )
+    return q
+
+
+class TestOrthogonalizeProbeModes:
+    def test_modes_are_orthogonal_and_sorted_by_power(self) -> None:
+        orthogonal = orthogonalize_probe_modes(_random_modes(4))
+        stacked = orthogonal.get_array().reshape(4, -1)
+        gram = stacked @ stacked.conj().T
+        powers = numpy.real(numpy.diag(gram))
+
+        numpy.testing.assert_allclose(gram - numpy.diag(numpy.diag(gram)), 0.0, atol=1.0e-9)
+        assert numpy.all(numpy.diff(powers) <= 0.0)
+
+    def test_power_and_incoherent_intensity_are_preserved(self) -> None:
+        probe = _random_modes(3)
+        orthogonal = orthogonalize_probe_modes(probe)
+
+        numpy.testing.assert_allclose(orthogonal.get_intensity(), probe.get_intensity(), rtol=1e-10)
+        assert orthogonal.get_pixel_geometry() == probe.get_pixel_geometry()
+
+
+class TestComputeProbeModeSpectrum:
+    def test_single_mode_is_pure(self) -> None:
+        spectrum = compute_probe_mode_spectrum(_random_modes(1))
+
+        numpy.testing.assert_allclose(spectrum.relative_power, [1.0])
+        assert spectrum.purity == pytest.approx(1.0)
+        assert spectrum.von_neumann_entropy == pytest.approx(0.0, abs=1e-12)
+        assert spectrum.effective_mode_count == pytest.approx(1.0)
+
+    def test_equal_orthogonal_modes_are_maximally_mixed(self) -> None:
+        num_modes = 4
+        array = numpy.zeros((num_modes, 8, 8), dtype=numpy.complex128)
+
+        for mode in range(num_modes):
+            array[mode, mode, mode] = 2.0
+
+        spectrum = compute_probe_mode_spectrum(
+            Probe(array, PixelGeometry(width_m=1.0e-8, height_m=1.0e-8))
+        )
+
+        numpy.testing.assert_allclose(spectrum.relative_power, 0.25)
+        assert spectrum.purity == pytest.approx(1.0 / num_modes)
+        assert spectrum.von_neumann_entropy == pytest.approx(numpy.log(num_modes))
+        assert spectrum.effective_mode_count == pytest.approx(num_modes)
+
+    def test_spectrum_is_invariant_under_a_unitary_rotation_of_the_modes(self) -> None:
+        probe = _random_modes(3, seed=5)
+        rotated_array = numpy.tensordot(_random_unitary(3, seed=6), probe.get_array(), axes=1)
+        rotated = Probe(rotated_array, probe.get_pixel_geometry())
+
+        original = compute_probe_mode_spectrum(probe)
+        rotated_spectrum = compute_probe_mode_spectrum(rotated)
+
+        numpy.testing.assert_allclose(
+            rotated_spectrum.relative_power, original.relative_power, rtol=1e-10
+        )
+        assert rotated_spectrum.purity == pytest.approx(original.purity)
+
+    def test_powerless_probe_raises(self) -> None:
+        probe = Probe(
+            numpy.zeros((2, 4, 4), dtype=numpy.complex128),
+            PixelGeometry(width_m=1.0e-8, height_m=1.0e-8),
+        )
+
+        with pytest.raises(ValueError, match='no power'):
+            compute_probe_mode_spectrum(probe)
+
+
+class TestGetMeanProbe:
+    def test_without_opr_returns_the_stored_probe(self) -> None:
+        array = _random_modes(2).get_array()[numpy.newaxis]
+        ensemble = ProbeEnsemble(array, None, PixelGeometry(width_m=1.0e-8, height_m=1.0e-8))
+
+        numpy.testing.assert_array_equal(ensemble.get_mean_probe().get_array(), array[0])
+
+    def test_with_opr_composes_the_mean_weights_and_keeps_stable_modes(self) -> None:
+        rng = numpy.random.default_rng(3)
+        array = (rng.standard_normal((3, 2, 6, 6)) + 1j * rng.standard_normal((3, 2, 6, 6))).astype(
+            numpy.complex128
+        )
+        weights = rng.standard_normal((5, 3))
+        ensemble = ProbeEnsemble(array, weights, PixelGeometry(width_m=1.0e-8, height_m=1.0e-8))
+
+        mean_probe = ensemble.get_mean_probe().get_array()
+
+        numpy.testing.assert_allclose(
+            mean_probe[0], numpy.tensordot(weights.mean(axis=0), array[:, 0], axes=1)
+        )
+        numpy.testing.assert_array_equal(mean_probe[1], array[0, 1])
+
+
+def test_coherence_is_the_purity_of_the_orthogonalized_modes() -> None:
+    """Two equally powerful orthogonal modes give 1/2; the same span split unevenly too."""
+    first = numpy.zeros((8, 8), dtype=complex)
+    first[:4] = 1.0
+    second = numpy.zeros((8, 8), dtype=complex)
+    second[4:] = 1.0
+    pixel_geometry = PixelGeometry(width_m=1.0e-8, height_m=1.0e-8)
+
+    orthogonal = Probe(numpy.stack([first, second]), pixel_geometry)
+    mixed = Probe(numpy.stack([first + second, first - second]) / numpy.sqrt(2), pixel_geometry)
+
+    assert orthogonal.get_coherence() == pytest.approx(0.5)
+    assert mixed.get_coherence() == pytest.approx(0.5)
+    assert numpy.isnan(Probe(numpy.zeros((1, 8, 8), dtype=complex), pixel_geometry).get_coherence())

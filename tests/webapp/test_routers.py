@@ -3,18 +3,19 @@ from __future__ import annotations
 from collections.abc import Callable
 from httpx import AsyncClient
 from pathlib import Path
-from ptychodus.webapp.storage.layout import StoreLayout
+from ptychodus.api.storage import StorageLayout
 from sqlalchemy.ext.asyncio import AsyncEngine
 from uuid import UUID
 
 import pytest
 
+from ptychodus.api.processing import RunState, create_run_record
 from ptychodus.webapp.ingest.pipeline import ingest_manifest
 
-pytestmark = pytest.mark.asyncio
 
-
-async def _ingest(client, db_engine: AsyncEngine, layout: StoreLayout, manifest_path: Path) -> None:
+async def _ingest(
+    client, db_engine: AsyncEngine, layout: StorageLayout, manifest_path: Path
+) -> None:
     # Use a fresh session from the same engine the app is wired to.
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -35,7 +36,7 @@ async def test_health(app_client: AsyncClient) -> None:
 async def test_campaign_list_and_get(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_campaign: Callable[..., UUID],
 ):
     c = seed_campaign(sample_name='alpha', tags=['benchmark'])
@@ -59,7 +60,7 @@ async def test_campaign_list_and_get(
 async def test_diffraction_filter_by_campaign(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_campaign: Callable[..., UUID],
     seed_diffraction: Callable[..., UUID],
 ):
@@ -85,7 +86,7 @@ async def test_diffraction_filter_by_campaign(
 async def test_product_derived_from_filter(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
     seed_product: Callable[..., UUID],
 ):
@@ -109,7 +110,7 @@ async def test_product_derived_from_filter(
 async def test_lineage_dag_walk(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_campaign: Callable[..., UUID],
     seed_diffraction: Callable[..., UUID],
     seed_product: Callable[..., UUID],
@@ -148,7 +149,7 @@ async def test_lineage_dag_walk(
 async def test_file_download(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
 ):
     d = seed_diffraction()
@@ -163,7 +164,7 @@ async def test_file_download(
 async def test_admin_stats(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_campaign: Callable[..., UUID],
     seed_diffraction: Callable[..., UUID],
 ):
@@ -184,7 +185,7 @@ async def test_admin_stats(
 async def test_derived_quantities_need_only_metadata(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_product: Callable[..., UUID],
 ):
     """Five of the nine follow from the product's own columns."""
@@ -202,13 +203,13 @@ async def test_derived_quantities_need_only_metadata(
 async def test_detector_dependent_quantities_need_the_lineage_edge(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
     seed_product: Callable[..., UUID],
 ):
     """product.h5 records no detector pitch, so these three come through derived_from.
 
-    Without the edge they are null rather than invented -- the store reports what it
+    Without the edge they are null rather than invented -- the webapp reports what it
     cannot determine as unknown, and the UI renders that as an em dash.
     """
     detector_dependent = ('fresnel_number', 'detector_numerical_aperture', 'depth_of_field_m')
@@ -234,14 +235,14 @@ async def test_detector_dependent_quantities_need_the_lineage_edge(
     assert without_edge['probe_photon_flux_per_s'] == pytest.approx(1.0e7)
 
 
-async def test_product_reports_every_desktop_property(
+async def test_product_reports_every_gui_property(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_diffraction: Callable[..., UUID],
     seed_product: Callable[..., UUID],
 ):
-    """Magnification, the object-plane pitch, wavelength and thickness, as the desktop."""
+    """Magnification, the object-plane pitch, wavelength and thickness, as the GUI."""
     from ptychodus.api.constants import energy_eV_to_wavelength_m
     from ptychodus.api.geometry import ImageExtent, PixelGeometry
     from ptychodus.api.propagate import compute_product_geometry
@@ -287,11 +288,11 @@ async def test_product_reports_every_desktop_property(
 async def test_derived_from_edges_carry_the_target_name(
     app_client: AsyncClient,
     db_engine: AsyncEngine,
-    layout: StoreLayout,
+    layout: StorageLayout,
     seed_product: Callable[..., UUID],
     seed_fluorescence: Callable[..., UUID],
 ):
-    """A client names what an edge points at, as the desktop does, without a lookup."""
+    """A client names what an edge points at, as the GUI does, without a lookup."""
     p = seed_product()
     f = seed_fluorescence(derived_from=[{'kind': 'product', 'uuid': str(p)}])
     for m in (layout.manifest_path('product', p), layout.manifest_path('fluorescence', f)):
@@ -300,3 +301,60 @@ async def test_derived_from_edges_carry_the_target_name(
     body = (await app_client.get(f'/api/v1/fluorescence/{f}')).json()
 
     assert body['derived_from'] == [{'kind': 'product', 'uuid': str(p), 'label': 'test-product'}]
+
+
+async def test_a_product_reports_its_run_and_filters_by_state(
+    app_client: AsyncClient,
+    db_engine: AsyncEngine,
+    layout: StorageLayout,
+    seed_product: Callable[..., UUID],
+) -> None:
+    running = seed_product(
+        data_file='product.000020.h5',
+        run=create_run_record(
+            RunState.RUNNING, command='ptychodus-reconstruct', progress=20, progress_goal=100
+        ),
+    )
+    failed = seed_product(
+        run=create_run_record(RunState.FAILED, command='ptychodus-reconstruct', reason='OSError')
+    )
+    imported = seed_product()
+    for uuid in (running, failed, imported):
+        await _ingest(app_client, db_engine, layout, layout.manifest_path('product', uuid))
+
+    resp = await app_client.get(f'/api/v1/product/{running}')
+    assert resp.status_code == 200
+    run = resp.json()['run']
+    assert run['state'] == 'running'
+    assert (run['progress'], run['progress_goal']) == (20, 100)
+    assert run['command'] == 'ptychodus-reconstruct'
+    assert run['reason'] is None
+
+    resp = await app_client.get(f'/api/v1/product/{imported}')
+    assert resp.json()['run'] is None
+
+    resp = await app_client.get('/api/v1/product', params={'run_state': 'running'})
+    assert [item['uuid'] for item in resp.json()['items']] == [str(running)]
+
+    resp = await app_client.get(
+        '/api/v1/product', params=[('run_state', 'running'), ('run_state', 'failed')]
+    )
+    assert {item['uuid'] for item in resp.json()['items']} == {str(running), str(failed)}
+
+    resp = await app_client.get('/api/v1/product', params={'run_state': 'thinking'})
+    assert resp.status_code == 422
+
+
+async def test_file_download_follows_the_manifest(
+    app_client: AsyncClient,
+    db_engine: AsyncEngine,
+    layout: StorageLayout,
+    seed_product: Callable[..., UUID],
+) -> None:
+    run = create_run_record(RunState.RUNNING, command='ptychodus-reconstruct', progress=20)
+    p = seed_product(data_file='product.000020.h5', run=run)
+    await _ingest(app_client, db_engine, layout, layout.manifest_path('product', p))
+
+    resp = await app_client.get(f'/api/v1/product/{p}/files/product')
+    assert resp.status_code == 200
+    assert len(resp.content) > 0

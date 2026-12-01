@@ -18,6 +18,15 @@
    :show-inheritance:
 ```
 
+## Analyze
+
+```{eval-rst}
+.. automodule:: ptychodus.api.analyze
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
 ## Assemble
 
 ```{eval-rst}
@@ -31,6 +40,15 @@
 
 ```{eval-rst}
 .. automodule:: ptychodus.api.constants
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
+## Defocus
+
+```{eval-rst}
+.. automodule:: ptychodus.api.defocus
    :members:
    :undoc-members:
    :show-inheritance:
@@ -108,6 +126,15 @@
    :show-inheritance:
 ```
 
+## Inpaint
+
+```{eval-rst}
+.. automodule:: ptychodus.api.inpaint
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
 ## Input/Output (I/O)
 
 ```{eval-rst}
@@ -121,6 +148,15 @@
 
 ```{eval-rst}
 .. automodule:: ptychodus.api.interpolate
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
+## Language Model
+
+```{eval-rst}
+.. automodule:: ptychodus.api.language_model
    :members:
    :undoc-members:
    :show-inheritance:
@@ -148,6 +184,15 @@
 
 ```{eval-rst}
 .. automodule:: ptychodus.api.object
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
+## Options
+
+```{eval-rst}
+.. automodule:: ptychodus.api.options
    :members:
    :undoc-members:
    :show-inheritance:
@@ -189,6 +234,7 @@
    :members:
    :undoc-members:
    :show-inheritance:
+   :exclude-members: type
 ```
 
 ### Noise-floor estimation
@@ -213,6 +259,15 @@
 
 ```{eval-rst}
 .. automodule:: ptychodus.api.probe_positions
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
+## Processing
+
+```{eval-rst}
+.. automodule:: ptychodus.api.processing
    :members:
    :undoc-members:
    :show-inheritance:
@@ -245,10 +300,48 @@
    :show-inheritance:
 ```
 
+## Scattering
+
+### Scattering geometry
+
+```{eval-rst}
+.. automodule:: ptychodus.api.scattering.geometry
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
+### Exit frame
+
+```{eval-rst}
+.. automodule:: ptychodus.api.scattering.frame
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
 ## Spawn
 
 ```{eval-rst}
 .. automodule:: ptychodus.api.spawn
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
+## Spectral
+
+```{eval-rst}
+.. automodule:: ptychodus.api.spectral
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
+## Storage
+
+```{eval-rst}
+.. automodule:: ptychodus.api.storage
    :members:
    :undoc-members:
    :show-inheritance:
@@ -305,15 +398,6 @@
 
 ```{eval-rst}
 .. automodule:: ptychodus.api.visualize
-   :members:
-   :undoc-members:
-   :show-inheritance:
-```
-
-## Workflow
-
-```{eval-rst}
-.. automodule:: ptychodus.api.workflow
    :members:
    :undoc-members:
    :show-inheritance:

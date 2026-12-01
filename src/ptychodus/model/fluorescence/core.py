@@ -5,7 +5,6 @@ from ptychodus.api.fluorescence import (
     FluorescenceEnhancer,
     FluorescenceFileReader,
     FluorescenceFileWriter,
-    SubprocessFluorescenceEnhancer,
 )
 
 from ..devices import DeviceSelection
@@ -23,7 +22,7 @@ from .settings import ENHANCER_LIBRARY, FluorescenceSettings
 logger = logging.getLogger(__name__)
 
 # Which group backs each enhancer, keyed by the name it registered under. The same
-# table the reconstructor backends have: the fields carry their own bounds and
+# table the reconstruction libraries have: the fields carry their own bounds and
 # display text, the field name is the key, and this says only where each enhancer's
 # options persist. One group each, so no two enhancers share a key.
 _BRANCHES_BY_ENHANCER: Mapping[str, Sequence[OptionsBranch]] = {
@@ -73,12 +72,7 @@ class FluorescenceCore(Observer):
                 branches or (),
             )
 
-            # Placement is ptychodus's to decide, so it is attached here rather than
-            # declared by the backend or passed through every call.
-            if isinstance(enhancer, SubprocessFluorescenceEnhancer):
-                enhancer.device_environment = device_selection.environment
-
-            # The package rather than the module, so a backend's forwarded child logs
+            # The package rather than the module, so a library's forwarded child logs
             # reach the monitor too.
             package_loggers.add(type(enhancer).__module__.rpartition('.')[0])
 
@@ -107,6 +101,7 @@ class FluorescenceCore(Observer):
             self.task_monitor,
             file_reader_chooser,
             file_writer_chooser,
+            device_selection,
         )
 
         self._reinit_observable = reinit_observable

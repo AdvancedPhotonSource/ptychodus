@@ -5,9 +5,10 @@ import time
 
 from pydantic import BaseModel
 
+from ptychodus.api.io import StandardFileLayout
+from ptychodus.api.options import dump_options_document
 from ptychodus.api.plugins import PluginCatalog
 from ptychodus.api.reconstruct import (
-    NullReconstructor,
     PositionIndexFilter,
     ReconstructInput,
     Reconstructor,
@@ -17,6 +18,7 @@ from ptychodus.api.reconstruct import (
     prepare_reconstruct_input,
 )
 
+from ..devices import DeviceSelection
 from ..naming import split_name_counter
 from ..observer import Observable, Observer
 from ..parameters import Parameter, StringParameter
@@ -38,14 +40,14 @@ def _algorithm_tag(library: str, algorithm: str) -> str:
 
     One token, because the de-duplication below recognizes the tag a product
     already carries by matching the end of its name. Both halves, because two
-    backends may offer an algorithm of the same name. An empty half is
+    libraries may offer an algorithm of the same name. An empty half is
     dropped, so an unresolved selection cannot leave a trailing separator.
     """
     return '_'.join(part.casefold() for part in (library, algorithm) if part)
 
 
 def _build_output_product_name(input_name: str, algorithm: str, suffix: str) -> str:
-    """Name a reconstruction output after its input product.
+    """Name a reconstruction after its input product.
 
     The collision counter is stripped first so that continuing a reconstruction from an
     earlier output recognizes the algorithm tag it already carries and lets the counter
@@ -68,7 +70,7 @@ class ProcessingAlgorithmParameter(Parameter[str], Observer):
 
     Scoped to the library beside it: the values this accepts are whatever
     that library offers, so changing the library changes what this means.
-    Spelled as the backend spells it, resolved case-insensitively, and
+    Spelled as the library spells it, resolved case-insensitively, and
     written back canonicalized.
     """
 
@@ -84,9 +86,9 @@ class ProcessingAlgorithmParameter(Parameter[str], Observer):
         self._library = library
         self._default = default
         self._current = ''
-        self._current_reconstructor: Reconstructor = NullReconstructor('None')
+        self._current_reconstructor: Reconstructor | None = None
         # The last algorithm chosen for each library this session, so that
-        # looking at another backend and coming back does not quietly land
+        # looking at another library and coming back does not quietly land
         # somewhere else. Not persisted: a key per library is more than a
         # settings file should carry for a convenience.
         self._remembered: dict[str, str] = {}
@@ -99,7 +101,7 @@ class ProcessingAlgorithmParameter(Parameter[str], Observer):
         try:
             return self._library.get_value()
         except LookupError:
-            # No backend registered at all, which only a test arranges.
+            # No library registered at all, which only a test arranges.
             return ''
 
     def _available(self) -> Sequence[Reconstructor]:
@@ -110,7 +112,7 @@ class ProcessingAlgorithmParameter(Parameter[str], Observer):
             return []
 
     def choices(self) -> Iterator[str]:
-        """Yield every value this parameter accepts, as the backend spells it."""
+        """Yield every value this parameter accepts, as the library spells it."""
         for reconstructor in self._available():
             yield reconstructor.name
 
@@ -119,7 +121,7 @@ class ProcessingAlgorithmParameter(Parameter[str], Observer):
 
         An unresolvable name is stood in for, so the application is usable --
         but it is not written back unless *persist*. A settings file naming a
-        backend or an algorithm this install lacks is an ordinary thing to
+        library or an algorithm this install lacks is an ordinary thing to
         carry between machines, and rewriting the key would lose the choice
         the first time it was opened somewhere that could not resolve it.
 
@@ -145,7 +147,7 @@ class ProcessingAlgorithmParameter(Parameter[str], Observer):
 
         if selected is None:
             self._current = ''
-            self._current_reconstructor = NullReconstructor('None')
+            self._current_reconstructor = None
         else:
             self._current = selected.name
             self._current_reconstructor = selected
@@ -188,7 +190,8 @@ class ProcessingAlgorithmParameter(Parameter[str], Observer):
     def set_value_from_string(self, value: str) -> None:
         self.set_value(value)
 
-    def get_current_reconstructor(self) -> Reconstructor:
+    def get_current_reconstructor(self) -> Reconstructor | None:
+        """The selected reconstructor, or None when the library offers no algorithm."""
         return self._current_reconstructor
 
     def get_current_parts(self) -> tuple[str, str]:
@@ -240,6 +243,7 @@ class ProcessingAPI:
         task_monitor: ProcessingTaskMonitor,
         parameter_store: ProcessingParameterStore,
         training_data_file_writers: PluginCatalog[TrainingDataFileWriter],
+        device_selection: DeviceSelection,
     ) -> None:
         self._task_manager = task_manager
         self._product_api = product_api
@@ -251,11 +255,12 @@ class ProcessingAPI:
         self._task_monitor = task_monitor
         self._parameter_store = parameter_store
         self._training_data_file_writers = training_data_file_writers
+        self._device_selection = device_selection
 
     def _options_for(self, reconstructor: Reconstructor) -> BaseModel:
         """Return the options to run *reconstructor* with, as currently edited.
 
-        The store is keyed the same way the algorithm selection is, so the values
+        The parameter store is keyed the same way the algorithm selection is, so the values
         served are the ones behind the panel the user was just looking at.
         """
         library, algorithm = self._algorithm_parameter.get_current_parts()
@@ -320,6 +325,12 @@ class ProcessingAPI:
         block: bool = False,
     ) -> int:
         self.set_reconstructor_if_provided(library=library, algorithm=algorithm)
+        reconstructor = self._algorithm_parameter.get_current_reconstructor()
+
+        if reconstructor is None:
+            selected_library, _ = self.current_selection()
+            raise RuntimeError(f'{selected_library} offers no reconstructor; is it installed?')
+
         input_product_item = self._product_api.get_item(product_index)
         output_product_name = _build_output_product_name(
             input_product_item.get_name(),
@@ -336,7 +347,6 @@ class ProcessingAPI:
             product_index=output_product_index,
             index_filter=index_filter,
         )
-        reconstructor = self._algorithm_parameter.get_current_reconstructor()
         options = self._options_for(reconstructor)
         background_task = ReconstructBackgroundTask(
             self._task_monitor,
@@ -345,6 +355,7 @@ class ProcessingAPI:
             output_product_item,
             output_product_file,
             options,
+            self._device_selection.environment,
         )
         snapshot = self._task_monitor.get_completed_runs()
         self._task_manager.put_background_task(background_task)
@@ -427,7 +438,7 @@ class ProcessingAPI:
         `file_type` names a training-data writer by its simple or display name; None
         writes the format `get_default_training_data_file_type` answers. The selected
         reconstructor plays no part beyond that default, so every format is on offer
-        whether or not its backend is installed.
+        whether or not its library is installed.
 
         Raises:
             LookupError: when `file_type` names no registered writer.
@@ -445,6 +456,71 @@ class ProcessingAPI:
         toc = time.perf_counter()
         logger.info(f'Export time {toc - tic:.4f} seconds.')
 
+    def _options_document(self, reconstructor: Reconstructor) -> str:
+        """The selected options for `reconstructor`, as the document a headless run reads."""
+        selectors = {
+            'library': self._library_parameter.get_plugin().simple_name,
+            'algorithm': reconstructor.name,
+        }
+        return dump_options_document(selectors, self._options_for(reconstructor))
+
+    def stage_reconstruct_inputs(self, directory: Path, *, product_index: int) -> None:
+        """Write what ``ptychodus-reconstruct -i directory`` reconstructs, as now selected.
+
+        The assembled patterns, the product, the selected options as
+        ``reconstruct_options.yaml``, and for a trainable reconstructor its model.
+
+        Raises:
+            ValueError: when no reconstructor is selected or the product has no dataset.
+        """
+        reconstructor = self._algorithm_parameter.get_current_reconstructor()
+
+        if reconstructor is None:
+            raise ValueError('No reconstructor is selected.')
+
+        dataset = self._product_api.get_item(product_index).get_dataset()
+
+        if dataset is None:
+            raise ValueError('The product has no diffraction dataset.')
+
+        dataset.export_assembled_patterns(StandardFileLayout.DIFFRACTION.path(directory))
+        self._product_api.save_product(
+            product_index, StandardFileLayout.PRODUCT.path(directory), file_type='HDF5'
+        )
+        StandardFileLayout.RECONSTRUCT_OPTIONS.path(directory).write_text(
+            self._options_document(reconstructor)
+        )
+
+        if isinstance(reconstructor, TrainableReconstructor):
+            model_file = directory / (
+                f'{StandardFileLayout.MODEL_BASENAME}{reconstructor.get_model_file_extensions()[0]}'
+            )
+            reconstructor.save_model(model_file)
+
+    def stage_train_inputs(self, directory: Path, *, product_index: int) -> None:
+        """Write what ``ptychodus-train -i directory`` trains on, as now selected.
+
+        The product's training data in the selected library's format, and the selected
+        options as ``train_options.yaml``.
+
+        Raises:
+            ValueError: when the selected reconstructor cannot train.
+        """
+        reconstructor = self._algorithm_parameter.get_current_reconstructor()
+
+        if not isinstance(reconstructor, TrainableReconstructor):
+            raise ValueError('The selected algorithm cannot train.')
+
+        file_type = self.get_default_training_data_file_type()
+        writer = self._training_data_file_writers.get_strategy_by_name(file_type)
+        extension = min(writer.get_file_extensions())
+        self.export_training_data(
+            directory / f'training_data{extension}', product_index=product_index
+        )
+        StandardFileLayout.TRAIN_OPTIONS.path(directory).write_text(
+            self._options_document(reconstructor)
+        )
+
     def train(
         self,
         input_directory: Path,
@@ -456,18 +532,19 @@ class ProcessingAPI:
         block: bool = False,
     ) -> None:
         self.set_reconstructor_if_provided(library=library, algorithm=algorithm)
-        trainer = self._algorithm_parameter.get_current_reconstructor()
+        reconstructor = self._algorithm_parameter.get_current_reconstructor()
 
-        if isinstance(trainer, TrainableReconstructor):
+        if isinstance(reconstructor, TrainableReconstructor):
             reconstruct_input = self.get_reconstruct_input(product_index=product_index)
-            options = self._options_for(trainer)
+            options = self._options_for(reconstructor)
             background_task = TrainBackgroundTask(
                 self._task_monitor,
-                trainer,
+                reconstructor,
                 reconstruct_input,
                 input_directory,
                 output_directory,
                 options,
+                self._device_selection.environment,
             )
             snapshot = self._task_monitor.get_completed_runs()
             self._task_manager.put_background_task(background_task)
@@ -490,44 +567,44 @@ class ProcessingAPI:
         }
 
     def get_default_training_data_file_type(self) -> str:
-        """Name the format to export in when none is chosen: the selected backend's own.
+        """Name the format to export in when none is chosen: the selected library's own.
 
-        A backend's format is the writer registered under the same simple name as the
-        backend's library; that shared name is the whole of the association. A backend
+        A library's format is the writer registered under the same simple name as the
+        library; that shared name is the whole of the association. A library
         without one, or a selection that resolves to none, falls back to CXI.
         """
         library, _ = self.current_selection()
         plugin = self._training_data_file_writers.find_plugin(library) if library else None
         return 'CXI' if plugin is None else plugin.simple_name
 
-    def get_model_file_filter(
+    def get_model_file_description(
         self, *, library: str | None = None, algorithm: str | None = None
     ) -> str:
         self.set_reconstructor_if_provided(library=library, algorithm=algorithm)
-        trainer = self._algorithm_parameter.get_current_reconstructor()
+        reconstructor = self._algorithm_parameter.get_current_reconstructor()
 
-        if isinstance(trainer, TrainableReconstructor):
-            return trainer.get_model_file_filter()
+        if isinstance(reconstructor, TrainableReconstructor):
+            return reconstructor.get_model_file_description()
         else:
             logger.warning('Algorithm is not trainable!')
 
         return ''
 
-    def get_model_file_extension(
+    def get_model_file_extensions(
         self, *, library: str | None = None, algorithm: str | None = None
-    ) -> str:
+    ) -> tuple[str, ...]:
         self.set_reconstructor_if_provided(library=library, algorithm=algorithm)
-        trainer = self._algorithm_parameter.get_current_reconstructor()
+        reconstructor = self._algorithm_parameter.get_current_reconstructor()
 
-        if isinstance(trainer, TrainableReconstructor):
-            return trainer.get_model_file_extension()
+        if isinstance(reconstructor, TrainableReconstructor):
+            return reconstructor.get_model_file_extensions()
         else:
             logger.warning('Algorithm is not trainable!')
 
-        return ''
+        return ()
 
     def available_libraries(self) -> Iterator[str]:
-        """Yield every reconstructor backend in play, as each is named."""
+        """Yield every reconstruction library in play, as each is named."""
         return self._library_parameter.choices()
 
     def available_algorithms(self, library: str | None = None) -> Iterator[str]:
@@ -535,7 +612,7 @@ class ProcessingAPI:
 
         Asking about a library does not select it. Enumerating what is on
         offer is exactly what a panel does at startup, and a listing that
-        selected as it went would walk the selection through every backend
+        selected as it went would walk the selection through every library
         and leave it on the last.
         """
         name = self._library_parameter.get_value() if library is None else library

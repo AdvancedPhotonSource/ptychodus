@@ -1,7 +1,7 @@
 """Unit tests for the NPZ archive PtychoPINN trains from.
 
 Nothing here imports ptycho_torch: the writer is pure numpy, so the format is tested
-on a bare install whether or not the backend is.
+on a bare install whether or not the library is.
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ class TestSavePtychopinnTrainingData:
         path = tmp_path / 'training.npz'
         save_ptychopinn_training_data(path, parameters)
 
-        expected = parameters.product.probes.get_array()[0]
+        expected = parameters.product.probes.get_mean_probe().get_array()
 
         with numpy.load(path) as npz_file:
             assert npz_file['probeGuess'].shape == (4, 8, 8)
@@ -163,7 +163,7 @@ class TestPtychoPINNTrainingDataFileWriter:
 
     def test_the_writer_is_registered_under_the_library_name(self) -> None:
         # The shared name is what makes this the format offered by default whenever
-        # PtychoPINN is the selected backend.
+        # PtychoPINN is the selected library.
         registry = PluginRegistry.load_plugins()
 
         assert registry.reconstructor_libraries.find_plugin('PtychoPINN')

@@ -76,7 +76,7 @@ class ObjectBuilder(ParameterGroup):
         if self._probe_supplier is None:
             return None
 
-        probe = self._probe_supplier().get_probe_no_opr()
+        probe = self._probe_supplier().get_mean_probe()
 
         if probe.get_array().size == 0:
             return None
@@ -106,7 +106,7 @@ class ObjectBuilder(ParameterGroup):
         pipeline. `PluginObjectBuilder`, the one builder that generates, pads what its
         generator returns with `_pad_object` and scales it with
         `_rescale_to_mean_transmission`, so the padding lands on the canvas the
-        generator just sized against the scan geometry.
+        generator just sized against the probe-positions geometry.
         """
         pass
 
@@ -145,10 +145,8 @@ class ObjectBuilder(ParameterGroup):
         A spacing equal to the object's own leaves it untouched, so rebuilding an
         already-sliced object does not resample it again.
 
-        Note the padding is applied earlier, in `_build_raw`, so the order here is
-        pad-then-layers rather than the layers-then-pad of the original
-        `_create_object`. The two do not commute, because a zero-amplitude border
-        changes the resampled result near the edges.
+        Note the padding is applied earlier, in `_build_raw`, so the object is
+        padded before it is layered.
         """
         if list(layer_spacing_m) == list(object_.layer_spacing_m):
             return object_
@@ -215,9 +213,9 @@ class ObjectBuilder(ParameterGroup):
 class FromMemoryObjectBuilder(ObjectBuilder):
     """An object that has already been conditioned.
 
-    Two things produce these. Reconstruction output, which `ProcessingTaskMonitor`
-    re-assigns to the output product item on every reconstructor iteration (see
-    `model/processing/monitor.py`), and products loaded from HDF5/NPZ. In both
+    Two things produce these. A reconstruction, which `ProcessingTaskMonitor`
+    re-assigns to its product item on every reconstructor iteration (see
+    `model/processing/monitor.py`), and products loaded from a product file. In both
     cases the layer structure and the canvas size are already what the
     reconstructor solved for. `generate_layers` would truncate a multislice result
     back to whatever the item's `layer_spacing_m` parameter happens to say, and
@@ -264,17 +262,17 @@ class FromMemoryObjectBuilder(ObjectBuilder):
         return builder
 
     def _build_raw(self, geometry_provider: ObjectGeometryProvider) -> Object:
-        object_geometry = geometry_provider.get_object_geometry()
-
+        # Consult the provider only for what the object lacks: a product loaded without
+        # its diffraction data carries its own sampling, and the provider cannot answer.
         try:
             pixel_geometry = self._object.get_pixel_geometry()
         except ValueError:
-            pixel_geometry = object_geometry.get_pixel_geometry()
+            pixel_geometry = geometry_provider.get_object_geometry().get_pixel_geometry()
 
         try:
             center = self._object.get_center()
         except ValueError:
-            center = object_geometry.get_center()
+            center = geometry_provider.get_object_geometry().get_center()
 
         return Object(
             self._object.get_array(),

@@ -5,7 +5,7 @@ sections. This is the whole of the difference: which branch feeds which section,
 what each key is called, which fields are not surfaced, and the handful that
 change shape on the way out.
 
-It lives here rather than beside the backend because a plugin never names an INI
+It lives here rather than beside the library because a plugin never names an INI
 key, and **it is transitional**: when the Qt panels retire and the nested
 declaration goes straight to the web UI, this file goes with them.
 
@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
-import math
 
 from ..declared import fields_of
 from .flatten import (
@@ -32,6 +31,7 @@ from .flatten import (
     StructuralAdapter,
 )
 from .parameter_store import OptionsSection
+from ptychodus.api.constants import PI
 
 __all__ = ['sections_for']
 
@@ -190,8 +190,8 @@ _OBJECT_OVERLAYS: Mapping[str, Overlay] = {
     'AbsMin': Overlay('Magnitude Min:', 'Minimum magnitude value', minimum=0.0),
     'AbsMax': Overlay('Magnitude Max:', 'Maximum magnitude value', minimum=0.0),
     'EnablePhase': Overlay('Limit Phase', 'Whether to apply phase limits'),
-    'PhaseMinDeg': Overlay('Phase Min [deg]:', 'Minimum phase value in degrees'),
-    'PhaseMaxDeg': Overlay('Phase Max [deg]:', 'Maximum phase value in degrees'),
+    'PhaseMinRad': Overlay('Phase Min [rad]:', 'Minimum phase value in radians'),
+    'PhaseMaxRad': Overlay('Phase Max [rad]:', 'Maximum phase value in radians'),
 }
 
 
@@ -235,15 +235,8 @@ def _object_policy(extras: set[str]) -> FlatteningPolicy:
             'hard_limits_magnitude_phase.abs_lim': OptionalRange(
                 'EnableAbs', 'AbsMin', 'AbsMax', fallback=(0.0, 1.0)
             ),
-            # pty-chi takes the phase limit in radians; ptychodus has always
-            # written it in degrees, so the keys carry degrees and the scale
-            # is what rebuilds the declared pair.
             'hard_limits_magnitude_phase.phase_lim': OptionalRange(
-                'EnablePhase',
-                'PhaseMinDeg',
-                'PhaseMaxDeg',
-                fallback=(-180.0, 180.0),
-                scale=math.pi / 180.0,
+                'EnablePhase', 'PhaseMinRad', 'PhaseMaxRad', fallback=(-PI, PI)
             ),
             **_stops(*_OBJECT_BRANCHES),
         },
@@ -567,6 +560,42 @@ def _opr_policy(extras: set[str]) -> FlatteningPolicy:
     )
 
 
+_DETECTOR_RESPONSE_OVERLAYS: Mapping[str, Overlay] = {
+    'optimizable': Overlay(
+        'Detector Response',
+        'Refine the detector gain and offset maps. The maps start from the flat field '
+        'and background carried with the patterns, or from identity without them.',
+    ),
+    'optimizer': Overlay('Optimizer:'),
+    'step_size': Overlay(
+        'Step Size:', 'Optimizer step size (learning rate).', minimum=_STRICTLY_POSITIVE
+    ),
+    'optimize_gain': Overlay(
+        'Optimize Gain',
+        'Refine the gain, normalizing its mean over valid pixels to one after each update.',
+    ),
+    'optimize_offset': Overlay('Optimize Offset', 'Refine the offset, in measured counts.'),
+    'gain_floor': Overlay(
+        'Gain Floor:',
+        'Positive floor applied to the refined gain before normalization.',
+        minimum=_STRICTLY_POSITIVE,
+    ),
+    'offset_nonnegative': Overlay(
+        'Nonnegative Offset', 'Constrain the refined offset to be nonnegative.'
+    ),
+}
+
+
+def _detector_response_policy() -> FlatteningPolicy:
+    return FlatteningPolicy(
+        hidden=frozenset(_plan_noise() | _optimizer_noise()),
+        prefixes={_PLAN: 'OptimizationPlan'},
+        renames={'optimizable': 'IsOptimizable'},
+        overlays=_DETECTOR_RESPONSE_OVERLAYS,
+        structural=_stops(),
+    )
+
+
 _RECONSTRUCTOR_OVERLAYS: Mapping[str, Overlay] = {
     'num_epochs': Overlay('Number of Epochs:', 'Number of epochs to run'),
     'batch_size': Overlay('Batch Size:', 'Number of data to process in each minibatch'),
@@ -603,6 +632,12 @@ _RECONSTRUCTOR_OVERLAYS: Mapping[str, Overlay] = {
         'periodically for a near-field product whose probe exceeds 80% of the object '
         'in both dimensions, and samples patches otherwise. FULL_OBJECT always shifts '
         'the whole slice and ignores Pad For Shift; PATCH always samples patches.',
+    ),
+    'forward_model_options.subpixel_shift_all_probe_modes': Overlay(
+        'Shift All Probe Modes',
+        'Apply the subpixel part of each probe position to every incoherent probe mode '
+        'rather than only the first. Enable for mixed-state reconstructions whose later '
+        'modes carry significant power. Full-object sampling ignores it.',
     ),
     # Typed optional upstream, but zero is its own default and its own
     # meaning -- no padding -- so ptychodus offers the count rather than a
@@ -754,12 +789,14 @@ def _reconstructor_policy(extras: set[str], *, ignores_batching: bool = False) -
             {
                 # Both halves of the clustering switch: ptychodus persists one
                 # count whose zero means off, which is a shape the declaration
-                # does not have, so the backend states it instead.
+                # does not have, so the library states it instead.
                 'compact_mode_update_clustering',
                 'compact_mode_update_clustering_stride',
                 'default_device',
                 'random_seed',
                 'displayed_loss_function',
+                # Its own section, beside the other optimizable branches.
+                'forward_model_options.detector_response_options',
             }
             | extras
         ),
@@ -770,6 +807,7 @@ def _reconstructor_policy(extras: set[str], *, ignores_batching: bool = False) -
             'forward_model_options.low_memory_mode': 'UseLowMemoryMode',
             'forward_model_options.pad_for_shift': 'PadForShift',
             'forward_model_options.shift_operator': 'ShiftOperator',
+            'forward_model_options.subpixel_shift_all_probe_modes': 'SubpixelShiftAllProbeModes',
         },
         structural={
             'default_dtype': _precision(),
@@ -814,7 +852,7 @@ _ALGORITHM_GROUPS: Mapping[str, str] = {
 }
 
 
-# Where the pty-chi options sit inside what the backend declares. The
+# Where the pty-chi options sit inside what the library declares. The
 # declaration wraps them so that the one knob ptychodus adds has somewhere to
 # live that is not inside a class pty-chi stamps its own name into.
 _TASK = 'task'
@@ -887,6 +925,12 @@ def sections_for(algorithm: str, options: Any) -> Sequence[OptionsSection]:
             'PtyChiOPR',
             root_path=f'{_TASK}.opr_mode_weight_options',
             policy=_opr_policy(_extras(task.opr_mode_weight_options, OPRModeWeightsOptions)),
+        ),
+        OptionsSection(
+            'PtyChiDetectorResponse',
+            root_path=f'{_TASK}.reconstructor_options.forward_model_options.'
+            'detector_response_options',
+            policy=_detector_response_policy(),
         ),
         *_algorithm_sections(algorithm, task),
     ]
