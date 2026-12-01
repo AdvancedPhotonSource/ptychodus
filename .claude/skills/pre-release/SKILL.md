@@ -101,7 +101,7 @@ For each non-private module in `src/ptychodus/api/`, subpackages included and `_
 
 - Module has a top-of-file docstring.
 - Every top-level `class` has a docstring on its first statement.
-- Every top-level `def` whose name does NOT start with `_` has a docstring on its first statement.
+- Every top-level `def` whose name does NOT start with `_` has a docstring on its first statement. An `@overload` signature is exempt; its implementation carries the docstring.
 
 Run this AST scan:
 
@@ -119,6 +119,8 @@ for p in sorted(root.rglob('*.py')):
     for node in tree.body:
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith('_'):
+                continue
+            if any(getattr(d, 'id', getattr(d, 'attr', None)) == 'overload' for d in getattr(node, 'decorator_list', [])):
                 continue
             if not (node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant) and isinstance(node.body[0].value.value, str)):
                 kind = type(node).__name__.replace('Def','').lower()
