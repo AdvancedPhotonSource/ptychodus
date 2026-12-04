@@ -410,7 +410,10 @@ class ProbeExtent:
     ``lambda * |z| * sigma_q``, which is what the hard-edged disk and rectangle
     generators take as their size; it leaves out the diffraction tails around the
     shadow, which carry second moment but are not part of the aperture. At zero defocus
-    there is no shadow, and the aperture width falls back to the waist.
+    there is no shadow, and the aperture width falls back to the waist. A **focal waist**
+    is the 1/e^2 intensity radius ``2 sigma_0`` of that transform-limited waist, the size
+    a Gaussian beam is specified by at its focus; it depends on the spread alone, so it
+    holds at any defocus.
 
     Two measures say how far from focus the object sits. The **depth of focus**
     ``lambda / NA**2`` depends on the spread alone, and the **Fresnel number** is the
@@ -426,15 +429,19 @@ class ProbeExtent:
     photon_wavelength_m: float
     defocus_distance_m: float
 
+    def _waist_sigma_m(self, spread_per_m: float) -> float:
+        """The transform-limited 1-sigma waist ``1 / (4 pi sigma_q)``."""
+        return 1.0 / (4.0 * PI * spread_per_m)
+
     def _beam_width_m(self, spread_per_m: float) -> float:
-        waist_m = 1.0 / (4.0 * PI * spread_per_m)
         return math.hypot(
-            waist_m, self.photon_wavelength_m * self.defocus_distance_m * spread_per_m
+            self._waist_sigma_m(spread_per_m),
+            self.photon_wavelength_m * self.defocus_distance_m * spread_per_m,
         )
 
     def _aperture_width_m(self, spread_per_m: float) -> float:
         if self.defocus_distance_m == 0.0:
-            return 1.0 / (4.0 * PI * spread_per_m)
+            return self._waist_sigma_m(spread_per_m)
 
         return self.photon_wavelength_m * abs(self.defocus_distance_m) * spread_per_m
 
@@ -468,6 +475,24 @@ class ProbeExtent:
             self._beam_width_m(self.spread_major_per_m),
             self._beam_width_m(self.spread_minor_per_m),
         )
+
+    @property
+    def focal_waist_x_m(self) -> float:
+        """The 1/e^2 intensity radius along x at the focus, ``2 sigma_0``, at any defocus.
+
+        Transform-limited: a partly coherent beam spreads wider in the far field than its
+        focal waist implies, so this underestimates that beam's waist.
+        """
+        major = 2.0 * self._waist_sigma_m(self.spread_major_per_m)
+        minor = 2.0 * self._waist_sigma_m(self.spread_minor_per_m)
+        return self._along_x_and_y(major, minor)[0]
+
+    @property
+    def focal_waist_y_m(self) -> float:
+        """The 1/e^2 intensity radius along y at the focus; see `focal_waist_x_m`."""
+        major = 2.0 * self._waist_sigma_m(self.spread_major_per_m)
+        minor = 2.0 * self._waist_sigma_m(self.spread_minor_per_m)
+        return self._along_x_and_y(major, minor)[1]
 
     @property
     def gaussian_fwhm_m(self) -> float:

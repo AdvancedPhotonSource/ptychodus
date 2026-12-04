@@ -58,6 +58,10 @@ class ProbeGenerator(ABC):
     unit, its bounds, the measured quantity it corresponds to -- but never where a value
     for it is found.
 
+    The defocus is the provider's, never an option: every generator produces its probe
+    at :attr:`~ptychodus.api.probe.ProbeGeometryProvider.defocus_distance_m`, in the frame
+    :func:`to_reconstruction_frame` describes for the provider's regime.
+
     What it returns is raw: a single incoherent mode, at whatever intensity the model
     produces. Expanding modes and normalizing the photon count are separate concerns
     from describing an illumination, and a generator that applied either would be
@@ -304,10 +308,13 @@ def generate_disk_probe(
     *,
     radius_m: float,
 ) -> Probe:
-    """Generate a binary circular aperture probe with the given radius."""
+    """Generate a binary circular aperture probe with the given radius.
+
+    The pupil is closed: a pixel whose center lies on the rim transmits.
+    """
     coords = geometry.get_transverse_coordinates()
     return Probe(
-        array=numpy.where(coords.position_r_m < radius_m, 1, 0) + 0j,
+        array=numpy.where(coords.position_r_m <= radius_m, 1, 0) + 0j,
         pixel_geometry=geometry.get_pixel_geometry(),
     )
 
@@ -318,11 +325,14 @@ def generate_rectangular_probe(
     width_m: float,
     height_m: float,
 ) -> Probe:
-    """Generate a binary rectangular aperture probe with the given physical dimensions."""
+    """Generate a binary rectangular aperture probe with the given physical dimensions.
+
+    The pupil is closed: a pixel whose center lies on an edge transmits.
+    """
     coords = geometry.get_transverse_coordinates()
     is_inside = numpy.logical_and(
-        numpy.fabs(coords.x_m) < 0.5 * width_m,
-        numpy.fabs(coords.y_m) < 0.5 * height_m,
+        numpy.fabs(coords.x_m) <= 0.5 * width_m,
+        numpy.fabs(coords.y_m) <= 0.5 * height_m,
     )
     return Probe(
         array=numpy.where(is_inside, 1, 0) + 0j,
@@ -577,7 +587,9 @@ def generate_fresnel_zone_plate_probe(
     The zone plate's axis, and so the focus, lies on pixel ``N // 2`` of the probe grid, the
     origin of the Fresnel transform. The transform returns exact point samples of the
     field, so :func:`remove_defocus_phase` maps it to the equivalent parallel-beam frame
-    exactly, even where the curvature would alias on the probe grid.
+    exactly, even where the curvature would alias on the probe grid. The pupil is closed:
+    a zone-plate sample on the outer rim transmits, and the central stop blocks only the
+    samples strictly inside its own rim.
     """
     focal_length_m = zone_plate.get_focal_length_m(photon_wavelength_m)
     propagation_distance_m = focal_length_m + defocus_distance_m
@@ -862,7 +874,8 @@ def generate_kb_mirror_probe(
 
     The separable rectangular pupil is built on the plane conjugate to *geometry*, so the
     aperture is a real optic dimension and the focus lands critically sampled on the probe
-    grid. Each axis gets the numerical aperture its mirror defines.
+    grid. Each axis gets the numerical aperture its mirror defines. The pupil is closed: a
+    sample on an edge of the projected aperture transmits.
 
     *astigmatism_m* separates the two axes' foci along z, placing the x focus half of it
     upstream of the reference plane and the y focus half of it downstream. A per-axis
@@ -1105,24 +1118,62 @@ def _hermite_gauss_norm(order: int, beam_waist_m: float) -> float:
     return math.exp(log_norm)
 
 
+def _gaussian_beam_axis(
+    beam_waist_m: float, *, photon_wavelength_m: float, defocus_distance_m: float
+) -> tuple[float, float, float]:
+    """The width, inverse curvature radius and Gouy angle of one axis of a Gaussian beam.
+
+    Sampled *defocus_distance_m* past a waist of 1/e^2 radius *beam_waist_m*: the width
+    ``w0 sqrt(1 + (z / z_R)**2)``, ``1 / R = z / (z**2 + z_R**2)`` and ``atan(z / z_R)``,
+    with the Rayleigh range ``z_R = pi w0**2 / lambda``. At the waist the curvature and the
+    angle vanish, and the wavelength is not read.
+    """
+    if defocus_distance_m == 0.0:
+        return beam_waist_m, 0.0, 0.0
+
+    rayleigh_range_m = PI * beam_waist_m**2 / photon_wavelength_m
+    beam_width_m = beam_waist_m * math.hypot(1.0, defocus_distance_m / rayleigh_range_m)
+    inverse_radius_per_m = defocus_distance_m / (defocus_distance_m**2 + rayleigh_range_m**2)
+    gouy_angle_rad = math.atan2(defocus_distance_m, rayleigh_range_m)
+    return beam_width_m, inverse_radius_per_m, gouy_angle_rad
+
+
 def generate_hermite_gauss_probe(
     geometry: ProbeGeometry,
     polynomial: Iterable[HermiteMode],
     *,
     beam_waist_x_m: float,
     beam_waist_y_m: float,
+    photon_wavelength_m: float,
+    defocus_distance_m: float = 0.0,
+    significant_amplitude_ratio: float = 1.0e-2,
 ) -> Probe:
-    """Generate a probe as a superposition of Hermite-Gauss modes.
+    """Generate a superposition of Hermite-Gauss modes sampled past their common waist.
 
-    Mode ``(m, n)`` is ``N_m N_n H_m(sqrt(2) x / w_x) H_n(sqrt(2) y / w_y)
+    At the waist, mode ``(m, n)`` is ``N_m N_n H_m(sqrt(2) x / w_x) H_n(sqrt(2) y / w_y)
     exp(-x**2 / w_x**2 - y**2 / w_y**2)``. The waist ``w`` along each axis is the radius
-    at which the intensity of mode ``(0, 0)`` falls to ``1 / e**2`` of its peak.
+    at which the intensity of mode ``(0, 0)`` falls to ``1 / e**2`` of its peak, so the
+    coefficients state each mode's complex amplitude at the focus.
 
     Each one-dimensional factor is normalized to unit power, ``N_m = (2 / pi)**(1/4) /
     sqrt(2**m m! w)``, so a mode's coefficient is its amplitude relative to the other
     modes rather than being inflated by the growth of ``H_m``. The Gaussian envelope
     gives every mode a finite extent, about ``sqrt(2 m + 1) w`` along its axis: the
     scale of the polynomial and the size of the probe are one width, not two.
+
+    Hermite-Gauss modes keep their shape in free space, so the field *defocus_distance_m*
+    past the waist is evaluated in closed form, each axis on its own Rayleigh range
+    ``z_R = pi w0**2 / lambda``: the width grows to ``w0 sqrt(1 + (z / z_R)**2)``, the
+    field takes the curvature ``exp(+i pi x**2 / (lambda R))`` with ``R = z + z_R**2 / z``,
+    and each mode the Gouy phase ``exp(-i (m + 1/2) atan(z / z_R))``. The signs are those
+    of :func:`apply_defocus_phase`, which this curvature approaches far from the waist,
+    and the normalization follows the width, so every mode keeps unit power. A focus too
+    small to sample on the probe grid is no obstacle, since nothing is propagated.
+
+    A warning is logged when the curvature aliases on the probe grid, judged as
+    :func:`apply_defocus_phase` judges it over the pixels whose amplitude is at least
+    *significant_amplitude_ratio* times the peak, at the steeper of the two axes'
+    curvatures.
 
     Raises:
         ValueError: if either waist is not positive.
@@ -1132,24 +1183,52 @@ def generate_hermite_gauss_probe(
             f'Hermite-Gauss waists must be positive (got {beam_waist_x_m}, {beam_waist_y_m}).'
         )
 
+    width_x_m, inverse_radius_x_per_m, gouy_x_rad = _gaussian_beam_axis(
+        beam_waist_x_m,
+        photon_wavelength_m=photon_wavelength_m,
+        defocus_distance_m=defocus_distance_m,
+    )
+    width_y_m, inverse_radius_y_per_m, gouy_y_rad = _gaussian_beam_axis(
+        beam_waist_y_m,
+        photon_wavelength_m=photon_wavelength_m,
+        defocus_distance_m=defocus_distance_m,
+    )
+
     coords = geometry.get_transverse_coordinates()
-    u = math.sqrt(2.0) * coords.x_m / beam_waist_x_m
-    v = math.sqrt(2.0) * coords.y_m / beam_waist_y_m
+    u = math.sqrt(2.0) * coords.x_m / width_x_m
+    v = math.sqrt(2.0) * coords.y_m / width_y_m
     array = numpy.zeros_like(u, dtype=complex)
 
     for mode in polynomial:
-        norm = _hermite_gauss_norm(mode.order_x, beam_waist_x_m) * _hermite_gauss_norm(
-            mode.order_y, beam_waist_y_m
+        norm = _hermite_gauss_norm(mode.order_x, width_x_m) * _hermite_gauss_norm(
+            mode.order_y, width_y_m
         )
-        array += norm * mode(u, v)
+        gouy_rad = (mode.order_x + 0.5) * gouy_x_rad + (mode.order_y + 0.5) * gouy_y_rad
+        array += norm * numpy.exp(-1j * gouy_rad) * mode(u, v)
 
     # exp(-x**2 / w**2) is exp(-u**2 / 2) in the scaled coordinate.
     array *= numpy.exp(-0.5 * (u * u + v * v))
+    pixel_geometry = geometry.get_pixel_geometry()
 
-    return Probe(
-        array=array,
-        pixel_geometry=geometry.get_pixel_geometry(),
-    )
+    if defocus_distance_m != 0.0:
+        curvature_rad = (PI / photon_wavelength_m) * (
+            numpy.square(coords.x_m) * inverse_radius_x_per_m
+            + numpy.square(coords.y_m) * inverse_radius_y_per_m
+        )
+        # A Gaussian beam is exact at any Fresnel number, so only the aliasing check
+        # applies; a zero minimum Fresnel number switches the other one off.
+        _warn_about_defocus_sampling(
+            numpy.abs(array),
+            coords,
+            pixel_geometry,
+            wavelength_defocus_m2=photon_wavelength_m
+            / max(abs(inverse_radius_x_per_m), abs(inverse_radius_y_per_m)),
+            significant_amplitude_ratio=significant_amplitude_ratio,
+            min_fresnel_number=0.0,
+        )
+        array *= numpy.exp(1j * curvature_rad)
+
+    return Probe(array=array, pixel_geometry=pixel_geometry)
 
 
 def _random_phase_shift_axis(rng: numpy.random.Generator, size: int) -> ComplexArrayType:

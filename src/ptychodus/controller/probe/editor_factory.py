@@ -11,9 +11,10 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from ptychodus.api.constants import LengthUnit
 from ptychodus.api.probe import OPRWeightPolicy
 from ptychodus.model.observer import Observable, Observer
-from ptychodus.model.parameters import BooleanParameter, StringParameter
+from ptychodus.model.parameters import BooleanParameter, RealParameter, StringParameter
 
 from ...model.product.probe import (
     INCOHERENT_MODE_STRATEGY_NAMES,
@@ -144,6 +145,12 @@ class IncoherentModeStrategyViewController(ParameterViewController, Observer):
             ),
         ]
 
+        gaussian_schell_tool_tip = (
+            'Measured at the sample, where the modes are built from the primary mode. The '
+            'mode weights depend only on the ratio of coherence to beam size, which '
+            'propagation preserves.'
+        )
+
         self._pages: dict[str, QWidget] = {
             'MomentPolynomial': self._build_page(
                 [
@@ -161,23 +168,31 @@ class IncoherentModeStrategyViewController(ParameterViewController, Observer):
             'GaussianSchell': self._build_page(
                 [
                     (
-                        'Beam Width:',
-                        LengthParameterViewController(probe_builder.gaussian_schell_beam_width_m),
-                    ),
-                    (
-                        'Beam Height:',
-                        LengthParameterViewController(probe_builder.gaussian_schell_beam_height_m),
-                    ),
-                    (
-                        'Coherence Width:',
+                        'Beam Width (at Sample):',
                         LengthParameterViewController(
-                            probe_builder.gaussian_schell_coherence_width_m
+                            probe_builder.gaussian_schell_beam_width_m,
+                            tool_tip=gaussian_schell_tool_tip,
                         ),
                     ),
                     (
-                        'Coherence Height:',
+                        'Beam Height (at Sample):',
                         LengthParameterViewController(
-                            probe_builder.gaussian_schell_coherence_height_m
+                            probe_builder.gaussian_schell_beam_height_m,
+                            tool_tip=gaussian_schell_tool_tip,
+                        ),
+                    ),
+                    (
+                        'Coherence Width (at Sample):',
+                        LengthParameterViewController(
+                            probe_builder.gaussian_schell_coherence_width_m,
+                            tool_tip=gaussian_schell_tool_tip,
+                        ),
+                    ),
+                    (
+                        'Coherence Height (at Sample):',
+                        LengthParameterViewController(
+                            probe_builder.gaussian_schell_coherence_height_m,
+                            tool_tip=gaussian_schell_tool_tip,
                         ),
                     ),
                 ]
@@ -239,8 +254,9 @@ class EstimateSizeViewController(ParameterViewController):
         self._item = item
         self._widget = QPushButton('Estimate from Diffraction')
         self._widget.setToolTip(
-            'Set the size from the second moments of the mean diffraction pattern, at the '
-            'defocus distance above. Needs far-field data.'
+            'Set the size from the second moments of the mean diffraction pattern. A size '
+            'at the sample is taken at the defocus distance above; a waist at the focus '
+            'does not depend on it. Needs far-field data.'
         )
         self._widget.setEnabled(item.can_estimate_size_from_diffraction())
         self._widget.clicked.connect(self._estimate)
@@ -253,9 +269,19 @@ class EstimateSizeViewController(ParameterViewController):
 
 
 class DeclaredParametersViewController(ParameterViewController):
-    """The rows a generator declares, in a group offering whichever presets fit it."""
+    """The rows a generator declares, in a group offering whichever presets fit it.
 
-    def __init__(self, title: str, item: ProbeRepositoryItem, builder: PluginProbeBuilder) -> None:
+    Every generator produces its probe at the product's defocus, which no declaration
+    carries, so a row for it follows the declared ones.
+    """
+
+    def __init__(
+        self,
+        title: str,
+        item: ProbeRepositoryItem,
+        builder: PluginProbeBuilder,
+        focus_object_distance_m: RealParameter,
+    ) -> None:
         super().__init__()
         self._view_controllers: list[ParameterViewController] = []
         layout = QFormLayout()
@@ -277,6 +303,19 @@ class DeclaredParametersViewController(ParameterViewController):
                 # A check box carries its own text, so its row needs no label beside it.
                 row_label = '' if isinstance(parameter, BooleanParameter) else description.label
                 layout.addRow(row_label, view_controller.get_widget())
+
+        defocus_view_controller = LengthParameterViewController(
+            focus_object_distance_m,
+            is_negated=True,
+            default_unit=LengthUnit.MICROMETER,
+            tool_tip=(
+                'How far past the focus the object sits; positive downstream, where the '
+                "beam diverges. The product's defocus, the same value as the Defocus "
+                'Distance in the product editor.'
+            ),
+        )
+        self._view_controllers.append(defocus_view_controller)
+        layout.addRow('Defocus Distance:', defocus_view_controller.get_widget())
 
         if builder.estimates_size:
             estimate_view_controller = EstimateSizeViewController(item)
@@ -312,6 +351,7 @@ class ProbeEditorViewControllerFactory:
     def _append_primary_mode(
         self,
         item: ProbeRepositoryItem,
+        focus_object_distance_m: RealParameter,
         dialog_builder: ParameterViewBuilder,
     ) -> bool:
         """Add the rows the item's generator declares, returning whether it has any.
@@ -324,7 +364,9 @@ class ProbeEditorViewControllerFactory:
 
         if isinstance(probe_builder, PluginProbeBuilder):
             dialog_builder.add_view_controller_to_top(
-                DeclaredParametersViewController('Primary Mode', item, probe_builder)
+                DeclaredParametersViewController(
+                    'Primary Mode', item, probe_builder, focus_object_distance_m
+                )
             )
             return True
 
@@ -383,7 +425,11 @@ class ProbeEditorViewControllerFactory:
         )
 
     def create_editor_dialog(
-        self, item_name: str, item: ProbeRepositoryItem, parent: QWidget
+        self,
+        item_name: str,
+        item: ProbeRepositoryItem,
+        focus_object_distance_m: RealParameter,
+        parent: QWidget,
     ) -> QDialog:
         probe_builder = item.get_builder()
         builder_name = probe_builder.get_name()
@@ -397,7 +443,7 @@ class ProbeEditorViewControllerFactory:
         # from file -- whose mode parameters are deliberately inert until it is made
         # editable, so offering controls that would silently do nothing is worse than
         # offering the button that makes them apply.
-        has_primary_mode = self._append_primary_mode(item, dialog_builder)
+        has_primary_mode = self._append_primary_mode(item, focus_object_distance_m, dialog_builder)
         is_editable_result = (
             isinstance(probe_builder, FromMemoryProbeBuilder) and probe_builder.is_editable
         )
@@ -412,7 +458,9 @@ class ProbeEditorViewControllerFactory:
             dialog_builder.add_view_controller_to_bottom(
                 MakeEditableViewController(
                     item.make_editable,
-                    lambda: self.create_editor_dialog(item_name, item, parent).open(),
+                    lambda: self.create_editor_dialog(
+                        item_name, item, focus_object_distance_m, parent
+                    ).open(),
                     'Let this result take on more incoherent or coherent modes. The '
                     'counts start at the modes it has, so nothing changes until they are '
                     'raised.',

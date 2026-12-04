@@ -204,11 +204,16 @@ def _probe_geometry(height_px: int = 16, width_px: int = 16) -> ProbeGeometry:
 _HG_GEOMETRY = ProbeGeometry(width_px=257, height_px=257, pixel_width_m=20e-9, pixel_height_m=20e-9)
 _HG_WAIST_X_M = 25 * 20e-9
 _HG_WAIST_Y_M = 15 * 20e-9
+_HG_WAVELENGTH_M = 1.0e-10
 
 
 def _hermite_gauss(modes: list[HermiteMode]) -> numpy.ndarray:
     return generate_hermite_gauss_probe(
-        _HG_GEOMETRY, modes, beam_waist_x_m=_HG_WAIST_X_M, beam_waist_y_m=_HG_WAIST_Y_M
+        _HG_GEOMETRY,
+        modes,
+        beam_waist_x_m=_HG_WAIST_X_M,
+        beam_waist_y_m=_HG_WAIST_Y_M,
+        photon_wavelength_m=_HG_WAVELENGTH_M,
     ).get_array()[0]
 
 
@@ -220,14 +225,22 @@ class TestGenerateHermiteGaussProbe:
     def test_returns_probe_with_input_pixel_geometry(self) -> None:
         geometry = _probe_geometry()
         result = generate_hermite_gauss_probe(
-            geometry, [HermiteMode(1.0, 0, 0)], beam_waist_x_m=1e-7, beam_waist_y_m=1e-7
+            geometry,
+            [HermiteMode(1.0, 0, 0)],
+            beam_waist_x_m=1e-7,
+            beam_waist_y_m=1e-7,
+            photon_wavelength_m=_HG_WAVELENGTH_M,
         )
         assert result.get_pixel_geometry() == geometry.get_pixel_geometry()
 
     def test_returns_probe_with_geometry_shape(self) -> None:
         geometry = _probe_geometry(height_px=12, width_px=20)
         result = generate_hermite_gauss_probe(
-            geometry, [HermiteMode(1.0, 1, 2)], beam_waist_x_m=1e-7, beam_waist_y_m=1e-7
+            geometry,
+            [HermiteMode(1.0, 1, 2)],
+            beam_waist_x_m=1e-7,
+            beam_waist_y_m=1e-7,
+            photon_wavelength_m=_HG_WAVELENGTH_M,
         )
         array = result.get_array()
         # Probe packs incoherent modes in a leading dim: (num_modes, height, width).
@@ -237,7 +250,11 @@ class TestGenerateHermiteGaussProbe:
     def test_empty_modes_returns_zero_probe(self) -> None:
         geometry = _probe_geometry()
         result = generate_hermite_gauss_probe(
-            geometry, [], beam_waist_x_m=1e-7, beam_waist_y_m=1e-7
+            geometry,
+            [],
+            beam_waist_x_m=1e-7,
+            beam_waist_y_m=1e-7,
+            photon_wavelength_m=_HG_WAVELENGTH_M,
         )
         array = result.get_array()
         assert array.shape[-2:] == (geometry.height_px, geometry.width_px)
@@ -298,7 +315,134 @@ class TestGenerateHermiteGaussProbe:
                 [HermiteMode(1.0, 0, 0)],
                 beam_waist_x_m=waist_x_m,
                 beam_waist_y_m=waist_y_m,
+                photon_wavelength_m=_HG_WAVELENGTH_M,
             )
+
+
+_HG_MIXED_MODES = [
+    HermiteMode(1.0, 0, 0),
+    HermiteMode(0.5j, 1, 0),
+    HermiteMode(-0.3 + 0.2j, 0, 2),
+    HermiteMode(0.4, 1, 1),
+]
+
+
+def _hermite_gauss_at(modes: list[HermiteMode], defocus_distance_m: float) -> numpy.ndarray:
+    return generate_hermite_gauss_probe(
+        _HG_GEOMETRY,
+        modes,
+        beam_waist_x_m=_HG_WAIST_X_M,
+        beam_waist_y_m=_HG_WAIST_Y_M,
+        photon_wavelength_m=_HG_WAVELENGTH_M,
+        defocus_distance_m=defocus_distance_m,
+    ).get_array()[0]
+
+
+def _rayleigh_range_m(beam_waist_m: float) -> float:
+    return PI * beam_waist_m**2 / _HG_WAVELENGTH_M
+
+
+class TestHermiteGaussPastTheWaist:
+    """The closed form a Hermite-Gauss superposition takes a defocus past its waist."""
+
+    # About one Rayleigh range of the narrower axis, either side of the focus.
+    @pytest.mark.parametrize('defocus_distance_m', [3.0e-3, -3.0e-3])
+    def test_it_is_the_waist_field_propagated(self, defocus_distance_m: float) -> None:
+        """Pins the curvature and the Gouy phase, signs included, on an astigmatic beam."""
+        waist = Probe(
+            array=_hermite_gauss_at(_HG_MIXED_MODES, 0.0),
+            pixel_geometry=_HG_GEOMETRY.get_pixel_geometry(),
+        )
+        propagated = propagate_probe(
+            waist,
+            photon_wavelength_m=_HG_WAVELENGTH_M,
+            propagation_distance_m=defocus_distance_m,
+        ).get_array()[0]
+
+        analytic = _hermite_gauss_at(_HG_MIXED_MODES, defocus_distance_m)
+
+        # The angular spectrum carries a piston the closed form leaves out.
+        overlap = numpy.vdot(analytic, propagated)
+        propagated *= numpy.conj(overlap) / abs(overlap)
+        # The paraxial error is about k theta**4 z / 8, some 1e-9 rad at these waists, and
+        # the beam stays well inside the periodic grid; 1e-6 of the peak bounds both.
+        numpy.testing.assert_allclose(
+            analytic, propagated, rtol=0.0, atol=1e-6 * numpy.abs(analytic).max()
+        )
+
+    def test_the_fundamental_width_follows_the_rayleigh_range(self) -> None:
+        defocus_distance_m = 3.0e-3
+        intensity = numpy.abs(_hermite_gauss_at([HermiteMode(1.0, 0, 0)], defocus_distance_m)) ** 2
+        moments = compute_intensity_moments(intensity)
+
+        for variance_px2, waist_m in (
+            (moments.covariance_xx_px2, _HG_WAIST_X_M),
+            (moments.covariance_yy_px2, _HG_WAIST_Y_M),
+        ):
+            width_m = waist_m * math.hypot(1.0, defocus_distance_m / _rayleigh_range_m(waist_m))
+            # The 1/e**2 radius is twice the intensity's standard deviation.
+            assert 2.0 * math.sqrt(float(variance_px2)) * 20e-9 == pytest.approx(width_m, rel=1e-4)
+
+    def test_every_mode_keeps_its_power(self) -> None:
+        at_waist = _power(_hermite_gauss_at(_HG_MIXED_MODES, 0.0))
+
+        assert _power(_hermite_gauss_at(_HG_MIXED_MODES, 3.0e-3)) == pytest.approx(
+            at_waist, rel=1e-6
+        )
+
+    def test_a_curvature_the_grid_cannot_sample_warns(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A focus of half a pixel spreads faster than the probe pixels can follow."""
+        waist_m = 10e-9
+        geometry = ProbeGeometry(
+            width_px=64, height_px=64, pixel_width_m=20e-9, pixel_height_m=20e-9
+        )
+
+        with caplog.at_level('WARNING', logger='ptychodus.api.simulate.probe'):
+            generate_hermite_gauss_probe(
+                geometry,
+                [HermiteMode(1.0, 0, 0)],
+                beam_waist_x_m=waist_m,
+                beam_waist_y_m=waist_m,
+                photon_wavelength_m=_HG_WAVELENGTH_M,
+                defocus_distance_m=10.0 * PI * waist_m**2 / _HG_WAVELENGTH_M,
+            )
+
+        assert 'Defocus phase is aliased' in caplog.text
+        # A Gaussian beam is exact at any Fresnel number, so that check does not run.
+        assert 'Fresnel number' not in caplog.text
+
+
+# Exactly representable, so a pixel center lands exactly on an edge a whole number of
+# pixels out, and the closed pupil, not the rounding, decides it.
+_PUPIL_PIXEL_M = 2.0**-27
+_PUPIL_GEOMETRY = ProbeGeometry(
+    width_px=17, height_px=17, pixel_width_m=_PUPIL_PIXEL_M, pixel_height_m=_PUPIL_PIXEL_M
+)
+_PUPIL_CENTER_PX = 8
+
+
+class TestClosedPupils:
+    """A pixel whose center lies on a pupil's edge transmits."""
+
+    def test_a_disk_transmits_the_pixels_on_its_rim(self) -> None:
+        array = generate_disk_probe(_PUPIL_GEOMETRY, radius_m=5 * _PUPIL_PIXEL_M).get_array()[0]
+
+        # On the axes, and at the Pythagorean (3, 4) and (4, 3) offsets.
+        for dx, dy in ((5, 0), (0, -5), (3, 4), (-4, 3)):
+            assert array[_PUPIL_CENTER_PX + dy, _PUPIL_CENTER_PX + dx] == 1
+        # One pixel further out is outside.
+        assert array[_PUPIL_CENTER_PX, _PUPIL_CENTER_PX + 6] == 0
+
+    def test_a_rectangle_transmits_the_pixels_on_its_edges(self) -> None:
+        array = generate_rectangular_probe(
+            _PUPIL_GEOMETRY, width_m=8 * _PUPIL_PIXEL_M, height_m=4 * _PUPIL_PIXEL_M
+        ).get_array()[0]
+        inside_y, inside_x = numpy.nonzero(array)
+
+        assert set((inside_x - _PUPIL_CENTER_PX).tolist()) == set(range(-4, 5))
+        assert set((inside_y - _PUPIL_CENTER_PX).tolist()) == set(range(-2, 3))
 
 
 # ---------------------------------------------------------------------------
@@ -2622,7 +2766,11 @@ _SYMMETRIC_GENERATORS: dict[str, Any] = {
     ),
     'zernike': lambda g: generate_zernike_probe(g, [ZernikeMode(1.0, 0, 0)], radius_m=4.0e-8),
     'hermite_gauss': lambda g: generate_hermite_gauss_probe(
-        g, [HermiteMode(1.0, 0, 0)], beam_waist_x_m=3.0e-8, beam_waist_y_m=3.0e-8
+        g,
+        [HermiteMode(1.0, 0, 0)],
+        beam_waist_x_m=3.0e-8,
+        beam_waist_y_m=3.0e-8,
+        photon_wavelength_m=_HG_WAVELENGTH_M,
     ),
 }
 

@@ -12,48 +12,14 @@ from pydantic import BaseModel, Field
 from ptychodus.api.probe import Probe, ProbeGeometryProvider
 from ptychodus.api.simulate.probe import (
     ProbeGenerator,
-    apply_defocus_phase,
     generate_disk_probe,
     generate_rectangular_probe,
     generate_super_gaussian_probe,
-    propagate_probe,
 )
 from ptychodus.api.options import expect_options
 
 from ._options import propagation_distance_field
-
-
-def _shape_parametric_field(
-    probe: Probe,
-    geometry_provider: ProbeGeometryProvider,
-    *,
-    propagation_distance_m: float,
-) -> Probe:
-    """Curve a flat-phased amplitude to the product's defocus, then carry it to another plane.
-
-    In far field the defocus is the curvature of the beam the amplitude models. In near
-    field the amplitude is left flat-phased, which is the Fresnel-scaled equivalent
-    parallel-beam frame the magnification already places the probe in. The propagation
-    moves the plane afterwards. A zero propagation distance skips the propagator, whose
-    FFT round trip would otherwise perturb the field at round-off level.
-    """
-    photon_wavelength_m = geometry_provider.photon_wavelength_m
-
-    if geometry_provider.far_field:
-        probe = apply_defocus_phase(
-            probe,
-            photon_wavelength_m=photon_wavelength_m,
-            defocus_distance_m=geometry_provider.defocus_distance_m,
-        )
-
-    if propagation_distance_m != 0.0:
-        probe = propagate_probe(
-            probe,
-            photon_wavelength_m=photon_wavelength_m,
-            propagation_distance_m=propagation_distance_m,
-        )
-
-    return probe
+from ._shaping import shape_parametric_field
 
 
 class DiskOptions(BaseModel):
@@ -74,7 +40,7 @@ class DiskProbeGenerator(ProbeGenerator):
         probe = generate_disk_probe(
             geometry_provider.get_probe_geometry(), radius_m=disk.diameter_m / 2.0
         )
-        return _shape_parametric_field(
+        return shape_parametric_field(
             probe,
             geometry_provider,
             propagation_distance_m=disk.propagation_distance_m,
@@ -104,7 +70,7 @@ class RectangularProbeGenerator(ProbeGenerator):
             width_m=rectangle.width_m,
             height_m=rectangle.height_m,
         )
-        return _shape_parametric_field(
+        return shape_parametric_field(
             probe,
             geometry_provider,
             propagation_distance_m=rectangle.propagation_distance_m,
@@ -143,7 +109,7 @@ class SuperGaussianProbeGenerator(ProbeGenerator):
             fwhm_m=profile.full_width_at_half_maximum_m,
             order_parameter=profile.order_parameter,
         )
-        return _shape_parametric_field(
+        return shape_parametric_field(
             probe,
             geometry_provider,
             propagation_distance_m=profile.propagation_distance_m,

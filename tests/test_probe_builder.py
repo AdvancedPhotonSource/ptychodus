@@ -1177,6 +1177,8 @@ def _make_estimating_builder(name: str) -> PluginProbeBuilder:
             builder = _make_builder('rectangular', _make_settings())
         case 'super_gaussian':
             builder = _make_builder('super_gaussian', _make_settings())
+        case 'hermite_gauss':
+            builder = _make_builder('hermite_gauss', _make_settings())
         case _:
             raise ValueError(name)
 
@@ -1227,6 +1229,27 @@ class TestSizeEstimateFromDiffraction:
         # Deterministic, and 0.34 % from the Gaussian beam's FWHM.
         assert builder.parameters()['full_width_at_half_maximum_m'].get_value() == pytest.approx(
             2.0 * math.sqrt(2.0 * math.log(2.0)) * sigma_m, rel=1e-2
+        )
+
+    def test_a_hermite_gauss_beam_takes_its_focal_waists(self) -> None:
+        qx, qy = _frequency_grid()
+        sigma_qx = 4.0 * _DQ
+        sigma_qy = 3.0 * _DQ
+        mean_pattern = 100.0 * numpy.exp(
+            -(qx**2) / (2.0 * sigma_qx**2) - qy**2 / (2.0 * sigma_qy**2)
+        )
+        builder = _make_estimating_builder('hermite_gauss')
+
+        assert builder.estimates_size
+        assert builder.estimate_size_from_diffraction(_defocused_provider_with(mean_pattern))
+
+        # The focal waist, 1 / (2 pi sigma_q), whatever the defocus. Deterministic, and 0.23 %
+        # and 0.63 % short at a far field four and three frequency pixels wide.
+        assert builder.parameters()['beam_waist_x_m'].get_value() == pytest.approx(
+            1.0 / (2.0 * PI * sigma_qx), rel=1e-2
+        )
+        assert builder.parameters()['beam_waist_y_m'].get_value() == pytest.approx(
+            1.0 / (2.0 * PI * sigma_qy), rel=1e-2
         )
 
     @pytest.mark.parametrize('name', _PARAMETRIC_BUILDER_NAMES)
