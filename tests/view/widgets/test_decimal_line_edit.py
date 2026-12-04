@@ -40,3 +40,18 @@ def test_the_shown_text_reads_back_as_the_value(line_edit: DecimalLineEdit) -> N
     child.editingFinished.emit()
 
     assert line_edit.get_value() == Decimal('-2.5E+20')
+
+
+def test_unparseable_text_keeps_the_value(line_edit: DecimalLineEdit) -> None:
+    """A comma-decimal locale's validator accepts "1,5", which Decimal does not."""
+    line_edit.set_value(Decimal('2'))
+    emissions: list[Decimal] = []
+    line_edit.value_changed.connect(emissions.append)
+    child = line_edit.findChild(QLineEdit)
+    assert child is not None
+    child.setText('1,5')
+    child.editingFinished.emit()
+
+    assert line_edit.get_value() == Decimal('2')
+    assert _text(line_edit) == '2'
+    assert emissions == []

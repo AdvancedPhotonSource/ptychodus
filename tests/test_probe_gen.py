@@ -1,6 +1,7 @@
 """Unit tests for probe generation functions in ptychodus.api.simulate.probe."""
 
 from typing import Any
+import functools
 import math
 
 import numpy
@@ -28,7 +29,9 @@ from ptychodus.api.simulate.probe import (
     ProbeDerivativeStrategy,
     ProbeModeDecayType,
     ProbeMomentPolynomialStrategy,
+    _annulus_coverage,
     _gram_schmidt,
+    _interval_coverage,
     GaussianSchellStrategy,
     IncoherentModeStrategy,
     KirkpatrickBaezMirror,
@@ -414,35 +417,137 @@ class TestHermiteGaussPastTheWaist:
         assert 'Fresnel number' not in caplog.text
 
 
-# Exactly representable, so a pixel center lands exactly on an edge a whole number of
-# pixels out, and the closed pupil, not the rounding, decides it.
-_PUPIL_PIXEL_M = 2.0**-27
-_PUPIL_GEOMETRY = ProbeGeometry(
-    width_px=17, height_px=17, pixel_width_m=_PUPIL_PIXEL_M, pixel_height_m=_PUPIL_PIXEL_M
-)
-_PUPIL_CENTER_PX = 8
+_PUPIL_SIZE_PX = 129
+_PUPIL_CENTER_PX = _PUPIL_SIZE_PX // 2
+_DECIMAL_PIXEL_M = 1e-8
+_BINARY_PIXEL_M = 2.0**-27
 
 
-class TestClosedPupils:
-    """A pixel whose center lies on a pupil's edge transmits."""
+def _pupil_geometry(pixel_m: float) -> ProbeGeometry:
+    """Odd, so a flip is about the center pixel."""
+    return ProbeGeometry(
+        width_px=_PUPIL_SIZE_PX,
+        height_px=_PUPIL_SIZE_PX,
+        pixel_width_m=pixel_m,
+        pixel_height_m=pixel_m,
+    )
 
-    def test_a_disk_transmits_the_pixels_on_its_rim(self) -> None:
-        array = generate_disk_probe(_PUPIL_GEOMETRY, radius_m=5 * _PUPIL_PIXEL_M).get_array()[0]
 
-        # On the axes, and at the Pythagorean (3, 4) and (4, 3) offsets.
-        for dx, dy in ((5, 0), (0, -5), (3, 4), (-4, 3)):
-            assert array[_PUPIL_CENTER_PX + dy, _PUPIL_CENTER_PX + dx] == 1
-        # One pixel further out is outside.
-        assert array[_PUPIL_CENTER_PX, _PUPIL_CENTER_PX + 6] == 0
+def _disk(pixel_m: float, radius_m: float, num_subsamples_per_axis: int = 4) -> numpy.ndarray:
+    return generate_disk_probe(
+        _pupil_geometry(pixel_m),
+        radius_m=radius_m,
+        num_subsamples_per_axis=num_subsamples_per_axis,
+    ).get_array()[0]
 
-    def test_a_rectangle_transmits_the_pixels_on_its_edges(self) -> None:
-        array = generate_rectangular_probe(
-            _PUPIL_GEOMETRY, width_m=8 * _PUPIL_PIXEL_M, height_m=4 * _PUPIL_PIXEL_M
-        ).get_array()[0]
-        inside_y, inside_x = numpy.nonzero(array)
 
-        assert set((inside_x - _PUPIL_CENTER_PX).tolist()) == set(range(-4, 5))
-        assert set((inside_y - _PUPIL_CENTER_PX).tolist()) == set(range(-2, 3))
+def _high_frequency_fraction(array: numpy.ndarray) -> float:
+    """The fraction of the power spectrum beyond half the Nyquist frequency on either axis."""
+    power = numpy.abs(numpy.fft.fft2(array)) ** 2
+    frequency = numpy.abs(numpy.fft.fftfreq(array.shape[-1]))
+    is_high = numpy.maximum(frequency[:, numpy.newaxis], frequency[numpy.newaxis, :]) > 0.25
+    return float(power[is_high].sum() / power.sum())
+
+
+class TestAntialiasedPupils:
+    """Hard-edged pupils are box filtered, so an edge pixel transmits its open fraction."""
+
+    @pytest.mark.parametrize(
+        ('position_px', 'expected'), [(0.0, 1.0), (4.0, 0.5), (3.75, 0.75), (4.5, 0.0), (6.0, 0.0)]
+    )
+    def test_an_interval_covers_each_pixel_by_its_overlap(
+        self, position_px: float, expected: float
+    ) -> None:
+        coverage = _interval_coverage(
+            numpy.array([position_px, -position_px]), half_width_m=4.0, pixel_size_m=1.0
+        )
+
+        numpy.testing.assert_allclose(coverage, expected)
+
+    def test_a_disk_transmits_its_area(self) -> None:
+        radius_m = 50 * _BINARY_PIXEL_M
+
+        area_m2 = _disk(_BINARY_PIXEL_M, radius_m).real.sum() * _BINARY_PIXEL_M**2
+
+        # Measured 9.8e-5 at four subsamples per axis, against 1.1e-3 point sampled.
+        assert area_m2 == pytest.approx(PI * radius_m**2, rel=2e-4)
+
+    def test_a_rim_pixel_on_the_axis_is_half_open(self) -> None:
+        """Its cell centers sit at odd eighths of a pixel, none on a whole-pixel circle."""
+        array = _disk(_BINARY_PIXEL_M, 50 * _BINARY_PIXEL_M)
+
+        assert array[_PUPIL_CENTER_PX, _PUPIL_CENTER_PX + 50] == 0.5
+        assert array[_PUPIL_CENTER_PX - 50, _PUPIL_CENTER_PX] == 0.5
+
+    def test_a_disk_is_symmetric_about_its_center_pixel(self) -> None:
+        array = _disk(_DECIMAL_PIXEL_M, 4.37e-7)
+
+        numpy.testing.assert_array_equal(array, array[::-1, :])
+        numpy.testing.assert_array_equal(array, array[:, ::-1])
+        numpy.testing.assert_array_equal(array, array.T)
+
+    def test_an_annulus_is_the_outer_disk_less_the_inner(self) -> None:
+        geometry = _pupil_geometry(_DECIMAL_PIXEL_M)
+        coords = geometry.get_transverse_coordinates()
+        coverage = functools.partial(
+            _annulus_coverage,
+            coords.x_m,
+            coords.y_m,
+            pixel_width_m=_DECIMAL_PIXEL_M,
+            pixel_height_m=_DECIMAL_PIXEL_M,
+            num_subsamples_per_axis=4,
+        )
+
+        annulus = coverage(outer_radius_m=5e-7, inner_radius_m=1.7e-7)
+        outer = coverage(outer_radius_m=5e-7)
+        inner = coverage(outer_radius_m=1.7e-7)
+
+        # A cell center exactly on the inner rim belongs to both, which these radii avoid.
+        numpy.testing.assert_allclose(annulus, outer - inner, atol=1e-12)
+
+    def test_a_tiny_change_of_size_changes_the_edge_by_at_most_a_cell(self) -> None:
+        """On the decimal sizes whose edge pixels the point-sampled mask dropped."""
+        geometry = _pupil_geometry(_DECIMAL_PIXEL_M)
+        disk_change = _disk(_DECIMAL_PIXEL_M, 5e-7 * (1 + 1e-12)) - _disk(_DECIMAL_PIXEL_M, 5e-7)
+        rectangle_change = (
+            generate_rectangular_probe(
+                geometry, width_m=9.6e-7 * (1 + 1e-12), height_m=2.4e-7 * (1 + 1e-12)
+            ).get_array()
+            - generate_rectangular_probe(geometry, width_m=9.6e-7, height_m=2.4e-7).get_array()
+        )
+
+        assert numpy.abs(disk_change).max() <= 1 / 16
+        assert numpy.abs(rectangle_change).max() <= 1e-9
+
+    def test_one_subsample_is_the_point_sampled_disk(self) -> None:
+        coords = _pupil_geometry(_DECIMAL_PIXEL_M).get_transverse_coordinates()
+
+        array = _disk(_DECIMAL_PIXEL_M, 5e-7, num_subsamples_per_axis=1)
+
+        numpy.testing.assert_array_equal(array, (coords.position_r_m <= 5e-7).astype(complex))
+
+    def test_box_filtering_suppresses_high_frequencies(self) -> None:
+        point_sampled = _high_frequency_fraction(_disk(_DECIMAL_PIXEL_M, 5e-7, 1))
+        box_filtered = _high_frequency_fraction(_disk(_DECIMAL_PIXEL_M, 5e-7, 4))
+
+        # Measured 2.43e-3 against 6.45e-3; the rest is the disk's own spectrum.
+        assert box_filtered < 0.4 * point_sampled
+
+    @pytest.mark.parametrize(
+        'pixel_m', [_DECIMAL_PIXEL_M, _BINARY_PIXEL_M], ids=['decimal', 'binary']
+    )
+    def test_a_unit_zernike_expansion_is_the_disk(self, pixel_m: float) -> None:
+        geometry = _pupil_geometry(pixel_m)
+        radius_m = 5e-7 if pixel_m == _DECIMAL_PIXEL_M else 50 * pixel_m
+
+        zernike = generate_zernike_probe(geometry, [ZernikeMode(1.0, 0, 0)], radius_m=radius_m)
+        disk = generate_disk_probe(geometry, radius_m=radius_m)
+
+        numpy.testing.assert_array_equal(zernike.get_array(), disk.get_array())
+
+    def test_a_zero_subsample_count_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='at least one'):
+            _disk(_DECIMAL_PIXEL_M, 5e-7, num_subsamples_per_axis=0)
 
 
 # ---------------------------------------------------------------------------
@@ -959,16 +1064,27 @@ def _fzp_plane_pixel_geometry() -> PixelGeometry:
 
 
 def _zone_plate_annulus() -> numpy.ndarray:
-    """Boolean mask of the zone plate's open area, sampled on the FZP-plane grid."""
+    """The zone plate's open area on the FZP-plane grid, box-filtered as the generator does.
+
+    Each pixel is the fraction of its 4 x 4 cell centers inside the annulus, so edge pixels
+    are partly open; built here independently of the generator's own helper.
+    """
     fzp_pixel_geometry = _fzp_plane_pixel_geometry()
     coord = numpy.arange(_FZP_NUM_PX) - _FZP_NUM_PX // 2
-    radius_m = numpy.hypot(
-        fzp_pixel_geometry.width_m * coord[numpy.newaxis, :],
-        fzp_pixel_geometry.height_m * coord[:, numpy.newaxis],
-    )
-    return (radius_m <= _FZP_ZONE_PLATE.zone_plate_diameter_m / 2) & (
-        radius_m >= _FZP_ZONE_PLATE.central_beamstop_diameter_m / 2
-    )
+    offsets = (numpy.arange(4) + 0.5) / 4 - 0.5
+    coverage = numpy.zeros((_FZP_NUM_PX, _FZP_NUM_PX))
+
+    for dy in offsets:
+        for dx in offsets:
+            radius_m = numpy.hypot(
+                fzp_pixel_geometry.width_m * (coord[numpy.newaxis, :] + dx),
+                fzp_pixel_geometry.height_m * (coord[:, numpy.newaxis] + dy),
+            )
+            coverage += (radius_m <= _FZP_ZONE_PLATE.zone_plate_diameter_m / 2) & (
+                radius_m >= _FZP_ZONE_PLATE.central_beamstop_diameter_m / 2
+            )
+
+    return coverage / 16
 
 
 def _invert_onto_the_zone_plate_plane(
@@ -1122,11 +1238,12 @@ class TestGenerateFresnelZonePlateProbe:
         numpy.testing.assert_allclose(recovered[1], recovered[0], atol=1e-12)
 
         # Guard against both inversions agreeing on something that is not the zone plate:
-        # the recovered field must be a unit-modulus annulus on the FZP grid.
+        # the recovered modulus must be the box-filtered annulus on the FZP grid.
         annulus = _zone_plate_annulus()
-        assert annulus.any() and not annulus.all(), 'Test precondition: grid straddles the optic'
-        numpy.testing.assert_allclose(numpy.abs(recovered[0][annulus]), 1.0, atol=1e-12)
-        numpy.testing.assert_allclose(numpy.abs(recovered[0][~annulus]), 0.0, atol=1e-12)
+        assert (
+            (annulus == 0).any() and (annulus == 1).any() and ((annulus > 0) & (annulus < 1)).any()
+        ), 'Test precondition: grid straddles the optic, edges included'
+        numpy.testing.assert_allclose(numpy.abs(recovered[0]), annulus, atol=1e-12)
 
     @pytest.mark.parametrize('defocus_distance_m', [0.0, -2 * _FZP_FOCAL_LENGTH_M])
     def test_conserves_energy_between_the_zone_plate_and_probe_planes(
@@ -1134,10 +1251,10 @@ class TestGenerateFresnelZonePlateProbe:
     ) -> None:
         """The probe carries the photon count the zone plate transmits.
 
-        The transmission function is unit-modulus on the annulus and zero elsewhere, so
-        its bare sum is just the open pixel count, and propagation to the probe plane
-        must preserve it: field arrays hold photons per pixel, so a pitch change leaves
-        the plain sum alone. Which grid each direction outputs on is pinned by
+        The transmission function's modulus is the box-filtered annulus, so its bare
+        intensity sum is the sum of that coverage squared, and propagation to the probe
+        plane must preserve it: field arrays hold photons per pixel, so a pitch change
+        leaves the plain sum alone. Which grid each direction outputs on is pinned by
         :meth:`test_both_directions_invert_to_the_same_transmission_function`, whose
         inverse only lands back on a clean annulus for the right parameterization.
         """
@@ -1150,9 +1267,28 @@ class TestGenerateFresnelZonePlateProbe:
             defocus_distance_m=defocus_distance_m,
         )
 
-        open_pixel_count = _zone_plate_annulus().sum()
+        transmitted_counts = numpy.square(_zone_plate_annulus()).sum()
         probe_counts = intensity(probe.get_array()[0]).sum()
-        assert probe_counts == pytest.approx(open_pixel_count, rel=1e-9)
+        assert probe_counts == pytest.approx(transmitted_counts, rel=1e-9)
+
+    @pytest.mark.parametrize(
+        ('defocus_distance_m', 'is_aliased'),
+        # At the rim the residual chirp turns 0, 0.12 and 1.21 cycles per zone-plate sample,
+        # while the zone phase alone turns some 176.
+        [(0.0, False), (50e-6, False), (500e-6, True)],
+    )
+    def test_only_an_aliased_defocus_chirp_warns(
+        self, defocus_distance_m: float, is_aliased: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level('WARNING', logger='ptychodus.api.simulate.probe'):
+            generate_fresnel_zone_plate_probe(
+                _fzp_probe_geometry(),
+                _FZP_ZONE_PLATE,
+                photon_wavelength_m=_FZP_WAVELENGTH_M,
+                defocus_distance_m=defocus_distance_m,
+            )
+
+        assert ('defocus chirp aliases' in caplog.text) is is_aliased
 
     def test_zero_total_distance_raises(self) -> None:
         """``defocus = -f`` collapses the conjugate grid; it must not return NaNs."""
@@ -1541,7 +1677,11 @@ def _kb_mirrors(
 
 
 def _kb_pupil_mask(mirrors: KirkpatrickBaezMirrorPair, defocus_distance_m: float) -> numpy.ndarray:
-    """Rebuild the binary pupil the generator forms, for an energy-conservation reference."""
+    """Rebuild the pupil the generator forms, for an energy-conservation reference.
+
+    Each pixel is the exact fraction of its area inside the projected aperture, built here
+    independently of the generator's own helper.
+    """
     reference_distance_m = mirrors.get_reference_distance_m()
     pupil_pixel_geometry = compute_far_field_pixel_geometry(
         _kb_probe_geometry().get_pixel_geometry(),
@@ -1551,11 +1691,21 @@ def _kb_pupil_mask(mirrors: KirkpatrickBaezMirrorPair, defocus_distance_m: float
     )
     lx = pupil_pixel_geometry.width_m * (numpy.arange(_KB_NUM_PX) - _KB_NUM_PX // 2)
     ly = pupil_pixel_geometry.height_m * (numpy.arange(_KB_NUM_PX) - _KB_NUM_PX // 2)
-    yy, xx = numpy.meshgrid(ly, lx, indexing='ij')
-    return numpy.logical_and(
-        numpy.fabs(xx) <= mirrors.horizontal.get_numerical_aperture() * reference_distance_m,
-        numpy.fabs(yy) <= mirrors.vertical.get_numerical_aperture() * reference_distance_m,
+    half_x_m = mirrors.horizontal.get_numerical_aperture() * reference_distance_m
+    half_y_m = mirrors.vertical.get_numerical_aperture() * reference_distance_m
+    dx_m = pupil_pixel_geometry.width_m
+    dy_m = pupil_pixel_geometry.height_m
+    open_x = numpy.clip(
+        (numpy.minimum(lx + dx_m / 2, half_x_m) - numpy.maximum(lx - dx_m / 2, -half_x_m)) / dx_m,
+        0.0,
+        1.0,
     )
+    open_y = numpy.clip(
+        (numpy.minimum(ly + dy_m / 2, half_y_m) - numpy.maximum(ly - dy_m / 2, -half_y_m)) / dy_m,
+        0.0,
+        1.0,
+    )
+    return open_y[:, numpy.newaxis] * open_x[numpy.newaxis, :]
 
 
 def _interpolated_fwhm(profile: numpy.ndarray, pitch_m: float) -> float:
@@ -1793,15 +1943,16 @@ class TestGenerateKbMirrorProbe:
     ) -> None:
         """The probe carries the photon count the pupil transmits.
 
-        The pupil mask is unit-modulus where open and zero elsewhere, so its bare sum is
-        the open pixel count, and propagation to the probe plane must preserve it: field
-        arrays hold photons per pixel, so a pitch change leaves the plain sum alone. A
+        The pupil's modulus is each pixel's open fraction, so its bare intensity sum is the
+        sum of those fractions squared, and propagation to the probe plane must preserve
+        it: field arrays hold photons per pixel, so a pitch change leaves the plain sum
+        alone. A
         slip in the pitch selection no longer shows up as a scale error here; it shows
         up in :meth:`test_focus_width_matches_the_uniform_slit_prediction`, whose focus
         width is a physical length and so depends on the grid.
         """
         mirrors = _kb_mirrors(1.5e-3, 1.0e-3)
-        open_pixel_count = _kb_pupil_mask(mirrors, defocus_distance_m).sum()
+        transmitted_counts = numpy.square(_kb_pupil_mask(mirrors, defocus_distance_m)).sum()
 
         probe = generate_kb_mirror_probe(
             _kb_probe_geometry(),
@@ -1811,7 +1962,7 @@ class TestGenerateKbMirrorProbe:
         )
         probe_counts = intensity(probe.get_array()[0]).sum()
 
-        assert probe_counts == pytest.approx(open_pixel_count, rel=1e-9)
+        assert probe_counts == pytest.approx(transmitted_counts, rel=1e-9)
 
     def test_rejects_a_vanishing_propagation_distance(self) -> None:
         mirrors = _kb_mirrors()

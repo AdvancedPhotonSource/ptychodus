@@ -1,5 +1,5 @@
 from __future__ import annotations
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import logging
 
 from PyQt5.QtCore import pyqtSignal
@@ -89,8 +89,10 @@ class DecimalLineEdit(QWidget):
 
         try:
             self._value = Decimal(decimal_text)
-        except ValueError:
+        except InvalidOperation:
+            # The validator follows the locale, so text such as "1,5" can reach here.
             logger.error(f'Failed to parse value "{decimal_text}"')
+            self._line_edit.setText(format_exact(self.get_value()))
         else:
             self._emit_value_changed()
 

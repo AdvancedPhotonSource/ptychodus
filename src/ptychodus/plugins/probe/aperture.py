@@ -30,7 +30,7 @@ class DiskOptions(BaseModel):
 
 
 class DiskProbeGenerator(ProbeGenerator):
-    """A binary circular aperture."""
+    """A circular aperture, box-filtered at its edge."""
 
     def get_default_options(self) -> BaseModel:
         return DiskOptions()
@@ -58,7 +58,7 @@ class RectangularOptions(BaseModel):
 
 
 class RectangularProbeGenerator(ProbeGenerator):
-    """A binary rectangular aperture."""
+    """A rectangular aperture, box-filtered at its edges."""
 
     def get_default_options(self) -> BaseModel:
         return RectangularOptions()

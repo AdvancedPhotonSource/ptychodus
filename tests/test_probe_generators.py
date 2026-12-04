@@ -345,7 +345,7 @@ _LATTICE_PIXEL_M = 2.0**-23
 
 @pytest.mark.parametrize('far_field', [True, False])
 def test_a_unit_zernike_expansion_is_the_disk(registry: PluginRegistry, far_field: bool) -> None:
-    """The same footprint, defocus and propagation, on a rim the closed pupil decides."""
+    """The same footprint, defocus and propagation, rim pixels included."""
     provider = _Provider(
         pixel_size_m=_LATTICE_PIXEL_M,
         far_field=far_field,
@@ -359,8 +359,9 @@ def test_a_unit_zernike_expansion_is_the_disk(registry: PluginRegistry, far_fiel
         options = generator.get_default_options().model_copy(update=update)
         probes[name] = generator.generate(options, provider).get_array()
 
+    # The on-axis rim pixel is half open, the box filter's share of a pixel the edge bisects.
     center = _PROBE_EXTENT_PX // 2
-    assert abs(probes['disk'][0, center, center + 5]) == pytest.approx(1.0)
+    assert abs(probes['disk'][0, center, center + 5]) == pytest.approx(0.5)
     numpy.testing.assert_allclose(probes['zernike'], probes['disk'], rtol=1e-12, atol=0.0)
 
 

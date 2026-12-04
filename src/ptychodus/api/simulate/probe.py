@@ -9,7 +9,7 @@ it turns them with.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from enum import IntEnum, auto
 import logging
 import math
@@ -303,20 +303,85 @@ def _warn_about_defocus_sampling(
         )
 
 
+def _cell_center_offsets(num_subsamples_per_axis: int) -> Iterator[tuple[float, float]]:
+    """The centers of a pixel's n x n stratified cells, in pixels from the pixel's center.
+
+    Symmetric about the pixel's center, so a box filter built on them keeps a probe
+    centered on its axis; the centers rather than jittered points, so it is deterministic.
+
+    Raises:
+        ValueError: if *num_subsamples_per_axis* is less than one.
+    """
+    if num_subsamples_per_axis < 1:
+        raise ValueError('num_subsamples_per_axis must be at least one!')
+
+    offsets = [(k + 0.5) / num_subsamples_per_axis - 0.5 for k in range(num_subsamples_per_axis)]
+
+    for dy in offsets:
+        for dx in offsets:
+            yield dx, dy
+
+
+def _annulus_coverage(
+    x_m: RealArrayType,
+    y_m: RealArrayType,
+    *,
+    outer_radius_m: float,
+    inner_radius_m: float = 0.0,
+    pixel_width_m: float,
+    pixel_height_m: float,
+    num_subsamples_per_axis: int,
+) -> RealArrayType:
+    """The fraction of each pixel's cell centers with ``inner_radius_m <= r <= outer_radius_m``.
+
+    A box filter of the annulus, measured on :func:`_cell_center_offsets` about each
+    pixel center ``(x_m, y_m)``; a disk leaves *inner_radius_m* zero.
+    """
+    count = numpy.zeros(numpy.shape(x_m))
+
+    for dx, dy in _cell_center_offsets(num_subsamples_per_axis):
+        r_m = numpy.hypot(x_m + dx * pixel_width_m, y_m + dy * pixel_height_m)
+        count += (inner_radius_m <= r_m) & (r_m <= outer_radius_m)
+
+    return count / num_subsamples_per_axis**2
+
+
+def _interval_coverage(
+    position_m: RealArrayType, *, half_width_m: float, pixel_size_m: float
+) -> RealArrayType:
+    """The fraction of each pixel, centered at *position_m*, inside ``[-half_width_m, half_width_m]``.
+
+    The exact box filter of a straight-edged aperture along one axis.
+    """
+    half_pixel_m = 0.5 * pixel_size_m
+    overlap_m = numpy.minimum(position_m + half_pixel_m, half_width_m) - numpy.maximum(
+        position_m - half_pixel_m, -half_width_m
+    )
+    return numpy.clip(overlap_m / pixel_size_m, 0.0, 1.0)
+
+
 def generate_disk_probe(
     geometry: ProbeGeometry,
     *,
     radius_m: float,
+    num_subsamples_per_axis: int = 4,
 ) -> Probe:
-    """Generate a binary circular aperture probe with the given radius.
+    """Generate a circular aperture probe with the given radius.
 
-    The pupil is closed: a pixel whose center lies on the rim transmits.
+    Box-filtered: an edge pixel transmits the fraction of its
+    ``num_subsamples_per_axis**2`` cell centers inside the closed disk, so a hard edge
+    rings less and a change of radius moves the edge one cell at a time.
     """
     coords = geometry.get_transverse_coordinates()
-    return Probe(
-        array=numpy.where(coords.position_r_m <= radius_m, 1, 0) + 0j,
-        pixel_geometry=geometry.get_pixel_geometry(),
+    coverage = _annulus_coverage(
+        coords.x_m,
+        coords.y_m,
+        outer_radius_m=radius_m,
+        pixel_width_m=geometry.pixel_width_m,
+        pixel_height_m=geometry.pixel_height_m,
+        num_subsamples_per_axis=num_subsamples_per_axis,
     )
+    return Probe(array=coverage + 0j, pixel_geometry=geometry.get_pixel_geometry())
 
 
 def generate_rectangular_probe(
@@ -325,19 +390,18 @@ def generate_rectangular_probe(
     width_m: float,
     height_m: float,
 ) -> Probe:
-    """Generate a binary rectangular aperture probe with the given physical dimensions.
+    """Generate a rectangular aperture probe with the given physical dimensions.
 
-    The pupil is closed: a pixel whose center lies on an edge transmits.
+    Exactly box-filtered: each pixel transmits the fraction of its area inside the
+    rectangle, so its edges move continuously with its size.
     """
     coords = geometry.get_transverse_coordinates()
-    is_inside = numpy.logical_and(
-        numpy.fabs(coords.x_m) <= 0.5 * width_m,
-        numpy.fabs(coords.y_m) <= 0.5 * height_m,
+    coverage = _interval_coverage(
+        coords.x_m, half_width_m=0.5 * width_m, pixel_size_m=geometry.pixel_width_m
+    ) * _interval_coverage(
+        coords.y_m, half_width_m=0.5 * height_m, pixel_size_m=geometry.pixel_height_m
     )
-    return Probe(
-        array=numpy.where(is_inside, 1, 0) + 0j,
-        pixel_geometry=geometry.get_pixel_geometry(),
-    )
+    return Probe(array=coverage + 0j, pixel_geometry=geometry.get_pixel_geometry())
 
 
 def generate_super_gaussian_probe(
@@ -575,21 +639,61 @@ class FresnelZonePlate(BaseModel):
         return 0.5 * self.zone_plate_diameter_m / self.get_focal_length_m(central_wavelength_m)
 
 
+def _warn_about_zone_plate_chirp(
+    zone_plate: FresnelZonePlate,
+    fzp_pixel_geometry: PixelGeometry,
+    *,
+    photon_wavelength_m: float,
+    focal_length_m: float,
+    propagation_distance_m: float,
+) -> None:
+    """Warn when the defocus chirp the Fresnel transform sums aliases at the zone-plate rim.
+
+    The zone phase ``exp(-i pi r^2 / (lambda f))`` and the transform's input chirp
+    ``exp(+i pi r^2 / (lambda z))`` multiply into ``exp(i pi r^2 (1/z - 1/f) / lambda)``,
+    whose local frequency at the rim is ``(D / 2) |1/z - 1/f| / lambda``. Beyond half a
+    cycle per zone-plate sample the defocused cone overfills the probe grid.
+    """
+    cycles_per_px = (
+        0.5
+        * zone_plate.zone_plate_diameter_m
+        * abs(1.0 / propagation_distance_m - 1.0 / focal_length_m)
+        / photon_wavelength_m
+        * max(abs(fzp_pixel_geometry.width_m), abs(fzp_pixel_geometry.height_m))
+    )
+
+    if cycles_per_px > 0.5:
+        logger.warning(
+            'Zone-plate defocus chirp aliases at the rim (%.3g cycles per zone-plate '
+            'sample, beyond 0.5): the defocused cone overfills the probe grid. Use more or '
+            'finer probe pixels, or less defocus.',
+            cycles_per_px,
+        )
+
+
 def generate_fresnel_zone_plate_probe(
     geometry: ProbeGeometry,
     zone_plate: FresnelZonePlate,
     *,
     photon_wavelength_m: float,
     defocus_distance_m: float,
+    num_subsamples_per_axis: int = 4,
 ) -> Probe:
     """Simulate the probe formed by a Fresnel zone plate propagated to a given defocus distance.
 
     The zone plate's axis, and so the focus, lies on pixel ``N // 2`` of the probe grid, the
     origin of the Fresnel transform. The transform returns exact point samples of the
     field, so :func:`remove_defocus_phase` maps it to the equivalent parallel-beam frame
-    exactly, even where the curvature would alias on the probe grid. The pupil is closed:
-    a zone-plate sample on the outer rim transmits, and the central stop blocks only the
-    samples strictly inside its own rim.
+    exactly, even where the curvature would alias on the probe grid. The annular pupil
+    between the central stop and the outer rim is box-filtered on the zone-plate grid: an
+    edge sample transmits the fraction of its ``num_subsamples_per_axis**2`` cell centers
+    inside it.
+
+    The zone phase is sampled at the sample centers, and that is exact rather than
+    aliased, though it turns over many cycles per zone-plate sample at the rim: the
+    transform sums it only multiplied by its own input chirp, sampled on the same grid,
+    and the product is the slow residual chirp of the defocus. A warning is logged when
+    even that chirp aliases at the rim, which no filter of the pupil could repair.
     """
     focal_length_m = zone_plate.get_focal_length_m(photon_wavelength_m)
     propagation_distance_m = focal_length_m + defocus_distance_m
@@ -608,6 +712,16 @@ def generate_fresnel_zone_plate_probe(
         propagation_distance_m=propagation_distance_m,
     )
 
+    # Downstream, the transform's input chirp is sampled on the zone-plate grid.
+    if propagation_distance_m > 0.0:
+        _warn_about_zone_plate_chirp(
+            zone_plate,
+            fzp_pixel_geometry,
+            photon_wavelength_m=photon_wavelength_m,
+            focal_length_m=focal_length_m,
+            propagation_distance_m=propagation_distance_m,
+        )
+
     # coordinate on FZP plane
     lx_fzp = -fzp_pixel_geometry.width_m * (
         numpy.arange(geometry.width_px) - geometry.width_px // 2
@@ -617,15 +731,21 @@ def generate_fresnel_zone_plate_probe(
     )
 
     YY_FZP, XX_FZP = numpy.meshgrid(ly_fzp, lx_fzp, indexing='ij')  # noqa: N806
-    RR_FZP = numpy.hypot(XX_FZP, YY_FZP)  # noqa: N806
 
     # transmission function of FZP
     T = numpy.exp(  # noqa: N806
         -TWO_PI_J / photon_wavelength_m * (XX_FZP**2 + YY_FZP**2) / 2 / focal_length_m
     )
-    C = RR_FZP <= zone_plate.zone_plate_diameter_m / 2  # noqa: N806
-    H = RR_FZP >= zone_plate.central_beamstop_diameter_m / 2  # noqa: N806
-    fzp_transmission_function = T * C * H
+    pupil = _annulus_coverage(
+        XX_FZP,
+        YY_FZP,
+        outer_radius_m=zone_plate.zone_plate_diameter_m / 2,
+        inner_radius_m=zone_plate.central_beamstop_diameter_m / 2,
+        pixel_width_m=fzp_pixel_geometry.width_m,
+        pixel_height_m=fzp_pixel_geometry.height_m,
+        num_subsamples_per_axis=num_subsamples_per_axis,
+    )
+    fzp_transmission_function = T * pupil
 
     # PropagatorParameters' pitch describes the upstream plane: the zone plate when the
     # probe plane lies downstream of it, and the probe plane itself when the distance is
@@ -874,8 +994,9 @@ def generate_kb_mirror_probe(
 
     The separable rectangular pupil is built on the plane conjugate to *geometry*, so the
     aperture is a real optic dimension and the focus lands critically sampled on the probe
-    grid. Each axis gets the numerical aperture its mirror defines. The pupil is closed: a
-    sample on an edge of the projected aperture transmits.
+    grid. Each axis gets the numerical aperture its mirror defines. The projected aperture
+    is exactly box-filtered on the pupil grid: an edge sample transmits the fraction of its
+    area inside it.
 
     *astigmatism_m* separates the two axes' foci along z, placing the x focus half of it
     upstream of the reference plane and the y focus half of it downstream. A per-axis
@@ -978,11 +1099,11 @@ def generate_kb_mirror_probe(
         min_px_per_focus_fwhm=min_px_per_focus_fwhm,
     )
 
-    is_inside = numpy.logical_and(
-        numpy.fabs(XX_PUPIL) <= half_aperture_x_m,
-        numpy.fabs(YY_PUPIL) <= half_aperture_y_m,
+    amplitude = _interval_coverage(
+        XX_PUPIL, half_width_m=half_aperture_x_m, pixel_size_m=pupil_pixel_geometry.width_m
+    ) * _interval_coverage(
+        YY_PUPIL, half_width_m=half_aperture_y_m, pixel_size_m=pupil_pixel_geometry.height_m
     )
-    amplitude = numpy.where(is_inside, 1.0, 0.0)
 
     # The FWHM describes the intensity, so the amplitude falls off half as fast.
     if incident_beam_fwhm_x_m > 0.0:
@@ -1089,19 +1210,40 @@ def _warn_about_kb_sampling(
 
 
 def generate_zernike_probe(
-    geometry: ProbeGeometry, polynomial: Iterable[ZernikeMode], *, radius_m: float
+    geometry: ProbeGeometry,
+    polynomial: Iterable[ZernikeMode],
+    *,
+    radius_m: float,
+    num_subsamples_per_axis: int = 4,
 ) -> Probe:
-    """Generate a probe as a superposition of Zernike polynomial modes within a circle of *radius_m*."""
-    coords = geometry.get_transverse_coordinates()
-    distance = coords.position_r_m / radius_m
-    angle_rad = coords.angle_rad
-    array = numpy.zeros_like(distance, dtype=complex)
+    """Generate a probe as a superposition of Zernike polynomial modes within a circle of *radius_m*.
 
-    for mode in polynomial:
-        array += mode(distance, angle_rad)
+    Box-filtered as :func:`generate_disk_probe` is: each pixel is the mean of the summed
+    modes over its ``num_subsamples_per_axis**2`` cell centers, a center outside the
+    closed disk contributing zero, so the coefficients ``[1]`` give exactly that disk.
+    """
+    modes = tuple(polynomial)
+    coords = geometry.get_transverse_coordinates()
+    array: ComplexArrayType = numpy.zeros(coords.x_m.shape, dtype=complex)
+
+    for dx, dy in _cell_center_offsets(num_subsamples_per_axis):
+        x_m = coords.x_m + dx * geometry.pixel_width_m
+        y_m = coords.y_m + dy * geometry.pixel_height_m
+        r_m = numpy.hypot(x_m, y_m)
+        # The disk's own test, in meters, so a near-tie rounds as it does for the disk.
+        is_inside = r_m <= radius_m
+        # Inside the disk the normalized distance is at most one; outside it is unused.
+        distance = numpy.where(is_inside, numpy.minimum(r_m / radius_m, 1.0), 0.0)
+        angle_rad = numpy.arctan2(y_m, x_m)
+        value = numpy.zeros_like(array)
+
+        for mode in modes:
+            value += mode(distance, angle_rad)
+
+        array += numpy.where(is_inside, value, 0.0)
 
     return Probe(
-        array=array,
+        array=array / num_subsamples_per_axis**2,
         pixel_geometry=geometry.get_pixel_geometry(),
     )
 
