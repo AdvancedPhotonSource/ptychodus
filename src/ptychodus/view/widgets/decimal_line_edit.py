@@ -6,6 +6,8 @@ from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtGui import QDoubleValidator
 from PyQt5.QtWidgets import QHBoxLayout, QLineEdit, QWidget
 
+from ptychodus.api.constants import format_exact
+
 logger = logging.getLogger(__name__)
 
 
@@ -93,7 +95,7 @@ class DecimalLineEdit(QWidget):
             self._emit_value_changed()
 
     def _set_value_to_line_edit_and_emit_value_changed(self) -> None:
-        self._line_edit.setText(str(self.get_value()))
+        self._line_edit.setText(format_exact(self.get_value()))
         self._emit_value_changed()
 
     def _emit_value_changed(self) -> None:

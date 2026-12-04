@@ -30,6 +30,58 @@ export function formatG(x: number, precision = 4): string {
 }
 
 /**
+ * Every digit of the shortest decimal that round-trips `x`, as
+ * `ptychodus.api.constants.format_exact` renders a value the GUI lets you edit:
+ * positional when 1e-4 <= |x| < 1e16, otherwise scientific with a signed exponent of at
+ * least two digits, as in `1e-05`. A zero of either sign is `0`.
+ */
+export function formatExact(x: number): string {
+  if (x === 0) return '0';
+  if (!Number.isFinite(x)) return String(x);
+
+  // With no argument, toExponential keeps the shortest digits that round-trip.
+  const [mantissa, exponentText] = Math.abs(x).toExponential().split('e');
+  const digits = mantissa!.replace('.', '');
+  const exponent = Number(exponentText);
+  const prefix = x < 0 ? '-' : '';
+
+  if (exponent < -4 || exponent >= 16) {
+    const sign = exponent < 0 ? '-' : '+';
+    return `${prefix}${mantissa}e${sign}${String(Math.abs(exponent)).padStart(2, '0')}`;
+  }
+
+  // The decimal point falls after the leading digit's power of ten.
+  const point = exponent + 1;
+  if (point <= 0) return `${prefix}0.${'0'.repeat(-point)}${digits}`;
+  if (point >= digits.length) return `${prefix}${digits}${'0'.repeat(point - digits.length)}`;
+  return `${prefix}${digits.slice(0, point)}.${digits.slice(point)}`;
+}
+
+/**
+ * The length units an automatic choice picks from, largest first, as
+ * `ptychodus.api.constants.LengthUnit.from_meters` admits them: every SI-prefixed
+ * member, the angstrom being chosen only explicitly.
+ */
+const LENGTH_UNITS: [number, string][] = [
+  [1, 'm'],
+  [1e-3, 'mm'],
+  [1e-6, 'µm'],
+  [1e-9, 'nm'],
+  [1e-12, 'pm'],
+];
+
+/**
+ * The largest unit that leaves `lengthM` a magnitude of at least one, as
+ * `LengthUnit.from_meters` picks it: sign ignored, clamped at both ends, and meters for
+ * zero and a non-finite length. Returns the unit's size in meters and its label.
+ */
+export function lengthUnitFromMeters(lengthM: number): [number, string] {
+  const magnitude = Math.abs(lengthM);
+  if (magnitude === 0 || !Number.isFinite(magnitude)) return LENGTH_UNITS[0]!;
+  return LENGTH_UNITS.find(([size]) => magnitude >= size) ?? LENGTH_UNITS.at(-1)!;
+}
+
+/**
  * A derived quantity, as the GUI's `:.4g`. A precision of 6 matches a cell the
  * GUI hands Qt as a bare float, which Qt renders as `%g`.
  */

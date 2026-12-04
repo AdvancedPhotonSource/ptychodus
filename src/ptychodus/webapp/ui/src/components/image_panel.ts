@@ -5,7 +5,7 @@ import {
   type RenderedImage,
   type VisualizationOptions,
 } from '../api.js';
-import { formatG } from '../format.js';
+import { formatExact, formatG } from '../format.js';
 
 export interface ImagePanel {
   el: HTMLElement;
@@ -202,8 +202,9 @@ export function createImagePanel(): ImagePanel {
 
   function writeBackRange(img: RenderedImage): void {
     if (rangeInputs === null) return;
-    rangeInputs.min.value = formatG(img.color_value_min, 6);
-    rangeInputs.max.value = formatG(img.color_value_max, 6);
+    // Exact, as the GUI's range fields are, so a value written back reads back unchanged.
+    rangeInputs.min.value = formatExact(img.color_value_min);
+    rangeInputs.max.value = formatExact(img.color_value_max);
   }
 
   function drawLegend(): void {
