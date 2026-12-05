@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError
 from pathlib import Path
+from typing import TypedDict
 
 import math
 
@@ -15,6 +16,7 @@ from ptychodus.api.constants import PI, TWO_PI, TWO_PI_J, energy_eV_to_J, energy
 from ptychodus.api.geometry import PixelGeometry
 from ptychodus.api.propagate import (
     AngularSpectrumPropagator,
+    ExitWavePropagation,
     FraunhoferPropagator,
     FresnelTransferFunctionPropagator,
     FresnelTransformPropagator,
@@ -22,13 +24,17 @@ from ptychodus.api.propagate import (
     ProductGeometry,
     Propagator,
     PropagatorParameters,
-    choose_propagator,
+    build_exit_wave_propagator,
+    compute_detector_pixel_geometry,
     compute_far_field_pixel_geometry,
     compute_full_aperture_fresnel_number,
+    compute_minimum_sampled_extent,
     compute_near_field_pixel_geometry,
+    compute_object_plane_pixel_geometry,
     compute_product_geometry,
     compute_far_field_propagation_distance,
     compute_magnification,
+    compute_sampling_numbers,
     intensity,
     propagate_wavefield,
 )
@@ -1143,11 +1149,16 @@ class TestComputeFarFieldPixelGeometry:
         )
         assert backward == forward
 
-    def test_agrees_with_probe_geometry_from_far_field(self) -> None:
+    def test_agrees_with_a_fraunhofer_probe_geometry(self) -> None:
         detector = PixelGeometry(width_m=75e-6, height_m=50e-6)
         extent = ImageExtent(width_px=256, height_px=192)
-        expected = ProbeGeometry.from_far_field(
-            detector, extent, wavelength_m=1.24e-10, distance_m=1.0
+        expected = ProbeGeometry.from_detector(
+            detector,
+            extent,
+            exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
+            wavelength_m=1.24e-10,
+            detector_distance_m=1.0,
+            magnification=1.0,
         )
         geometry = compute_far_field_pixel_geometry(
             detector, extent, wavelength_m=1.24e-10, propagation_distance_m=1.0
@@ -1433,10 +1444,17 @@ class TestComputeNearFieldPixelGeometry:
             source.width_m / source.height_m
         )
 
-    def test_agrees_with_probe_geometry_from_near_field(self) -> None:
+    def test_agrees_with_an_angular_spectrum_probe_geometry(self) -> None:
         detector = PixelGeometry(width_m=75e-6, height_m=50e-6)
         extent = ImageExtent(width_px=256, height_px=192)
-        expected = ProbeGeometry.from_near_field(detector, extent, magnification=12.0)
+        expected = ProbeGeometry.from_detector(
+            detector,
+            extent,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+            wavelength_m=1.24e-10,
+            detector_distance_m=1.0,
+            magnification=12.0,
+        )
 
         geometry = compute_near_field_pixel_geometry(detector, magnification=12.0)
 
@@ -1523,7 +1541,7 @@ class TestComputeFullApertureFresnelNumber:
 
 
 # ---------------------------------------------------------------------------
-# choose_propagator
+# Exit-wave propagation
 # ---------------------------------------------------------------------------
 
 
@@ -1533,25 +1551,280 @@ def _critical_distance_m(params: PropagatorParameters) -> float:
     return params.width_px * params.pixel_width_m**2 / params.wavelength_m
 
 
-class TestChoosePropagator:
-    @pytest.mark.parametrize('pitch_ratio', [0.25, 0.5, 1.0])
-    def test_selects_angular_spectrum_at_or_below_the_crossover(self, pitch_ratio: float) -> None:
-        reference = _make_params(1.0, width_px=128, height_px=128)
-        distance_m = pitch_ratio * _critical_distance_m(reference)
-        params = _make_params(distance_m, width_px=128, height_px=128)
-        propagator, pixel_geometry = choose_propagator(params)
-        assert isinstance(propagator, AngularSpectrumPropagator)
-        assert pixel_geometry.width_m == pytest.approx(params.pixel_width_m)
-        assert pixel_geometry.height_m == pytest.approx(params.pixel_height_m)
+class _BeamKwargs(TypedDict):
+    wavelength_m: float
+    detector_distance_m: float
+    magnification: float
 
-    @pytest.mark.parametrize('pitch_ratio', [2.0, 4.0])
-    def test_selects_fresnel_transform_above_the_crossover(self, pitch_ratio: float) -> None:
+
+# The soft X-ray geometry of pty-chi issue #120 at a 512-pixel crop, whose sampling number
+# N p^2 / (lambda z) is 0.64; and a cone beam at M = 1e4.
+_SOFT_DETECTOR = PixelGeometry(width_m=1e-6, height_m=1e-6)
+_SOFT_EXTENT = ImageExtent(width_px=512, height_px=512)
+_SOFT_KWARGS = _BeamKwargs(wavelength_m=1e-9, detector_distance_m=0.8, magnification=1.0)
+_CONE_DETECTOR = PixelGeometry(width_m=75e-6, height_m=75e-6)
+_CONE_KWARGS = _BeamKwargs(wavelength_m=1e-10, detector_distance_m=5.0, magnification=1e4)
+
+
+class TestExitWavePropagation:
+    def test_only_the_angular_spectrum_is_near_field(self) -> None:
+        assert [value.is_near_field for value in ExitWavePropagation] == [False, False, True]
+
+    def test_values_are_the_persisted_strings(self) -> None:
+        assert [value.value for value in ExitWavePropagation] == [
+            'fraunhofer',
+            'fresnel_transform',
+            'angular_spectrum',
+        ]
+
+
+class TestComputeObjectPlanePixelGeometry:
+    @pytest.mark.parametrize('exit_wave_propagation', list(ExitWavePropagation))
+    def test_inverts_to_the_detector_pitch(
+        self, exit_wave_propagation: ExitWavePropagation
+    ) -> None:
+        object_pixel_geometry = compute_object_plane_pixel_geometry(
+            _CONE_DETECTOR,
+            _SOFT_EXTENT,
+            exit_wave_propagation=exit_wave_propagation,
+            wavelength_m=1e-10,
+            detector_distance_m=5.0,
+            magnification=1e4,
+        )
+        detector_pixel_geometry = compute_detector_pixel_geometry(
+            object_pixel_geometry,
+            _SOFT_EXTENT,
+            exit_wave_propagation=exit_wave_propagation,
+            wavelength_m=1e-10,
+            detector_distance_m=5.0,
+            magnification=1e4,
+        )
+        assert detector_pixel_geometry.width_m == pytest.approx(_CONE_DETECTOR.width_m)
+        assert detector_pixel_geometry.height_m == pytest.approx(_CONE_DETECTOR.height_m)
+
+    def test_fresnel_transform_shares_the_fraunhofer_pitch(self) -> None:
+        """Lambda z_d / (N p): the Fourier relation at the lab-frame distance, whatever M."""
+        pitches = [
+            compute_object_plane_pixel_geometry(
+                _CONE_DETECTOR,
+                _SOFT_EXTENT,
+                exit_wave_propagation=exit_wave_propagation,
+                wavelength_m=1e-10,
+                detector_distance_m=5.0,
+                magnification=1e4,
+            )
+            for exit_wave_propagation in (
+                ExitWavePropagation.FRAUNHOFER,
+                ExitWavePropagation.FRESNEL_TRANSFORM,
+            )
+        ]
+        assert pitches[0] == pitches[1]
+        assert pitches[0].width_m == pytest.approx(1e-10 * 5.0 / (512 * 75e-6))
+
+    def test_angular_spectrum_projects_the_detector_pitch(self) -> None:
+        pixel_geometry = compute_object_plane_pixel_geometry(
+            _CONE_DETECTOR,
+            _SOFT_EXTENT,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+            wavelength_m=1e-10,
+            detector_distance_m=5.0,
+            magnification=1e4,
+        )
+        assert pixel_geometry.width_m == pytest.approx(75e-6 / 1e4)
+
+
+class TestComputeSamplingNumbers:
+    def test_soft_xray_geometry_is_undersampled(self) -> None:
+        sampling_numbers = compute_sampling_numbers(
+            _SOFT_DETECTOR,
+            _SOFT_EXTENT,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+            **_SOFT_KWARGS,
+        )
+        assert sampling_numbers == pytest.approx((0.64, 0.64))
+
+    def test_fresnel_transform_is_magnification_times_angular_spectrum(self) -> None:
+        angular, fresnel = (
+            compute_sampling_numbers(
+                _CONE_DETECTOR,
+                _SOFT_EXTENT,
+                exit_wave_propagation=exit_wave_propagation,
+                **_CONE_KWARGS,
+            )
+            for exit_wave_propagation in (
+                ExitWavePropagation.ANGULAR_SPECTRUM,
+                ExitWavePropagation.FRESNEL_TRANSFORM,
+            )
+        )
+        assert angular == pytest.approx((0.576, 0.576))
+        assert fresnel == pytest.approx((5760.0, 5760.0))
+
+    @pytest.mark.parametrize(
+        'exit_wave_propagation',
+        [ExitWavePropagation.ANGULAR_SPECTRUM, ExitWavePropagation.FRESNEL_TRANSFORM],
+    )
+    def test_object_pixel_fresnel_number_is_dual(
+        self, exit_wave_propagation: ExitWavePropagation
+    ) -> None:
+        """N F_obj is S under the angular spectrum and 1 / S under the Fresnel transform,
+        which is why pty-chi's selection agrees with a sampled declaration."""
+        object_pixel_geometry = compute_object_plane_pixel_geometry(
+            _CONE_DETECTOR,
+            _SOFT_EXTENT,
+            exit_wave_propagation=exit_wave_propagation,
+            **_CONE_KWARGS,
+        )
+        distance_m = 5.0 / 1e4 if exit_wave_propagation.is_near_field else 5.0
+        parameters = PropagatorParameters(
+            wavelength_m=1e-10,
+            width_px=512,
+            height_px=512,
+            pixel_width_m=object_pixel_geometry.width_m,
+            pixel_height_m=object_pixel_geometry.height_m,
+            propagation_distance_m=distance_m,
+        )
+        sampling_number, _ = compute_sampling_numbers(
+            _CONE_DETECTOR,
+            _SOFT_EXTENT,
+            exit_wave_propagation=exit_wave_propagation,
+            **_CONE_KWARGS,
+        )
+        object_sampling = 512 * parameters.pixel_fresnel_number_x
+        expected = sampling_number if exit_wave_propagation.is_near_field else 1 / sampling_number
+        assert object_sampling == pytest.approx(expected)
+
+    def test_binning_divides_by_the_factor(self) -> None:
+        unbinned, binned = (
+            compute_sampling_numbers(
+                _SOFT_DETECTOR,
+                _SOFT_EXTENT,
+                exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+                binning_factor=binning_factor,
+                **_SOFT_KWARGS,
+            )
+            for binning_factor in (1, 4)
+        )
+        assert binned[0] == pytest.approx(unbinned[0] / 4)
+
+    def test_fraunhofer_has_none(self) -> None:
+        with pytest.raises(ValueError, match='Fraunhofer'):
+            compute_sampling_numbers(
+                _SOFT_DETECTOR,
+                _SOFT_EXTENT,
+                exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
+                **_SOFT_KWARGS,
+            )
+
+
+class TestComputeMinimumSampledExtent:
+    def test_soft_xray_geometry_needs_eight_hundred_pixels(self) -> None:
+        extent = compute_minimum_sampled_extent(
+            _SOFT_DETECTOR,
+            _SOFT_EXTENT,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+            **_SOFT_KWARGS,
+        )
+        assert extent == ImageExtent(width_px=800, height_px=800)
+
+    def test_issue_example_lands_on_the_bound_despite_roundoff(self) -> None:
+        """lambda |z| / q^2 evaluates a hair above 3200, which must not add a bin."""
+        extent = compute_minimum_sampled_extent(
+            _SOFT_DETECTOR,
+            ImageExtent(width_px=1000, height_px=1000),
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+            binning_factor=2,
+            **_SOFT_KWARGS,
+        )
+        assert extent == ImageExtent(width_px=3200, height_px=3200)
+
+    def test_a_sampled_grid_needs_only_to_cover_the_detector(self) -> None:
+        extent = compute_minimum_sampled_extent(
+            _CONE_DETECTOR,
+            _SOFT_EXTENT,
+            exit_wave_propagation=ExitWavePropagation.FRESNEL_TRANSFORM,
+            binning_factor=2,
+            **_CONE_KWARGS,
+        )
+        assert extent == ImageExtent(width_px=1024, height_px=1024)
+
+
+class TestBuildExitWavePropagator:
+    @pytest.mark.parametrize(
+        ('exit_wave_propagation', 'expected'),
+        [
+            (ExitWavePropagation.FRAUNHOFER, FresnelTransformPropagator),
+            (ExitWavePropagation.FRESNEL_TRANSFORM, FresnelTransformPropagator),
+            (ExitWavePropagation.ANGULAR_SPECTRUM, AngularSpectrumPropagator),
+        ],
+    )
+    def test_builds_the_declared_propagator(
+        self, exit_wave_propagation: ExitWavePropagation, expected: type[Propagator]
+    ) -> None:
+        params = _make_params(1.0, width_px=128, height_px=128)
+        assert isinstance(build_exit_wave_propagator(exit_wave_propagation, params), expected)
+
+    @pytest.mark.parametrize(
+        ('exit_wave_propagation', 'pitch_ratio'),
+        [
+            (ExitWavePropagation.ANGULAR_SPECTRUM, 2.0),
+            (ExitWavePropagation.FRESNEL_TRANSFORM, 0.5),
+        ],
+    )
+    def test_warns_when_the_grid_undersamples_the_declaration(
+        self,
+        exit_wave_propagation: ExitWavePropagation,
+        pitch_ratio: float,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
         reference = _make_params(1.0, width_px=128, height_px=128)
-        distance_m = pitch_ratio * _critical_distance_m(reference)
-        params = _make_params(distance_m, width_px=128, height_px=128)
-        propagator, pixel_geometry = choose_propagator(params)
-        assert isinstance(propagator, FresnelTransformPropagator)
-        assert pixel_geometry.width_m == pytest.approx(pitch_ratio * params.pixel_width_m)
+        params = _make_params(
+            pitch_ratio * _critical_distance_m(reference), width_px=128, height_px=128
+        )
+
+        with caplog.at_level('WARNING', logger='ptychodus.api.propagate'):
+            build_exit_wave_propagator(exit_wave_propagation, params)
+
+        assert 'undersamples' in caplog.text
+
+    @pytest.mark.parametrize(
+        ('exit_wave_propagation', 'pitch_ratio'),
+        [
+            (ExitWavePropagation.ANGULAR_SPECTRUM, 0.5),
+            (ExitWavePropagation.ANGULAR_SPECTRUM, 1.0),
+            (ExitWavePropagation.FRESNEL_TRANSFORM, 1.0),
+            (ExitWavePropagation.FRESNEL_TRANSFORM, 2.0),
+        ],
+    )
+    def test_quiet_when_sampled(
+        self,
+        exit_wave_propagation: ExitWavePropagation,
+        pitch_ratio: float,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        reference = _make_params(1.0, width_px=128, height_px=128)
+        params = _make_params(
+            pitch_ratio * _critical_distance_m(reference), width_px=128, height_px=128
+        )
+
+        with caplog.at_level('WARNING', logger='ptychodus.api.propagate'):
+            build_exit_wave_propagator(exit_wave_propagation, params)
+
+        assert 'undersamples' not in caplog.text
+
+    def test_anisotropic_angular_spectrum_warns_on_its_narrow_axis(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Only the height axis is undersampled here; a per-axis test must still warn."""
+        params = _make_params(
+            0.5, width_px=128, height_px=96, pixel_width_m=50e-6, pixel_height_m=20e-6
+        )
+        assert params.width_px * abs(params.pixel_fresnel_number_x) >= 1.0
+        assert params.height_px * abs(params.pixel_fresnel_number_y) < 1.0
+
+        with caplog.at_level('WARNING', logger='ptychodus.api.propagate'):
+            build_exit_wave_propagator(ExitWavePropagation.ANGULAR_SPECTRUM, params)
+
+        assert 'undersamples' in caplog.text
 
     def test_methods_agree_at_the_crossover(self) -> None:
         """The threshold is meaningful only because the two methods are numerically
@@ -1565,54 +1838,11 @@ class TestChoosePropagator:
         fresnel = numpy.abs(FresnelTransformPropagator(params).propagate(wavefield))
         numpy.testing.assert_allclose(angular / angular.max(), fresnel / fresnel.max(), atol=1e-6)
 
-    def test_zero_distance_selects_the_identity_on_the_source_grid(self) -> None:
-        """z=0 needs no special case: the far-field pitch vanishes, which is at or below
-        the source pitch, so angular spectrum wins and is the identity there."""
+    def test_zero_distance_angular_spectrum_is_the_identity(self) -> None:
         params = _make_params(0.0, width_px=64, height_px=64)
-        propagator, pixel_geometry = choose_propagator(params)
-        assert isinstance(propagator, AngularSpectrumPropagator)
-        assert pixel_geometry.width_m == pytest.approx(params.pixel_width_m)
+        propagator = build_exit_wave_propagator(ExitWavePropagation.ANGULAR_SPECTRUM, params)
         wavefield = _gaussian_wavefield(params)
         numpy.testing.assert_allclose(propagator.propagate(wavefield), wavefield, atol=1e-12)
-
-    def test_reported_geometry_matches_from_far_field(self) -> None:
-        params = _make_params(10.0, width_px=64, height_px=64)
-        propagator, pixel_geometry = choose_propagator(params)
-        assert isinstance(propagator, FresnelTransformPropagator)
-        expected = ProbeGeometry.from_far_field(
-            PixelGeometry(width_m=params.pixel_width_m, height_m=params.pixel_height_m),
-            ImageExtent(width_px=params.width_px, height_px=params.height_px),
-            wavelength_m=params.wavelength_m,
-            distance_m=params.propagation_distance_m,
-        )
-        assert pixel_geometry.width_m == pytest.approx(expected.pixel_width_m)
-        assert pixel_geometry.height_m == pytest.approx(expected.pixel_height_m)
-
-    def test_negative_distance_selects_on_magnitude(self) -> None:
-        forward = choose_propagator(_make_params(+10.0, width_px=64, height_px=64))
-        backward = choose_propagator(_make_params(-10.0, width_px=64, height_px=64))
-        assert type(forward[0]) is type(backward[0])
-        assert forward[1] == backward[1]
-
-    def test_anisotropic_geometry_takes_the_conservative_axis(self) -> None:
-        """The height axis alone is undersampled here; selecting per-axis-independently
-        would alias it, so the conservative (Fresnel transform) outcome must win."""
-        params = _make_params(
-            0.5, width_px=128, height_px=96, pixel_width_m=50e-6, pixel_height_m=20e-6
-        )
-        source = PixelGeometry(width_m=params.pixel_width_m, height_m=params.pixel_height_m)
-        far_field = compute_far_field_pixel_geometry(
-            source,
-            ImageExtent(width_px=params.width_px, height_px=params.height_px),
-            wavelength_m=params.wavelength_m,
-            propagation_distance_m=params.propagation_distance_m,
-        )
-        assert far_field.width_m <= source.width_m
-        assert far_field.height_m > source.height_m
-
-        propagator, pixel_geometry = choose_propagator(params)
-        assert isinstance(propagator, FresnelTransformPropagator)
-        assert pixel_geometry == far_field
 
 
 class TestComputeMagnification:
@@ -1836,7 +2066,10 @@ class TestComputeProductGeometryDetector:
 
     def test_near_field_object_pixel_is_the_demagnified_detector_pixel(self) -> None:
         # Focus 5 mm downstream of a detector 1 m away: M = (1.0 - 0.005) / 0.005 = 199.
-        values = _product_geometry(focus_object_distance_m=5e-3, far_field=False)
+        values = _product_geometry(
+            focus_object_distance_m=5e-3,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+        )
 
         assert values.object_plane_pixel_geometry.width_m == pytest.approx(_PG_PITCH_M / 199.0)
 
@@ -1850,7 +2083,10 @@ class TestComputeProductGeometryDetector:
 
     def test_detector_at_the_focus_degrades_rather_than_dividing_by_zero(self) -> None:
         """M = 0 places the detector at the focus, where the projection is undefined."""
-        values = _product_geometry(focus_object_distance_m=_PG_DISTANCE_M, far_field=False)
+        values = _product_geometry(
+            focus_object_distance_m=_PG_DISTANCE_M,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+        )
 
         assert values.object_plane_propagation_distance_m == math.inf
         # The two documented exceptions to the limit rule: a zero pitch the provider

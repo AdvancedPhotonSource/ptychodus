@@ -31,6 +31,7 @@ from ..probe import (
 )
 from ..propagate import (
     AngularSpectrumPropagator,
+    ExitWavePropagation,
     FresnelTransformPropagator,
     PropagatorParameters,
     compute_far_field_pixel_geometry,
@@ -230,18 +231,18 @@ def remove_defocus_phase(
 def to_reconstruction_frame(
     probe: Probe,
     *,
-    far_field: bool,
+    exit_wave_propagation: ExitWavePropagation,
     photon_wavelength_m: float,
     defocus_distance_m: float,
 ) -> Probe:
-    """Return a physical probe in the frame a reconstruction in this regime uses.
+    """Return a physical probe in the frame a reconstruction under this propagation uses.
 
-    Far field reconstructs the probe as the optic forms it, curvature and all. Near
-    field reconstructs in the equivalent parallel-beam geometry of the cone beam, whose
-    magnification already accounts for the spherical wave of the focus, so
-    :func:`remove_defocus_phase` divides it out.
+    Fraunhofer and the Fresnel transform reconstruct the probe as the optic forms it,
+    curvature and all. The angular spectrum reconstructs in the equivalent parallel-beam
+    geometry of the cone beam, whose magnification already accounts for the spherical
+    wave of the focus, so :func:`remove_defocus_phase` divides it out.
     """
-    if far_field:
+    if not exit_wave_propagation.is_near_field:
         return probe
 
     return remove_defocus_phase(
@@ -429,7 +430,7 @@ def generate_average_pattern_probe(
     photon_wavelength_m: float,
     detector_distance_m: float,
     detector_pixel_geometry: PixelGeometry | None = None,
-    far_field: bool = True,
+    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
     background: DetectorBackground | None = None,
     flat_field: FlatField | None = None,
     defocus_distance_m: float = 0.0,
@@ -438,22 +439,23 @@ def generate_average_pattern_probe(
 ) -> Probe:
     """Back-propagate the square root of a mean diffraction pattern to estimate the probe.
 
-    Far field takes the square root as the probe's angular spectrum with a flat phase,
-    so its inverse Fourier transform -- unitary, preserving the photon count -- is the
-    beam at its waist, on the grid *geometry* describes: one detector pixel is one
-    frequency step ``1 / (N * dx)`` of it. The phase the Fresnel transform adds across
-    the detector, ``pi * u**2 / (lambda * z)``, is not the probe's, and the intensity
-    does not record it, so it is not undone; doing so would carry the waist the whole
-    detector distance out of focus. The detector pitch is therefore not needed. Given
-    one, the pitch the patterns imply, ``lambda * |z| / (N * dx_det)``, must match what
-    *geometry* declares for the returned Probe to be self-consistent, so it is checked
-    against *rtol*.
+    Fraunhofer and Fresnel-transform propagation take the square root as the probe's
+    angular spectrum with a flat phase, so its inverse Fourier transform -- unitary,
+    preserving the photon count -- is the beam at its waist, on the grid *geometry*
+    describes: one detector pixel is one frequency step ``1 / (N * dx)`` of it. The
+    phases the Fresnel transform adds, ``pi * x**2 / (lambda * z)`` across the object and
+    ``pi * u**2 / (lambda * z)`` across the detector, belong to the propagator rather than
+    the probe, and the intensity does not record them, so they are not undone; doing so
+    would carry the waist the whole detector distance out of focus. The detector pitch is
+    therefore not needed. Given one, the pitch the patterns imply, ``lambda * |z| / (N *
+    dx_det)``, must match what *geometry* declares for the returned Probe to be
+    self-consistent, so it is checked against *rtol*.
 
-    Near field back-propagates with the angular spectrum, which preserves pitch, so the
-    probe lands on the grid *geometry* already describes and there is no output pitch to
-    check. The sample grid is the detector grid demagnified, which pins the magnification
-    at ``dx_det / dx_probe`` and the equivalent parallel-beam distance at ``z_d / M``; the
-    detector pitch is required.
+    Angular-spectrum propagation back-propagates with the angular spectrum, which
+    preserves pitch, so the probe lands on the grid *geometry* already describes and
+    there is no output pitch to check. The sample grid is the detector grid demagnified,
+    which pins the magnification at ``dx_det / dx_probe`` and the equivalent
+    parallel-beam distance at ``z_d / M``; the detector pitch is required.
 
     A *background* or *flat_field* the mean still carries is removed as ``(mean -
     background) / flat_field``, clipped at zero, before the square root. Otherwise a
@@ -463,13 +465,13 @@ def generate_average_pattern_probe(
     than zeroed: a zeroed pixel inside the bright field punches a hole in it that rings
     through the back-propagated probe.
 
-    With *bright_field_mad_threshold*, the far-field mean keeps only its bright field:
+    With *bright_field_mad_threshold*, a Fourier-plane mean keeps only its bright field:
     :func:`ptychodus.api.preprocess.noise.subtract_noise_floor` removes the background
     pedestal -- diffuse scattering, or an offset no background map accounts for -- and
     zeroes what lies within that many MADs of it. The median filter only decides which
     pixels belong to the bright field; those that do keep their measured values, so its
-    edge is not eroded. The near-field mean is a hologram
-    rather than a bright field and is left whole.
+    edge is not eroded. An angular-spectrum mean is a hologram rather than a bright
+    field and is left whole.
 
     The returned probe is the field in the plane the patterns' geometry describes, or,
     for a nonzero *defocus_distance_m*, that field propagated the signed distance
@@ -478,9 +480,9 @@ def generate_average_pattern_probe(
 
     Raises ValueError if the diffraction-pattern shape is inconsistent with *geometry*,
     if the detector distance is zero, if the corrected mean holds no signal -- a crop
-    that misses the beam, say -- if a near-field mean has no detector pitch, or -- far
-    field with a detector pitch -- if the implied sample-plane pixel size disagrees with
-    *geometry*.
+    that misses the beam, say -- if an angular-spectrum mean has no detector pitch, or --
+    otherwise, given a detector pitch -- if the implied sample-plane pixel size disagrees
+    with *geometry*.
     """
     if detector_distance_m == 0.0:
         raise ValueError(
@@ -498,7 +500,7 @@ def generate_average_pattern_probe(
     corrected = corrections.apply(numpy.asarray(mean_pattern)[numpy.newaxis])[0]
     detector_intensity = inpaint_bad_pixels(corrected.astype(numpy.float64), usable_bad_pixels)
 
-    if far_field and bright_field_mad_threshold is not None:
+    if not exit_wave_propagation.is_near_field and bright_field_mad_threshold is not None:
         detector_intensity, _ = subtract_noise_floor(
             detector_intensity,
             bad_pixels=usable_bad_pixels,
@@ -523,7 +525,7 @@ def generate_average_pattern_probe(
     probe_pixel_geometry = geometry.get_pixel_geometry()
     array: ComplexArrayType
 
-    if far_field:
+    if not exit_wave_propagation.is_near_field:
         if detector_pixel_geometry is not None:
             _check_far_field_pitch(
                 geometry, detector_pixel_geometry, photon_wavelength_m, detector_distance_m, rtol
@@ -535,7 +537,7 @@ def generate_average_pattern_probe(
     else:
         if detector_pixel_geometry is None:
             raise ValueError(
-                'A near-field mean pattern needs the detector pitch, which sets the '
+                'An angular-spectrum mean pattern needs the detector pitch, which sets the '
                 'magnification it is demagnified by.'
             )
 
@@ -576,12 +578,18 @@ def _check_far_field_pitch(
     detector_distance_m: float,
     rtol: float,
 ) -> None:
-    """Raise unless the Fresnel transform's output pitch is the pitch *geometry* declares."""
-    implied_geometry = ProbeGeometry.from_far_field(
+    """Raise unless the Fresnel transform's output pitch is the pitch *geometry* declares.
+
+    Fraunhofer and Fresnel-transform propagation share that pitch, and the magnification
+    cancels from it.
+    """
+    implied_geometry = ProbeGeometry.from_detector(
         detector_pixel_geometry,
         ImageExtent(width_px=geometry.width_px, height_px=geometry.height_px),
+        exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
         wavelength_m=photon_wavelength_m,
-        distance_m=detector_distance_m,
+        detector_distance_m=detector_distance_m,
+        magnification=1.0,
     )
 
     if not numpy.isclose(

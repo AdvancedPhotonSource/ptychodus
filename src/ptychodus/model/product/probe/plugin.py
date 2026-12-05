@@ -227,5 +227,7 @@ class PluginProbeBuilder(ProbeEnsembleBuilder):
 
         # A model probe describes the beam's cross section; carry it into the exit frame.
         return transform_probe_to_exit_frame(
-            probes, geometry_provider.scattering_geometry, far_field=geometry_provider.far_field
+            probes,
+            geometry_provider.scattering_geometry,
+            near_field=geometry_provider.exit_wave_propagation.is_near_field,
         )

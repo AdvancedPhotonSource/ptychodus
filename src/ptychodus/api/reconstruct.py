@@ -21,13 +21,13 @@ from .diffraction import (
     DiffractionPatterns,
     FlatField,
 )
-from .geometry import ImageExtent
+from .geometry import ImageExtent, PixelGeometry
 from .interpolate import interpolate_at_indexes
 from .object import Object
 from .probe import ProbeEnsemble
 from .probe_positions import ProbePositionSequence, ProbePosition
 from .product import LossValue, Product
-from .propagate import compute_full_aperture_fresnel_number
+from .propagate import ExitWavePropagation, compute_full_aperture_fresnel_number
 from .scattering.geometry import find_scattering_issues
 from .typing import RealArrayType
 
@@ -57,6 +57,10 @@ class ReconstructInput:
     been corrected for, on the pattern grid; each is None when absent or already
     applied. A flat field is the detector's response, so a model prediction is
     multiplied by it and the background added to compare with the patterns.
+
+    `detector_pixel_geometry` is the pitch of the patterns as given, after any
+    preprocessing binning, or None when it is unknown. It is what lets a reconstructor
+    check the object pitch the product declares against the detector it describes.
     """
 
     diffraction_patterns: DiffractionPatterns
@@ -64,6 +68,7 @@ class ReconstructInput:
     product: Product
     background: DetectorBackground | None = None
     flat_field: FlatField | None = None
+    detector_pixel_geometry: PixelGeometry | None = None
 
 
 class TrainingDataFileWriter(FileWriter[ReconstructInput]):
@@ -487,6 +492,7 @@ def prepare_reconstruct_input(
         product,
         background=assembled_data.get_background(),
         flat_field=assembled_data.get_flat_field(),
+        detector_pixel_geometry=assembled_data.get_pixel_geometry(),
     )
 
 
@@ -494,16 +500,16 @@ def warn_if_scattering_geometry_unsupported(product: Product) -> None:
     """Log a warning for each way the product's geometry falls outside the exit-frame model.
 
     A transmission reconstructor reconstructs an off-axis product correctly only in the
-    exit frame, which needs far field, a single-slice object and beams crossing the
-    surface at a finite angle (:func:`ptychodus.api.scattering.geometry.find_scattering_issues`).
-    The reconstruction still runs; the warnings say what it will get wrong. A forward
-    geometry logs nothing.
+    exit frame, which needs Fraunhofer or Fresnel-transform propagation, a single-slice
+    object and beams crossing the surface at a finite angle
+    (:func:`ptychodus.api.scattering.geometry.find_scattering_issues`). The reconstruction
+    still runs; the warnings say what it will get wrong. A forward geometry logs nothing.
     """
     geometry = product.metadata.scattering_geometry
 
     for issue in find_scattering_issues(
         geometry,
-        far_field=product.metadata.far_field,
+        near_field=product.metadata.exit_wave_propagation.is_near_field,
         num_object_layers=product.object_.num_layers,
     ):
         logger.warning('%s geometry %s: %s', geometry.regime, geometry, issue.describe())
@@ -513,59 +519,47 @@ def warn_if_propagation_regime_disagrees(
     product: Product,
     *,
     far_field_fresnel_number: float = 1.0,
-    near_field_fresnel_number: float = 1.0,
 ) -> None:
-    """Warn when a product's declared propagation regime contradicts its own geometry.
+    """Warn when a Fraunhofer declaration drops a quadratic phase its geometry needs.
 
-    The regime is a declaration, so nothing stops it disagreeing with the geometry it
-    describes -- and the consequence is a reconstruction on the wrong sample-plane
-    sampling, which fails as a bad image rather than as an error. The object-plane
-    Fresnel number is the regime indicator: much less than one is far field, much
-    greater is near field. A far-field declaration is judged at the detector distance,
-    because its sampling does not depend on the magnification and a focus only curves
-    the probe; a near-field one at the demagnified distance ``z_d / M``.
+    Fraunhofer propagation is the Fresnel transform with the quadratic phase
+    ``exp(i pi x^2 / (lambda z_d))`` dropped. Both share an object pitch, so the
+    full-aperture Fresnel number of the object window at the detector distance decides
+    between them: Fraunhofer needs it small, the Fresnel transform is exact at any value.
+    The distance is the lab-frame one because a focus only curves the probe, which keeps
+    that curvature. The consequence of the wrong choice is a reconstruction on a model
+    missing that phase, which fails as a bad image rather than as an error.
 
     Raising `far_field_fresnel_number` tolerates a more transitional geometry before
-    objecting to a far-field declaration; lowering `near_field_fresnel_number` does the
-    same for a near-field one. Between the two the geometry is transitional and neither
-    declaration is questioned.
+    objecting. The other declarations are not judged here: the Fresnel transform holds at
+    any Fresnel number, and the angular spectrum is limited by its sampling number
+    (:func:`ptychodus.api.propagate.compute_sampling_numbers`) instead.
 
-    Degenerate geometry -- no probe, zero wavelength, detector at the focus -- is
-    reported by nothing and warns about nothing; this never raises.
+    Degenerate geometry -- no probe, zero wavelength -- is reported by nothing and warns
+    about nothing; this never raises.
     """
     metadata = product.metadata
 
+    if metadata.exit_wave_propagation is not ExitWavePropagation.FRAUNHOFER:
+        return
+
     try:
         probe_geometry = product.probes.get_geometry()
-        propagation_distance_m = (
-            metadata.detector_distance_m
-            if metadata.far_field
-            else metadata.detector_distance_m / metadata.magnification
-        )
         fresnel_number = compute_full_aperture_fresnel_number(
             probe_geometry.get_pixel_geometry(),
             ImageExtent(width_px=probe_geometry.width_px, height_px=probe_geometry.height_px),
             wavelength_m=metadata.photon_wavelength_m,
-            propagation_distance_m=propagation_distance_m,
+            propagation_distance_m=metadata.detector_distance_m,
         )
     except (ValueError, ZeroDivisionError):
         logger.debug('Product geometry is degenerate; skipping the propagation-regime check.')
         return
 
-    if metadata.far_field:
-        if fresnel_number > far_field_fresnel_number:
-            logger.warning(
-                'Product "%s" declares far-field propagation, but its object-plane '
-                'Fresnel number is %g, which indicates near field. The sample-plane '
-                'sampling follows the declaration, so verify it before reconstructing.',
-                metadata.name,
-                fresnel_number,
-            )
-    elif fresnel_number < near_field_fresnel_number:
+    if fresnel_number > far_field_fresnel_number:
         logger.warning(
-            'Product "%s" declares near-field propagation, but its object-plane '
-            'Fresnel number is %g, which indicates far field. The sample-plane '
-            'sampling follows the declaration, so verify it before reconstructing.',
+            'Product "%s" declares Fraunhofer propagation, but the Fresnel number of its '
+            'object window is %g, so the quadratic phase Fraunhofer drops matters. Declare '
+            'Fresnel-transform propagation, which keeps it at the same object pitch.',
             metadata.name,
             fresnel_number,
         )

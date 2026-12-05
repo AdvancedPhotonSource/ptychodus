@@ -24,6 +24,7 @@ from cdtools_fixtures import (
     make_product,
 )
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.object import Object, ObjectCenter
 from ptychodus.api.probe import ProbeEnsemble, ProbeGeometry
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
@@ -96,11 +97,13 @@ def test_the_detector_basis_is_the_far_field_pitch_of_the_probe_grid() -> None:
     detector_pixels = PixelGeometry(
         width_m=float(frame.detector_basis[0, 1]), height_m=float(frame.detector_basis[1, 0])
     )
-    implied = ProbeGeometry.from_far_field(
+    implied = ProbeGeometry.from_detector(
         detector_pixels,
         ImageExtent(width_px=PROBE_WIDTH_PX, height_px=PROBE_HEIGHT_PX),
+        exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
         wavelength_m=METADATA.photon_wavelength_m,
-        distance_m=METADATA.detector_distance_m,
+        detector_distance_m=METADATA.detector_distance_m,
+        magnification=1.0,
     )
     assert implied.pixel_width_m == pytest.approx(PIXEL_WIDTH_M)
     assert implied.pixel_height_m == pytest.approx(PIXEL_HEIGHT_M)
@@ -144,9 +147,17 @@ class TestVerifyProduct:
         """Does not raise; each refusal below changes one thing about this product."""
         verify_product(make_product())
 
-    def test_near_field_is_refused(self) -> None:
-        with pytest.raises(ValueError, match='far-field'):
-            verify_product(make_product(metadata=replace(METADATA, far_field=False)))
+    @pytest.mark.parametrize(
+        'exit_wave_propagation',
+        [ExitWavePropagation.FRESNEL_TRANSFORM, ExitWavePropagation.ANGULAR_SPECTRUM],
+    )
+    def test_anything_but_fraunhofer_is_refused(
+        self, exit_wave_propagation: ExitWavePropagation
+    ) -> None:
+        metadata = replace(METADATA, exit_wave_propagation=exit_wave_propagation)
+
+        with pytest.raises(ValueError, match='Fraunhofer'):
+            verify_product(make_product(metadata=metadata))
 
     def test_a_multislice_object_is_refused(self) -> None:
         with pytest.raises(ValueError, match='single-layer'):

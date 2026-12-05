@@ -23,6 +23,7 @@ pytest.importorskip('ptychi')
 from ptychodus.api.devices import Device  # noqa: E402
 from ptychodus.api.exit_codes import ExitCode  # noqa: E402
 from ptychodus.api.object import compute_uniform_layer_spacing_m  # noqa: E402
+from ptychodus.api.propagate import ExitWavePropagation  # noqa: E402
 from ptychodus.cli import reconstruct_batch_lamni  # noqa: E402
 from ptychodus.cli._batch_lamni_settings import (  # noqa: E402
     Batch,
@@ -154,13 +155,18 @@ def test_the_average_pattern_probe_is_the_standard_drivers() -> None:
     data = AssembledDiffractionData(
         numpy.arange(6), patterns, PixelGeometry(75e-6, 75e-6), numpy.zeros((32, 32), bool)
     )
-    geometry = ProbeGeometry.from_far_field(
-        data.get_pixel_geometry(), data.get_image_extent(), wavelength_m=1.24e-10, distance_m=2.0
+    geometry = ProbeGeometry.from_detector(
+        data.get_pixel_geometry(),
+        data.get_image_extent(),
+        exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
+        wavelength_m=1.24e-10,
+        detector_distance_m=2.0,
+        magnification=1.0,
     )
     common = dict(
         photon_wavelength_m=1.24e-10,
         detector_distance_m=2.0,
-        far_field=True,
+        exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
         focus_object_distance_m=-5e-4,
         probe_photon_count=1.0e6,
     )
@@ -584,31 +590,60 @@ def test_every_exported_name_resolves() -> None:
         assert hasattr(reconstruct_batch_lamni, name), name
 
 
-class TestNearFieldOverrides:
-    """The batch path declares the regime in its settings file, and defaults to far field."""
+class TestExitWavePropagationOverrides:
+    """The batch path declares the exit-wave propagation in its settings file."""
 
     def test_both_keys_default_to_unset(self) -> None:
-        # None, not False: an existing batch file stays exactly as far field as it was.
+        # Unset defers to the diffraction file, then to Fraunhofer.
         overrides = _settings().metadata_overrides
 
-        assert overrides.far_field is None
+        assert overrides.exit_wave_propagation is None
         assert overrides.focus_object_distance_m is None
 
     def test_the_keys_round_trip_through_yaml(self) -> None:
         settings = _settings("""
 metadata_overrides:
-  far_field: false
+  exit_wave_propagation: angular_spectrum
   focus_object_distance_m: -0.0008
 """)
 
-        assert settings.metadata_overrides.far_field is False
+        assert (
+            settings.metadata_overrides.exit_wave_propagation
+            is ExitWavePropagation.ANGULAR_SPECTRUM
+        )
         assert settings.metadata_overrides.focus_object_distance_m == pytest.approx(-8.0e-4)
 
-    def test_no_defocus_is_preset(self) -> None:
-        """Unset, the focus is estimated per scan in far field and required in near field."""
+    def test_the_fresnel_transform_is_read_as_the_enum(self) -> None:
         settings = _settings("""
 metadata_overrides:
+  exit_wave_propagation: fresnel_transform
+""")
+
+        assert (
+            settings.metadata_overrides.exit_wave_propagation
+            is ExitWavePropagation.FRESNEL_TRANSFORM
+        )
+
+    def test_an_unknown_propagation_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match='exit_wave_propagation'):
+            _settings("""
+metadata_overrides:
+  exit_wave_propagation: near
+""")
+
+    def test_the_far_field_key_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match='far_field'):
+            _settings("""
+metadata_overrides:
   far_field: false
+""")
+
+    def test_no_defocus_is_preset(self) -> None:
+        """Unset, the focus is estimated per scan, except under the angular spectrum, which
+        requires it."""
+        settings = _settings("""
+metadata_overrides:
+  exit_wave_propagation: angular_spectrum
 """)
 
         assert settings.metadata_overrides.focus_object_distance_m is None

@@ -223,9 +223,11 @@ def _reconstruct(
     product = load_product(StandardFileLayout.PRODUCT.path(input_directory))
 
     if resolved is None:
-        # The stock algorithm follows the propagation regime, which only the product states.
+        # The stock algorithm follows the exit-wave propagation, which only the product states.
         try:
-            resolved = default_reconstruction(libraries, far_field=product.metadata.far_field)
+            resolved = default_reconstruction(
+                libraries, exit_wave_propagation=product.metadata.exit_wave_propagation
+            )
         except ValueError as exc:
             stream.emit_failure(exc)
             logger.exception('No options, and no default to fall back to.')

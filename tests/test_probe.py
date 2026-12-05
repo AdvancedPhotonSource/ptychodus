@@ -30,7 +30,7 @@ from ptychodus.api.probe import (
     resample_probe_ensemble,
     shift_probe,
 )
-from ptychodus.api.propagate import PropagatedWavefield
+from ptychodus.api.propagate import ExitWavePropagation, PropagatedWavefield
 from ptychodus.api.constants import PI, TWO_PI_J
 
 
@@ -290,19 +290,41 @@ class TestEstimateProbeEntropy:
         assert narrow.spectral_entropy > broad.spectral_entropy
 
 
-class TestProbeGeometryFromFarField:
-    """The Fraunhofer sample-plane relation dx_sample = lambda * |z| / (N * dx_detector)."""
+def _from_detector(
+    detector: PixelGeometry,
+    extent: ImageExtent,
+    exit_wave_propagation: ExitWavePropagation,
+    *,
+    wavelength_m: float = 1.0e-10,
+    detector_distance_m: float = 1.0,
+    magnification: float = 1.0,
+) -> ProbeGeometry:
+    return ProbeGeometry.from_detector(
+        detector,
+        extent,
+        exit_wave_propagation=exit_wave_propagation,
+        wavelength_m=wavelength_m,
+        detector_distance_m=detector_distance_m,
+        magnification=magnification,
+    )
 
-    def test_returns_expected_pixel_size_for_square_setup(self) -> None:
+
+class TestProbeGeometryFromDetector:
+    """Fraunhofer and the Fresnel transform sample dx_sample = lambda |z_d| / (N dx_detector);
+    the angular spectrum projects dx_sample = dx_detector / M, which at M = 1 is the
+    identity -- the case the Fourier relation cannot express."""
+
+    def test_fraunhofer_pixel_size_for_square_setup(self) -> None:
         detector = PixelGeometry(width_m=75e-6, height_m=75e-6)
         wavelength_m = 1.55e-10
         distance_m = 0.1
 
-        geometry = ProbeGeometry.from_far_field(
+        geometry = _from_detector(
             detector,
             ImageExtent(width_px=256, height_px=256),
+            ExitWavePropagation.FRAUNHOFER,
             wavelength_m=wavelength_m,
-            distance_m=distance_m,
+            detector_distance_m=distance_m,
         )
 
         expected_pixel_m = wavelength_m * distance_m / (256 * 75e-6)
@@ -311,16 +333,17 @@ class TestProbeGeometryFromFarField:
         numpy.testing.assert_allclose(geometry.pixel_width_m, expected_pixel_m, rtol=1.0e-12)
         numpy.testing.assert_allclose(geometry.pixel_height_m, expected_pixel_m, rtol=1.0e-12)
 
-    def test_maps_each_axis_independently_for_non_square(self) -> None:
+    def test_fraunhofer_maps_each_axis_independently_for_non_square(self) -> None:
         detector = PixelGeometry(width_m=50e-6, height_m=100e-6)
         wavelength_m = 1.0e-10
         distance_m = 2.0
 
-        geometry = ProbeGeometry.from_far_field(
+        geometry = _from_detector(
             detector,
             ImageExtent(width_px=256, height_px=128),
+            ExitWavePropagation.FRAUNHOFER,
             wavelength_m=wavelength_m,
-            distance_m=distance_m,
+            detector_distance_m=distance_m,
         )
 
         assert geometry.height_px == 128
@@ -332,30 +355,44 @@ class TestProbeGeometryFromFarField:
             geometry.pixel_height_m, wavelength_m * distance_m / (128 * 100e-6), rtol=1.0e-12
         )
 
-    def test_negative_distance_uses_magnitude(self) -> None:
+    def test_fraunhofer_negative_distance_uses_magnitude(self) -> None:
         detector = PixelGeometry(width_m=75e-6, height_m=75e-6)
-        wavelength_m = 1.55e-10
         extent = ImageExtent(width_px=256, height_px=256)
 
-        forward = ProbeGeometry.from_far_field(
-            detector, extent, wavelength_m=wavelength_m, distance_m=0.1
-        )
-        backward = ProbeGeometry.from_far_field(
-            detector, extent, wavelength_m=wavelength_m, distance_m=-0.1
+        forward, backward = (
+            _from_detector(
+                detector,
+                extent,
+                ExitWavePropagation.FRAUNHOFER,
+                wavelength_m=1.55e-10,
+                detector_distance_m=distance_m,
+            )
+            for distance_m in (0.1, -0.1)
         )
 
         assert forward == backward
 
+    def test_fresnel_transform_shares_the_fraunhofer_geometry_whatever_the_magnification(
+        self,
+    ) -> None:
+        detector = PixelGeometry(width_m=75e-6, height_m=50e-6)
+        extent = ImageExtent(width_px=256, height_px=192)
 
-class TestProbeGeometryFromNearField:
-    """The geometric projection dx_sample = dx_detector / M, which at M = 1 is the
-    identity -- the case the far-field relation cannot express."""
+        fraunhofer = _from_detector(detector, extent, ExitWavePropagation.FRAUNHOFER)
+        fresnel = _from_detector(
+            detector, extent, ExitWavePropagation.FRESNEL_TRANSFORM, magnification=200.0
+        )
 
-    def test_returns_expected_pixel_size_for_square_setup(self) -> None:
+        assert fresnel == fraunhofer
+
+    def test_angular_spectrum_pixel_size_for_square_setup(self) -> None:
         detector = PixelGeometry(width_m=75e-6, height_m=75e-6)
 
-        geometry = ProbeGeometry.from_near_field(
-            detector, ImageExtent(width_px=256, height_px=256), magnification=200.0
+        geometry = _from_detector(
+            detector,
+            ImageExtent(width_px=256, height_px=256),
+            ExitWavePropagation.ANGULAR_SPECTRUM,
+            magnification=200.0,
         )
 
         assert geometry.width_px == 256
@@ -363,11 +400,14 @@ class TestProbeGeometryFromNearField:
         numpy.testing.assert_allclose(geometry.pixel_width_m, 75e-6 / 200.0, rtol=1.0e-12)
         numpy.testing.assert_allclose(geometry.pixel_height_m, 75e-6 / 200.0, rtol=1.0e-12)
 
-    def test_maps_each_axis_independently_for_non_square(self) -> None:
+    def test_angular_spectrum_maps_each_axis_independently_for_non_square(self) -> None:
         detector = PixelGeometry(width_m=50e-6, height_m=100e-6)
 
-        geometry = ProbeGeometry.from_near_field(
-            detector, ImageExtent(width_px=256, height_px=128), magnification=4.0
+        geometry = _from_detector(
+            detector,
+            ImageExtent(width_px=256, height_px=128),
+            ExitWavePropagation.ANGULAR_SPECTRUM,
+            magnification=4.0,
         )
 
         assert geometry.width_px == 256
@@ -375,12 +415,12 @@ class TestProbeGeometryFromNearField:
         numpy.testing.assert_allclose(geometry.pixel_width_m, 50e-6 / 4.0, rtol=1.0e-12)
         numpy.testing.assert_allclose(geometry.pixel_height_m, 100e-6 / 4.0, rtol=1.0e-12)
 
-    def test_unity_magnification_returns_the_detector_pitch(self) -> None:
+    def test_angular_spectrum_at_unity_magnification_returns_the_detector_pitch(self) -> None:
         """Parallel-beam near field: the object grid is the detector grid."""
         detector = PixelGeometry(width_m=75e-6, height_m=50e-6)
 
-        geometry = ProbeGeometry.from_near_field(
-            detector, ImageExtent(width_px=64, height_px=64), magnification=1.0
+        geometry = _from_detector(
+            detector, ImageExtent(width_px=64, height_px=64), ExitWavePropagation.ANGULAR_SPECTRUM
         )
 
         numpy.testing.assert_allclose(geometry.pixel_width_m, detector.width_m, rtol=1.0e-12)

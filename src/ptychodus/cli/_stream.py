@@ -63,7 +63,11 @@ from ptychodus.api.preprocess.diffraction import BinningStep, DiffractionPrepPip
 from ptychodus.api.probe import ProbeEnsemble, ProbeGeometry, ProbeGeometryProvider
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
-from ptychodus.api.propagate import ProductGeometry, compute_product_geometry
+from ptychodus.api.propagate import (
+    ExitWavePropagation,
+    ProductGeometry,
+    compute_product_geometry,
+)
 from ptychodus.api.reconstruct import (
     ReconstructOutput,
     Reconstructor,
@@ -810,7 +814,7 @@ class ScanSnapshot(ProbeGeometryProvider, ObjectGeometryProvider):
             exposure_time_s=self.metadata.exposure_time_s,
             detector_distance_m=self.metadata.detector_distance_m,
             focus_object_distance_m=self.metadata.focus_object_distance_m,
-            far_field=self.metadata.far_field,
+            exit_wave_propagation=self.metadata.exit_wave_propagation,
             detector_extent=self._detector_extent,
             detector_pixel_geometry=self._detector_pixel_geometry,
         )
@@ -820,8 +824,8 @@ class ScanSnapshot(ProbeGeometryProvider, ObjectGeometryProvider):
         return self.metadata.detector_distance_m
 
     @property
-    def far_field(self) -> bool:
-        return self.metadata.far_field
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        return self.metadata.exit_wave_propagation
 
     @property
     def focus_object_distance_m(self) -> float:
@@ -849,7 +853,7 @@ class ScanSnapshot(ProbeGeometryProvider, ObjectGeometryProvider):
 
     @property
     def exit_wave_propagation_distance_m(self) -> float:
-        if self.metadata.far_field:
+        if not self.metadata.exit_wave_propagation.is_near_field:
             return self.metadata.detector_distance_m
 
         return self._derived().object_plane_propagation_distance_m
@@ -1185,8 +1189,8 @@ def estimate_product(
 
     1. The incident beam -- photon count and mean transmission -- from the detector sums,
        corrected for beam decay by the positions' I0.
-    2. When the configuration states no focus, the patterns are far field and the moments
-       were binned, the parallax defocus; a resolved estimate sets the focus, and an
+    2. When the configuration states no focus, the propagation is Fraunhofer or the
+       Fresnel transform, and the moments were binned, the parallax defocus; a resolved estimate sets the focus, and an
        unresolved one leaves it at zero. Given the scan's *assembled_data* and the
        configuration's `defocus_estimate` of `autofocus`, a resolved defocus is first
        refined by :func:`~ptychodus.api.defocus.estimate_defocus_by_autofocus`.
@@ -1208,7 +1212,7 @@ def estimate_product(
     )
 
     if (
-        metadata.far_field
+        not metadata.exit_wave_propagation.is_near_field
         and configuration.focus_object_distance_m is None
         and moments.binning is not None
     ):

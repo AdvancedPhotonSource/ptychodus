@@ -40,7 +40,10 @@ class ProductSettings(Observable, Observer):
         # and unrelated to the scattering geometry below.
         self.tilt_angle_deg = self._group.create_real_parameter('TiltAngleInDegrees', 0.0)
         self.polarization = self._group.create_string_parameter('Polarization', '')
-        self.far_field = self._group.create_boolean_parameter('FarField', True)
+        # An ExitWavePropagation value; an unknown one reads as Fraunhofer.
+        self.exit_wave_propagation = self._group.create_string_parameter(
+            'ExitWavePropagation', 'fraunhofer'
+        )
         # Zero means the I0 the probe positions carry is uncalibrated.
         self.i0_photons_per_count = self._group.create_real_parameter(
             'I0PhotonsPerCount', 0.0, minimum=0.0
@@ -58,8 +61,8 @@ class ProductSettings(Observable, Observer):
         )
 
         # Measure the defocus from the parallax between bright-field images when a new
-        # far-field product states no focus, which sets focus_object_distance_m above, the
-        # one statement of the defocus. On by default, because the defocus is a guess no
+        # product that is not near field states no focus, which sets focus_object_distance_m
+        # above, the one statement of the defocus. On by default, because the defocus is a guess no
         # instrument knows in advance; it costs one binned pass over the patterns.
         self.estimate_defocus_from_parallax = self._group.create_boolean_parameter(
             'EstimateDefocusFromParallax', True

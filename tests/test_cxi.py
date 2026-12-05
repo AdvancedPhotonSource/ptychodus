@@ -42,6 +42,7 @@ from ptychodus.api.io import (
     save_product,
 )
 from ptychodus.api.product import Product, ProductMetadata
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.reconstruct import ReconstructInput, prepare_reconstruct_input
 from ptychodus.api.plugins import ProductProbePositionFileReader
 from ptychodus.plugins.cxi_file import CXIDiffractionFileReader, CXIProductFileIO
@@ -182,6 +183,24 @@ def test_every_variant_reads_back_the_whole_product(tmp_path: Path, variant: CXI
         product.probe_positions.get_coordinates_x_m(),
     )
     assert list(loaded.losses) == list(product.losses)
+
+
+@pytest.mark.parametrize(
+    ('far_field', 'expected'),
+    [(True, ExitWavePropagation.FRAUNHOFER), (False, ExitWavePropagation.ANGULAR_SPECTRUM)],
+)
+def test_the_legacy_far_field_flag_is_read(
+    tmp_path: Path, far_field: bool, expected: ExitWavePropagation
+) -> None:
+    path = tmp_path / 'product.cxi'
+    save_cxi_product(path, _make_product())
+
+    with h5py.File(path, 'r+') as h5_file:
+        entry = h5_file['entry_1']
+        del entry[CXIFileKeys.EXIT_WAVE_PROPAGATION]
+        entry.create_dataset('ptychodus/far_field', data=far_field)
+
+    assert load_cxi_product(path).metadata.exit_wave_propagation is expected
 
 
 def test_sharp_layout_warns_when_it_drops_modes(

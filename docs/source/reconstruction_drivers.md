@@ -61,7 +61,7 @@ The remaining arguments fall into four groups.
 : What the initial object is generated from. `stxm_dpc` (the default) reads the transmission and phase gradients of the patterns by STXM differential phase contrast; `uniform` takes the mean transmission alone. Near-field data and Bragg or Laue geometry always generate a uniform object, and STXM-DPC falls back to uniform with a warning when the patterns give it nothing to work with. Either is scaled to the mean amplitude transmission the patterns imply, so the exit wave predicts the detector sums recorded.
 
 `--focus-object-distance-m`
-: The signed focus position, negative upstream of the object. Its negation is the defocus every generated initial probe is propagated to, the average-pattern cold start included, and in near field it sets the magnification besides. Unset, it is read from the data file; failing that, far field estimates it from the data (below) and near field stops with an error, since nothing measures it there (0 states a parallel beam).
+: The signed focus position, negative upstream of the object. Its negation is the defocus every generated initial probe is propagated to, the average-pattern cold start included, and under angular-spectrum (near-field) propagation it sets the magnification besides. Unset, it is read from the data file; failing that, Fraunhofer and Fresnel-transform propagation estimate it from the data (below) and the angular spectrum stops with an error, since nothing measures it there (0 states a parallel beam).
 
 `--parallax-bin-size-px`, `--parallax-min-significance`, `--parallax-min-defocus-dof`
 : When far-field data states no focus, the defocus is measured from the parallax between bright-field images, as the GUI's **Estimate Defocus** does (see [Measuring the Defocus](initial_guesses.md#measuring-the-defocus)), at the cost of one binned pass over the patterns. It is applied only when resolved by the significance and depth-of-focus thresholds; otherwise the focus is zero and a warning says so. Stating `--focus-object-distance-m`, 0 included, skips the measurement.
@@ -108,7 +108,7 @@ fly054-prepared/
 
 ## Choosing the algorithm
 
-With no `--options`, a driver runs stock LSQML, or BH for a near-field product. To run anything else, or to change any reconstruction option, pass an options document.
+With no `--options`, a driver runs stock LSQML, or BH for an angular-spectrum (near-field) product. To run anything else, or to change any reconstruction option, pass an options document.
 
 Obtain one by asking a driver to print the defaults:
 
@@ -252,7 +252,7 @@ $ ptychodus-reconstruct -i ./fly054-prepared -o ./fly054
 
 The split lets the preparation run where the raw data are, on a beamline workstation, and the reconstruction run where the GPUs are. It also lets one scan be reconstructed several times with different options without assembling the raw data again, which for a large scan is most of the wall-clock time. Every argument that shapes the data or the initial guesses — cropping, filtering, geometry, `--seed`, the probe options, `--options` and `--num-sync-epochs` — takes effect at preparation, and the options are carried into the prepared directory.
 
-`ptychodus-reconstruct` reads no raw beamline files and knows nothing about any instrument. It takes its options from the prepared directory's `reconstruct_options.yaml` unless `--options` names another document, and falls back to stock pty-chi LSQML, or BH for a near-field product, when there is neither. The document names the library, so the same prepared directory reconstructs with any installed library — `--print-options cdtools` writes cdtools' defaults, for one — and a trainable reconstructor loads the `model` file the directory holds. The input directory is never modified, and the output must be a different directory, since the final `product.h5` would otherwise overwrite the initial one. `--dry-run` loads and pairs the inputs and reports what would run.
+`ptychodus-reconstruct` reads no raw beamline files and knows nothing about any instrument. It takes its options from the prepared directory's `reconstruct_options.yaml` unless `--options` names another document, and falls back to stock pty-chi LSQML, or BH for an angular-spectrum (near-field) product, when there is neither. The document names the library, so the same prepared directory reconstructs with any installed library — `--print-options cdtools` writes cdtools' defaults, for one — and a trainable reconstructor loads the `model` file the directory holds. The input directory is never modified, and the output must be a different directory, since the final `product.h5` would otherwise overwrite the initial one. `--dry-run` loads and pairs the inputs and reports what would run.
 
 `ptychodus-reconstruct-subprocess` reconstructs the same input for a launching process. It reports progress as newline-delimited JSON — one object per line: `started`, naming the `library` and `algorithm`; `epoch`, for each product it yields with its `num_epochs` goal; `checkpoint`; `finished` — which makes it usable as a child process of a launcher that wants to follow a reconstruction. Use `--event-file` to send that stream to a file and leave standard output alone.
 

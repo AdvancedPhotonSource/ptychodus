@@ -22,6 +22,7 @@ import pytest
 from ptychodus.api.defocus import AutofocusEstimate, ParallaxEstimate
 from ptychodus.api.probe_positions import ProbePositionSequence
 from ptychodus.api.product import ProductMetadata
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.model.settings import SettingsRegistry
 from ptychodus.model.product import ProductAPI
 from ptychodus.model.product.settings import ProductSettings
@@ -34,6 +35,8 @@ from parallax_scan_fixtures import (
     make_positions,
     simulate_scan,
 )
+
+_NEAR_FIELD_METADATA = replace(METADATA, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM)
 
 
 class _InlineTaskManager(TaskManager):
@@ -125,7 +128,7 @@ def test_an_unresolved_parallax_leaves_the_focus_position_alone() -> None:
 
 
 def test_near_field_data_is_refused() -> None:
-    item, results = _estimate(2.0e-3, replace(METADATA, far_field=False))
+    item, results = _estimate(2.0e-3, _NEAR_FIELD_METADATA)
 
     assert results == [(None, False)]
     item.get_metadata_item.return_value.focus_object_distance_m.set_value.assert_not_called()
@@ -201,12 +204,20 @@ def test_the_setting_measures_a_product_that_states_no_focus() -> None:
     estimate.assert_called_once_with(0, block=True)
 
 
+def test_the_setting_measures_a_fresnel_transform_product_as_fraunhofer() -> None:
+    """The Fresnel transform shares the far-field sampling the parallax is measured on."""
+    metadata = replace(METADATA, exit_wave_propagation=ExitWavePropagation.FRESNEL_TRANSFORM)
+    estimate = _maybe_estimate(enabled=True, metadata=metadata)
+
+    estimate.assert_called_once_with(0, block=True)
+
+
 @pytest.mark.parametrize(
     ('kwargs', 'reason'),
     [
         ({'enabled': False}, 'the setting is off'),
         ({'enabled': True, 'metadata': _stated(5.0e-3)}, 'the product states a focus'),
-        ({'enabled': True, 'metadata': replace(METADATA, far_field=False)}, 'near field'),
+        ({'enabled': True, 'metadata': _NEAR_FIELD_METADATA}, 'near field'),
         ({'enabled': True, 'has_dataset': False}, 'no data is bound'),
     ],
 )

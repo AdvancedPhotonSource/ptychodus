@@ -24,6 +24,7 @@ from .fourier import fourier_shift_2d
 from .geometry import PixelGeometry
 from .interpolate import resample_complex_on_grid
 from .probe import ProbeGeometry
+from .propagate import ExitWavePropagation
 from .probe_positions import (
     ProbePosition,
     ProbePositionSequence,
@@ -192,17 +193,18 @@ class ObjectGeometryProvider(ABC):
     def exit_wave_propagation_distance_m(self) -> float:
         """Distance an object generator propagates the exit wave to the detector.
 
-        The lab-frame detector distance in far field, where the probe carries its own
-        curvature and the magnification cancels from the sampling; ``z_d / M``, the
-        equivalent parallel-beam distance, in near field. The two agree without a focusing
-        optic. Declared here so that a generator reads the experiment's own value rather than
-        carrying a duplicate setting that nothing keeps in step.
+        The lab-frame detector distance under Fraunhofer and Fresnel-transform propagation,
+        where the probe carries its own curvature and the magnification cancels from the
+        sampling; ``z_d / M``, the equivalent parallel-beam distance, under the angular
+        spectrum. The two agree without a focusing optic. Declared here so that a generator
+        reads the experiment's own value rather than carrying a duplicate setting that
+        nothing keeps in step.
         """
 
     @property
     @abstractmethod
-    def far_field(self) -> bool:
-        """Whether the detector records the Fraunhofer diffraction pattern."""
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        """How the exit wave reaches the detector, which fixes the object's grid."""
 
     @abstractmethod
     def get_probe_positions(self) -> Sequence[ProbePosition]:

@@ -25,6 +25,7 @@ from ptychodus.api.geometry import (
 )
 from ptychodus.api.plugins import PluginCatalog, PluginList, PluginRegistry
 from ptychodus.api.probe import Probe, ProbeGeometry, ProbeGeometryProvider
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.simulate.probe import (
     FresnelZonePlate,
     KirkpatrickBaezMirrorPreset,
@@ -54,11 +55,11 @@ class _Provider(ProbeGeometryProvider):
         self,
         *,
         pixel_size_m: float = 1.0e-7,
-        far_field: bool = True,
+        exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
         focus_object_distance_m: float = 0.0,
     ) -> None:
         self._pixel_size_m = pixel_size_m
-        self._far_field = far_field
+        self._exit_wave_propagation = exit_wave_propagation
         self._focus_object_distance_m = focus_object_distance_m
 
     def get_assembled_data(self) -> AssembledDiffractionData | None:
@@ -72,8 +73,8 @@ class _Provider(ProbeGeometryProvider):
         return 1.0
 
     @property
-    def far_field(self) -> bool:
-        return self._far_field
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        return self._exit_wave_propagation
 
     @property
     def focus_object_distance_m(self) -> float:
@@ -343,12 +344,14 @@ _PROPAGATION_DISTANCE_M = 5.0e-6
 _LATTICE_PIXEL_M = 2.0**-23
 
 
-@pytest.mark.parametrize('far_field', [True, False])
-def test_a_unit_zernike_expansion_is_the_disk(registry: PluginRegistry, far_field: bool) -> None:
+@pytest.mark.parametrize('exit_wave_propagation', list(ExitWavePropagation))
+def test_a_unit_zernike_expansion_is_the_disk(
+    registry: PluginRegistry, exit_wave_propagation: ExitWavePropagation
+) -> None:
     """The same footprint, defocus and propagation, rim pixels included."""
     provider = _Provider(
         pixel_size_m=_LATTICE_PIXEL_M,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         focus_object_distance_m=_FOCUS_OBJECT_DISTANCE_M,
     )
     update = {'diameter_m': 10 * _LATTICE_PIXEL_M, 'propagation_distance_m': 0.0}
@@ -398,12 +401,15 @@ def test_a_far_field_zernike_is_curved_by_the_defocus_then_propagated(
     numpy.testing.assert_allclose(probe.get_array(), expected.get_array(), rtol=1e-12, atol=0.0)
 
 
-@pytest.mark.parametrize('far_field', [True, False])
+@pytest.mark.parametrize('exit_wave_propagation', list(ExitWavePropagation))
 def test_a_hermite_gauss_beam_is_framed_like_an_optic_then_propagated(
-    registry: PluginRegistry, far_field: bool
+    registry: PluginRegistry, exit_wave_propagation: ExitWavePropagation
 ) -> None:
     """At the defocus, its focus's spherical wave divided out in near field, then moved."""
-    provider = _Provider(far_field=far_field, focus_object_distance_m=_FOCUS_OBJECT_DISTANCE_M)
+    provider = _Provider(
+        exit_wave_propagation=exit_wave_propagation,
+        focus_object_distance_m=_FOCUS_OBJECT_DISTANCE_M,
+    )
     generator = registry.probe_generators.get_strategy_by_name('hermite_gauss')
     options = generator.get_default_options().model_copy(
         update={
@@ -424,7 +430,7 @@ def test_a_hermite_gauss_beam_is_framed_like_an_optic_then_propagated(
     )
     framed = to_reconstruction_frame(
         beam,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         photon_wavelength_m=provider.photon_wavelength_m,
         defocus_distance_m=provider.defocus_distance_m,
     )

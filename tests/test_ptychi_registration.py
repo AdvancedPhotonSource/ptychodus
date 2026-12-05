@@ -224,14 +224,20 @@ def test_carried_maps_reach_ptychi_as_its_detector_response(probe_px: int) -> No
 class TestDetectorResponse:
     _SHAPE = (4, 5)
 
-    def _parameters(self, **maps: numpy.ndarray) -> ReconstructInput:
+    def _parameters(
+        self,
+        *,
+        background: numpy.ndarray | None = None,
+        flat_field: numpy.ndarray | None = None,
+    ) -> ReconstructInput:
         bad_pixels = numpy.zeros(self._SHAPE, dtype=bool)
         bad_pixels[0, 0] = True
         return ReconstructInput(
             diffraction_patterns=numpy.zeros((1, *self._SHAPE)),
             bad_pixels=bad_pixels,
             product=_product(_smooth_probe(16), [(0.0, 0.0)]),
-            **maps,
+            background=background,
+            flat_field=flat_field,
         )
 
     def test_no_maps_is_no_response(self) -> None:

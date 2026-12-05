@@ -31,6 +31,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ptychodus.api.affine import AffineTransform
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.plugins.aps31id_lamni.scan_directory import locate_scan_directory
 from ptychodus.plugins.aps31id_lamni.scan_table import APS31IDEScanRecord
 
@@ -176,11 +177,12 @@ class MetadataOverrides(_Section):
     probe_energy_eV: float | None = None  # noqa: N815
     probe_photon_count: float | None = None
     tomography_angle_deg: float | None = None
-    # Near field is opt-in: None leaves every existing batch far field, as it was.
-    far_field: bool | None = None
+    # Unset, it is read from the file, else Fraunhofer.
+    exit_wave_propagation: ExitWavePropagation | None = None
     # Signed, origin at the object, so a focus upstream is negative: the one statement of
     # the defocus, which the simulated probe is built at the negation of. Unset, it is read
-    # from the file, else estimated per scan in far field; near field requires it.
+    # from the file, else estimated per scan unless the propagation is angular_spectrum,
+    # which requires it.
     focus_object_distance_m: float | None = None
 
 

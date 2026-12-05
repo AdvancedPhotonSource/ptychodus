@@ -211,19 +211,19 @@ class ScatteringGeometry:
 def find_scattering_issues(
     geometry: ScatteringGeometry,
     *,
-    far_field: bool,
+    near_field: bool,
     num_object_layers: int = 1,
     grazing_sine_floor: float = 1.0e-6,
 ) -> tuple[ScatteringIssue, ...]:
     """The ways *geometry* falls outside what the exit-frame model supports.
 
     A forward geometry has none: it is ordinary transmission ptychography. Off axis, the
-    model is far field and thin sample, and needs both beams to cross the surface at a
-    finite angle.
+    model needs the Fourier relation of Fraunhofer or Fresnel-transform propagation and a
+    thin sample, and needs both beams to cross the surface at a finite angle.
 
     Args:
         geometry: Exit-beam and surface directions.
-        far_field: Declared propagation regime.
+        near_field: Whether the product declares angular-spectrum propagation.
         num_object_layers: Slices in the object; more than one is a multislice model.
         grazing_sine_floor: Sine of the angle between a beam and the surface at or below
             which the beam counts as grazing. Raising it flags more nearly grazing
@@ -234,7 +234,7 @@ def find_scattering_issues(
 
     issues: list[ScatteringIssue] = []
 
-    if not far_field:
+    if near_field:
         issues.append(ScatteringIssue.NEAR_FIELD)
 
     if num_object_layers > 1:

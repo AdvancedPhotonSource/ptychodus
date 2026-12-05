@@ -25,9 +25,9 @@ from .preprocess.diffraction import inpaint_bad_pixels
 from .preprocess.noise import subtract_noise_floor
 from .probe_positions import ProbePosition
 from .propagate import (
+    ExitWavePropagation,
     PropagatedWavefield,
-    compute_far_field_pixel_geometry,
-    compute_near_field_pixel_geometry,
+    compute_object_plane_pixel_geometry,
     intensity,
 )
 from .scattering.geometry import ScatteringGeometry
@@ -920,39 +920,31 @@ class ProbeGeometry:
     pixel_height_m: float
 
     @classmethod
-    def from_far_field(
+    def from_detector(
         cls,
         detector_pixel_geometry: PixelGeometry,
         image_extent: ImageExtent,
         *,
+        exit_wave_propagation: ExitWavePropagation,
         wavelength_m: float,
-        distance_m: float,
-    ) -> ProbeGeometry:
-        """Sample-plane probe geometry from the Fraunhofer relation ``dx_sample = lambda * |z| / (N * dx_detector)``."""
-        pixel_geometry = compute_far_field_pixel_geometry(
-            detector_pixel_geometry,
-            image_extent,
-            wavelength_m=wavelength_m,
-            propagation_distance_m=distance_m,
-        )
-        return cls(
-            width_px=image_extent.width_px,
-            height_px=image_extent.height_px,
-            pixel_width_m=pixel_geometry.width_m,
-            pixel_height_m=pixel_geometry.height_m,
-        )
-
-    @classmethod
-    def from_near_field(
-        cls,
-        detector_pixel_geometry: PixelGeometry,
-        image_extent: ImageExtent,
-        *,
+        detector_distance_m: float,
         magnification: float,
     ) -> ProbeGeometry:
-        """Sample-plane probe geometry from the geometric projection ``dx_sample = dx_detector / M``."""
-        pixel_geometry = compute_near_field_pixel_geometry(
-            detector_pixel_geometry, magnification=magnification
+        """Sample-plane probe geometry under a declared exit-wave propagation.
+
+        Fraunhofer and Fresnel-transform propagation sample the Fourier relation
+        ``dx_sample = lambda |z_d| / (N dx_detector)``, where the magnification cancels;
+        the angular spectrum projects the detector pixel back, ``dx_sample = dx_detector / M``.
+        The magnification is required so that a cone beam cannot default to ``M = 1``. See
+        :func:`ptychodus.api.propagate.compute_object_plane_pixel_geometry`.
+        """
+        pixel_geometry = compute_object_plane_pixel_geometry(
+            detector_pixel_geometry,
+            image_extent,
+            exit_wave_propagation=exit_wave_propagation,
+            wavelength_m=wavelength_m,
+            detector_distance_m=detector_distance_m,
+            magnification=magnification,
         )
         return cls(
             width_px=image_extent.width_px,
@@ -1047,8 +1039,8 @@ class ProbeGeometryProvider(ABC):
 
     @property
     @abstractmethod
-    def far_field(self) -> bool:
-        """Whether the detector records the Fraunhofer diffraction pattern."""
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        """How the exit wave reaches the detector, which fixes the probe's frame and grid."""
 
     @property
     @abstractmethod

@@ -74,6 +74,7 @@ from ptychodus.api.probe import Probe, ProbeEnsemble, ProbeGeometry
 from ptychodus.api.probe_positions import ProbePosition
 from ptychodus.api.product import Product
 from ptychodus.api.propagate import (
+    ExitWavePropagation,
     FresnelTransformPropagator,
     PropagatorParameters,
     compute_far_field_pixel_geometry,
@@ -324,8 +325,8 @@ class CaseGeometryProvider(ObjectGeometryProvider):
         return self._case.distance_m
 
     @property
-    def far_field(self) -> bool:
-        return True
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        return ExitWavePropagation.FRAUNHOFER
 
     def get_probe_positions(self) -> Sequence[ProbePosition]:
         return self._case.reference.probe_positions

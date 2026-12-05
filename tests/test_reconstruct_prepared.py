@@ -27,6 +27,7 @@ from ptychodus.api.object import Object, ObjectCenter  # noqa: E402
 from ptychodus.api.probe import ProbeEnsemble  # noqa: E402
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence  # noqa: E402
 from ptychodus.api.product import Product, ProductMetadata  # noqa: E402
+from ptychodus.api.propagate import ExitWavePropagation  # noqa: E402
 from ptychodus.api.io import load_product, save_product  # noqa: E402
 from ptychodus.api.processing import RunState  # noqa: E402
 from ptychodus.api.reconstruct import ReconstructInput, ReconstructOutput  # noqa: E402
@@ -77,7 +78,9 @@ def _assembled_data() -> AssembledDiffractionData:
     )
 
 
-def _product(*, far_field: bool = True) -> Product:
+def _product(
+    *, exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER
+) -> Product:
     rng = numpy.random.default_rng(1)
     pixel_geometry = PixelGeometry(width_m=PIXEL_M, height_m=PIXEL_M)
     return Product(
@@ -90,7 +93,7 @@ def _product(*, far_field: bool = True) -> Product:
             exposure_time_s=1.0,
             mass_attenuation_m2_per_kg=0.0,
             tomography_angle_deg=0.0,
-            far_field=far_field,
+            exit_wave_propagation=exit_wave_propagation,
         ),
         probe_positions=ProbePositionSequence(
             [ProbePosition(index=i, x_m=i * PIXEL_M, y_m=0.0) for i in range(NUM_PATTERNS)]
@@ -110,15 +113,20 @@ def _product(*, far_field: bool = True) -> Product:
     )
 
 
-def _prepare(directory: Path, *, far_field: bool = True, write_options: bool = True) -> None:
+def _prepare(
+    directory: Path,
+    *,
+    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
+    write_options: bool = True,
+) -> None:
     libraries = PluginRegistry.load_plugins().reconstructor_libraries
-    resolved = default_reconstruction(libraries, far_field=far_field)
+    resolved = default_reconstruction(libraries, exit_wave_propagation=exit_wave_propagation)
     resolved.options.task.reconstructor_options.num_epochs = 6  # type: ignore[attr-defined]
     _reconstruct_standard._write_prepared_directory(
         logging.getLogger('test'),
         directory,
         _assembled_data(),
-        _product(far_field=far_field),
+        _product(exit_wave_propagation=exit_wave_propagation),
         resolved,
     )
 
@@ -198,13 +206,30 @@ def test_a_near_field_product_without_options_falls_back_to_bh(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     prepared = tmp_path / 'prepared'
-    _prepare(prepared, far_field=False, write_options=False)
+    _prepare(
+        prepared, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM, write_options=False
+    )
     captured = _capture_run(monkeypatch)
 
     code = _main(monkeypatch, '-i', str(prepared), '-o', str(tmp_path / 'result'))
 
     assert code is ExitCode.SUCCESS
     assert type(captured['task']).__name__ == 'BHOptions'
+
+
+def test_a_fresnel_transform_product_without_options_falls_back_to_lsqml(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    prepared = tmp_path / 'prepared'
+    _prepare(
+        prepared, exit_wave_propagation=ExitWavePropagation.FRESNEL_TRANSFORM, write_options=False
+    )
+    captured = _capture_run(monkeypatch)
+
+    code = _main(monkeypatch, '-i', str(prepared), '-o', str(tmp_path / 'result'))
+
+    assert code is ExitCode.SUCCESS
+    assert type(captured['task']).__name__ == 'LSQMLOptions'
 
 
 def test_a_dry_run_writes_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

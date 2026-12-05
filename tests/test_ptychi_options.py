@@ -28,11 +28,13 @@ import yaml
 
 pytest.importorskip('ptychi')
 
-from ptychodus.api.geometry import PixelGeometry
+from ptychodus.api.constants import energy_eV_to_wavelength_m
+from ptychodus.api.geometry import ImageExtent, PixelGeometry
 from ptychodus.api.object import Object, ObjectCenter
 from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
+from ptychodus.api.propagate import ExitWavePropagation, compute_object_plane_pixel_geometry
 from ptychodus.api.reconstruct import ReconstructInput
 from ptychodus.model.parameters import IntegerParameter, RealParameter
 from ptychodus.model.settings import SettingsRegistry
@@ -79,6 +81,8 @@ from ptychodus.plugins.ptychi.task import (  # noqa: E402
     dump_task_options_yaml,
     load_task_options,
     load_task_options_from_mapping,
+    reconstruct_with_ptychi,
+    verify_exit_wave_propagation,
 )
 
 PIXEL_M = 1.0e-9
@@ -356,7 +360,7 @@ def test_near_field_distance_comes_from_the_product() -> None:
     harness = _Harness()
     parameters = _make_reconstruct_input()
 
-    near_field = _with_far_field(parameters.product, False)
+    near_field = _with_propagation(parameters.product, ExitWavePropagation.ANGULAR_SPECTRUM)
     options = harness.task_options('DM', near_field)
     assert options.data_options.free_space_propagation_distance_m == pytest.approx(
         near_field.metadata.detector_distance_m
@@ -631,7 +635,12 @@ def test_the_default_printed_algorithm_is_the_driver_fallback(
     libraries = PluginRegistry.load_plugins().reconstructor_libraries
     printed = parse_reconstruction(libraries, _print_options(capsys), source='printed')
 
-    assert printed.selectors() == default_reconstruction(libraries, far_field=True).selectors()
+    assert (
+        printed.selectors()
+        == default_reconstruction(
+            libraries, exit_wave_propagation=ExitWavePropagation.FRAUNHOFER
+        ).selectors()
+    )
 
 
 def test_load_task_options_rejects_a_non_object_payload() -> None:
@@ -832,7 +841,9 @@ def test_align_preserves_a_far_field_propagation_distance() -> None:
 
 
 def test_align_writes_the_near_field_distance_from_the_product() -> None:
-    product = _with_far_field(_make_reconstruct_input().product, False)
+    product = _with_propagation(
+        _make_reconstruct_input().product, ExitWavePropagation.ANGULAR_SPECTRUM
+    )
 
     aligned = align_task_options_with_product(LSQMLOptions(), product)
 
@@ -860,10 +871,27 @@ def test_align_overwrites_a_contradicting_caller_distance_and_warns(caplog) -> N
     assert len(warnings) == 1
 
 
-def _with_far_field(product: Product, far_field: bool) -> Product:
+def _with_propagation(product: Product, exit_wave_propagation: ExitWavePropagation) -> Product:
     return dataclasses.replace(
-        product, metadata=dataclasses.replace(product.metadata, far_field=far_field)
+        product,
+        metadata=dataclasses.replace(product.metadata, exit_wave_propagation=exit_wave_propagation),
     )
+
+
+def test_align_writes_the_lab_frame_distance_for_the_fresnel_transform() -> None:
+    """The Fresnel transform's probe keeps the focus curvature, so pty-chi propagates the
+    lab-frame distance rather than the demagnified one, onto a centered plane."""
+    product = _with_propagation(
+        _make_cone_beam_product(-5e-3), ExitWavePropagation.FRESNEL_TRANSFORM
+    )
+
+    aligned = align_task_options_with_product(LSQMLOptions(), product)
+
+    assert aligned.data_options.free_space_propagation_distance_m == pytest.approx(
+        DETECTOR_DISTANCE_M
+    )
+    assert aligned.data_options.fft_shift is False
+    assert aligned.reconstructor_options.forward_model_options.pad_for_shift == 0
 
 
 def _make_cone_beam_product(focus_object_distance_m: float) -> Product:
@@ -878,7 +906,7 @@ def _make_cone_beam_product(focus_object_distance_m: float) -> Product:
         metadata=dataclasses.replace(
             product.metadata,
             focus_object_distance_m=focus_object_distance_m,
-            far_field=False,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
         ),
     )
 
@@ -900,7 +928,9 @@ def test_align_demagnifies_the_near_field_distance_for_a_cone_beam() -> None:
 
 def test_align_clears_fft_shift_for_near_field() -> None:
     """A near-field measurement is real-space intensity; rolling it is always wrong."""
-    product = _with_far_field(_make_reconstruct_input().product, False)
+    product = _with_propagation(
+        _make_reconstruct_input().product, ExitWavePropagation.ANGULAR_SPECTRUM
+    )
     options = LSQMLOptions()
     assert options.data_options.fft_shift
 
@@ -924,7 +954,9 @@ def test_align_sets_fft_shift_for_far_field() -> None:
 
 
 def test_align_raises_pad_for_shift_from_its_default_for_near_field() -> None:
-    product = _with_far_field(_make_reconstruct_input().product, False)
+    product = _with_propagation(
+        _make_reconstruct_input().product, ExitWavePropagation.ANGULAR_SPECTRUM
+    )
     options = LSQMLOptions()
     assert options.reconstructor_options.forward_model_options.pad_for_shift == 0
 
@@ -935,7 +967,9 @@ def test_align_raises_pad_for_shift_from_its_default_for_near_field() -> None:
 
 def test_align_keeps_a_chosen_pad_for_shift() -> None:
     """It is a tunable with no formula behind it, so a caller's value is never clobbered."""
-    product = _with_far_field(_make_reconstruct_input().product, False)
+    product = _with_propagation(
+        _make_reconstruct_input().product, ExitWavePropagation.ANGULAR_SPECTRUM
+    )
     options = LSQMLOptions()
     options.reconstructor_options.forward_model_options.pad_for_shift = 12
 
@@ -945,7 +979,9 @@ def test_align_keeps_a_chosen_pad_for_shift() -> None:
 
 
 def test_align_honors_the_near_field_pad_for_shift_keyword() -> None:
-    product = _with_far_field(_make_reconstruct_input().product, False)
+    product = _with_propagation(
+        _make_reconstruct_input().product, ExitWavePropagation.ANGULAR_SPECTRUM
+    )
 
     aligned = align_task_options_with_product(LSQMLOptions(), product, near_field_pad_for_shift=80)
 
@@ -1204,7 +1240,7 @@ def _gauge_input(
     *,
     probe_factor: float = 1.0,
     object_amplitude: float = 1.0,
-    far_field: bool = True,
+    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
     pixel_m: float = PIXEL_M,
     distance_m: float = DETECTOR_DISTANCE_M,
 ) -> ReconstructInput:
@@ -1250,7 +1286,7 @@ def _gauge_input(
             exposure_time_s=1.0,
             mass_attenuation_m2_per_kg=0.0,
             tomography_angle_deg=0.0,
-            far_field=far_field,
+            exit_wave_propagation=exit_wave_propagation,
         ),
         probe_positions=positions,
         probes=probes,
@@ -1281,13 +1317,16 @@ def _aligned_for(parameters: ReconstructInput) -> PtychographyTaskOptions:
         pytest.param({}, id='far-field-fft'),
         pytest.param(
             {
-                'far_field': False,
+                'exit_wave_propagation': ExitWavePropagation.ANGULAR_SPECTRUM,
                 'pixel_m': _NEAR_FIELD_PIXEL_M,
                 'distance_m': _NEAR_FIELD_DISTANCE_M,
             },
             id='near-field-angular-spectrum',
         ),
-        pytest.param({'far_field': False}, id='near-field-fresnel-transform'),
+        pytest.param(
+            {'exit_wave_propagation': ExitWavePropagation.FRESNEL_TRANSFORM},
+            id='fresnel-transform',
+        ),
     ],
 )
 def test_probe_gauge_of_a_matched_product_is_the_propagator_convention(
@@ -1309,13 +1348,16 @@ def test_probe_gauge_of_a_matched_product_is_the_propagator_convention(
         pytest.param({}, id='far-field-fft'),
         pytest.param(
             {
-                'far_field': False,
+                'exit_wave_propagation': ExitWavePropagation.ANGULAR_SPECTRUM,
                 'pixel_m': _NEAR_FIELD_PIXEL_M,
                 'distance_m': _NEAR_FIELD_DISTANCE_M,
             },
             id='near-field-angular-spectrum',
         ),
-        pytest.param({'far_field': False}, id='near-field-fresnel-transform'),
+        pytest.param(
+            {'exit_wave_propagation': ExitWavePropagation.FRESNEL_TRANSFORM},
+            id='fresnel-transform',
+        ),
     ],
 )
 def test_fft_shift_agrees_with_the_propagator_ptychi_builds(kwargs: dict[str, object]) -> None:
@@ -1333,7 +1375,7 @@ def test_fft_shift_agrees_with_the_propagator_ptychi_builds(kwargs: dict[str, ob
 
 def _gauge_input_matched_per_pixel(
     *,
-    far_field: bool = True,
+    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
     pixel_m: float = PIXEL_M,
     distance_m: float = DETECTOR_DISTANCE_M,
 ) -> ReconstructInput:
@@ -1355,7 +1397,9 @@ def _gauge_input_matched_per_pixel(
     probe_array[0, 0] = envelope
     probe_array *= numpy.sqrt(_GAUGE_PHOTONS / numpy.sum(numpy.abs(probe_array) ** 2))
 
-    parameters = _gauge_input(far_field=far_field, pixel_m=pixel_m, distance_m=distance_m)
+    parameters = _gauge_input(
+        exit_wave_propagation=exit_wave_propagation, pixel_m=pixel_m, distance_m=distance_m
+    )
     product = parameters.product
     probes = ProbeEnsemble(
         array=probe_array,
@@ -1392,7 +1436,7 @@ def _gauge_input_matched_per_pixel(
         pytest.param({}, id='far-field-fft'),
         pytest.param(
             {
-                'far_field': False,
+                'exit_wave_propagation': ExitWavePropagation.ANGULAR_SPECTRUM,
                 'pixel_m': _NEAR_FIELD_PIXEL_M,
                 'distance_m': _NEAR_FIELD_DISTANCE_M,
             },
@@ -1430,7 +1474,7 @@ def test_probe_gauge_is_unchanged_by_which_pixels_are_masked(
 def test_probe_gauge_in_far_field_undoes_the_unnormalized_fft() -> None:
     """Far field propagates with a plain FFT, which multiplies intensity by the pixel
     count; the probe is scaled by the square root of that."""
-    parameters = _gauge_input(far_field=True)
+    parameters = _gauge_input(exit_wave_propagation=ExitWavePropagation.FRAUNHOFER)
     gauge = align_probe_gauge_with_ptychi(_aligned_for(parameters), parameters)
 
     assert gauge.expected_factor == pytest.approx(1.0 / math.sqrt(_GAUGE_N), rel=1e-6)
@@ -1440,7 +1484,9 @@ def test_probe_gauge_in_near_field_leaves_an_energy_conserving_probe_alone() -> 
     """The angular spectrum conserves energy, which is ptychodus's own convention, so
     there is nothing to convert -- the case a hardcoded far-field factor would break."""
     parameters = _gauge_input(
-        far_field=False, pixel_m=_NEAR_FIELD_PIXEL_M, distance_m=_NEAR_FIELD_DISTANCE_M
+        exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+        pixel_m=_NEAR_FIELD_PIXEL_M,
+        distance_m=_NEAR_FIELD_DISTANCE_M,
     )
     gauge = align_probe_gauge_with_ptychi(_aligned_for(parameters), parameters)
 
@@ -1579,3 +1625,190 @@ def test_the_device_falls_back_but_is_never_promoted(
     _resolve_default_device(options)
 
     assert options.reconstructor_options.default_device == Devices(resolved)
+
+
+# ---------------------------------------------------------------------------
+# verify_exit_wave_propagation
+# ---------------------------------------------------------------------------
+
+_DETECTOR_PITCH_M = 1.0e-6
+
+
+def _propagation_input(
+    exit_wave_propagation: ExitWavePropagation,
+    *,
+    angular_spectrum_sampling_number: float,
+    magnification: float = 1.0,
+    with_detector_pitch: bool = True,
+) -> ReconstructInput:
+    """A matched gauge product on the 8 px probe grid, its object pitch derived from the
+    declaration, at a given angular-spectrum sampling number ``N p^2 / (lambda z_d M)``.
+
+    The Fresnel transform's sampling number is ``M`` times that, so a cone beam separates
+    the two.
+    """
+    wavelength_m = energy_eV_to_wavelength_m(PHOTON_ENERGY_EV)
+    detector_distance_m = (
+        PROBE_WIDTH_PX
+        * _DETECTOR_PITCH_M**2
+        / (wavelength_m * magnification * angular_spectrum_sampling_number)
+    )
+    detector_pixel_geometry = PixelGeometry(width_m=_DETECTOR_PITCH_M, height_m=_DETECTOR_PITCH_M)
+    object_pixel_geometry = compute_object_plane_pixel_geometry(
+        detector_pixel_geometry,
+        ImageExtent(width_px=PROBE_WIDTH_PX, height_px=PROBE_HEIGHT_PX),
+        exit_wave_propagation=exit_wave_propagation,
+        wavelength_m=wavelength_m,
+        detector_distance_m=detector_distance_m,
+        magnification=magnification,
+    )
+    parameters = _gauge_input(
+        exit_wave_propagation=exit_wave_propagation,
+        pixel_m=object_pixel_geometry.width_m,
+        distance_m=detector_distance_m,
+    )
+    # A focus upstream of the object gives M = (|z_f| + z_d) / |z_f|.
+    focus_object_distance_m = (
+        0.0 if magnification == 1.0 else -detector_distance_m / (magnification - 1.0)
+    )
+    product = dataclasses.replace(
+        parameters.product,
+        metadata=dataclasses.replace(
+            parameters.product.metadata, focus_object_distance_m=focus_object_distance_m
+        ),
+    )
+    assert product.metadata.magnification == pytest.approx(magnification)
+    return dataclasses.replace(
+        parameters,
+        product=product,
+        detector_pixel_geometry=detector_pixel_geometry if with_detector_pitch else None,
+    )
+
+
+def _verify(parameters: ReconstructInput) -> PtychographyTaskOptions:
+    aligned = _aligned_for(parameters)
+    verify_exit_wave_propagation(aligned, parameters)
+    return aligned
+
+
+@pytest.mark.parametrize(
+    ('exit_wave_propagation', 'propagator_name'),
+    [
+        (ExitWavePropagation.ANGULAR_SPECTRUM, 'AngularSpectrumPropagator'),
+        (ExitWavePropagation.FRESNEL_TRANSFORM, 'FresnelTransformPropagator'),
+    ],
+)
+def test_a_sampled_declaration_is_what_ptychi_runs(
+    exit_wave_propagation: ExitWavePropagation, propagator_name: str
+) -> None:
+    parameters = _propagation_input(exit_wave_propagation, angular_spectrum_sampling_number=4.0)
+
+    aligned = _verify(parameters)
+
+    propagator = _build_ptychi_propagator(aligned, parameters.product.probes)
+    assert type(propagator).__name__ == propagator_name
+
+
+def test_an_undersampled_angular_spectrum_is_refused_with_its_remedies() -> None:
+    """The soft X-ray bug: below S = 1 pty-chi would run the Fresnel transform on an
+    angular-spectrum grid and simulate the detector pitch 1 / S too coarse."""
+    parameters = _propagation_input(
+        ExitWavePropagation.ANGULAR_SPECTRUM, angular_spectrum_sampling_number=0.64
+    )
+
+    with pytest.raises(ValueError, match='undersampled') as excinfo:
+        _verify(parameters)
+
+    message = str(excinfo.value)
+    assert '0.64' in message
+    assert 'bin the patterns by at least 2' in message
+    assert '13 x 13 pixels' in message
+    assert 'Fresnel-transform' not in message
+
+
+def test_an_undersampled_fresnel_transform_is_refused() -> None:
+    """pty-chi selects the angular spectrum below S = 1, so the declaration would not run."""
+    parameters = _propagation_input(
+        ExitWavePropagation.FRESNEL_TRANSFORM, angular_spectrum_sampling_number=0.64
+    )
+
+    with pytest.raises(ValueError, match='selects the angular spectrum'):
+        _verify(parameters)
+
+
+def test_a_cone_beam_too_coarse_for_the_angular_spectrum_suggests_the_fresnel_transform() -> None:
+    """At M = 1e4 the Fresnel transform's sampling number is 1e4 times larger."""
+    angular_spectrum = _propagation_input(
+        ExitWavePropagation.ANGULAR_SPECTRUM,
+        angular_spectrum_sampling_number=0.5,
+        magnification=1.0e4,
+    )
+
+    with pytest.raises(ValueError, match='declare Fresnel-transform propagation'):
+        _verify(angular_spectrum)
+
+    fresnel = _propagation_input(
+        ExitWavePropagation.FRESNEL_TRANSFORM,
+        angular_spectrum_sampling_number=0.5,
+        magnification=1.0e4,
+    )
+    aligned = _verify(fresnel)
+    propagator = _build_ptychi_propagator(aligned, fresnel.product.probes)
+    assert type(propagator).__name__ == 'FresnelTransformPropagator'
+
+
+def _with_object_pitch_of(
+    parameters: ReconstructInput, exit_wave_propagation: ExitWavePropagation
+) -> ReconstructInput:
+    """The same product redeclared, its arrays left on the other propagation's pitch."""
+    return dataclasses.replace(
+        parameters, product=_with_propagation(parameters.product, exit_wave_propagation)
+    )
+
+
+def test_an_object_pitch_from_another_propagation_is_refused_given_the_detector_pitch() -> None:
+    parameters = _with_object_pitch_of(
+        _propagation_input(
+            ExitWavePropagation.FRESNEL_TRANSFORM, angular_spectrum_sampling_number=4.0
+        ),
+        ExitWavePropagation.ANGULAR_SPECTRUM,
+    )
+
+    with pytest.raises(ValueError, match='implies a detector pitch'):
+        _verify(parameters)
+
+
+def test_without_a_detector_pitch_a_mismatched_object_pitch_fails_the_sampling_check() -> None:
+    """Redeclared, the stored pitch reads as sampling number 1 / S, which cannot pass."""
+    parameters = _with_object_pitch_of(
+        _propagation_input(
+            ExitWavePropagation.FRESNEL_TRANSFORM,
+            angular_spectrum_sampling_number=4.0,
+            with_detector_pitch=False,
+        ),
+        ExitWavePropagation.ANGULAR_SPECTRUM,
+    )
+
+    with pytest.raises(ValueError, match='undersampled'):
+        _verify(parameters)
+
+
+def test_a_fraunhofer_pitch_mismatch_only_warns(caplog) -> None:
+    parameters = dataclasses.replace(
+        _gauge_input(),
+        detector_pixel_geometry=PixelGeometry(width_m=1.0, height_m=1.0),
+    )
+
+    with caplog.at_level(logging.WARNING, logger='ptychodus.plugins.ptychi.task'):
+        _verify(parameters)
+
+    assert 'implies a detector pitch' in caplog.text
+
+
+def test_reconstruct_refuses_an_undersampled_declaration_before_running() -> None:
+    parameters = _propagation_input(
+        ExitWavePropagation.ANGULAR_SPECTRUM, angular_spectrum_sampling_number=0.64
+    )
+
+    with pytest.raises(ValueError, match='undersampled'):
+        next(reconstruct_with_ptychi(parameters, _aligned_for(parameters), 1))

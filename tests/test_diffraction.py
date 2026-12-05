@@ -25,6 +25,7 @@ from ptychodus.api.diffraction import (
 )
 from ptychodus.api.preprocess.diffraction import estimate_beam_center, inpaint_bad_pixels
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
+from ptychodus.api.propagate import ExitWavePropagation
 
 
 def _fzp_pattern(
@@ -166,7 +167,7 @@ class TestNbytes:
             pattern_dtype=null.pattern_dtype,
             detector_extent=null.detector_extent,
             focus_object_distance_m=-1.0e-3,
-            far_field=False,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
         )
 
         assert declared.nbytes > null.nbytes
@@ -179,7 +180,7 @@ class TestPropagationRegimeDeclaration:
         metadata = DiffractionMetadata.create_null()
 
         assert metadata.focus_object_distance_m is None
-        assert metadata.far_field is None
+        assert metadata.exit_wave_propagation is None
 
     def test_round_trips_a_near_field_declaration(self) -> None:
         metadata = DiffractionMetadata(
@@ -187,11 +188,11 @@ class TestPropagationRegimeDeclaration:
             pattern_dtype=numpy.dtype(numpy.uint16),
             detector_extent=ImageExtent(width_px=4, height_px=4),
             focus_object_distance_m=-0.021873,
-            far_field=False,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
         )
 
         assert metadata.focus_object_distance_m == -0.021873
-        assert metadata.far_field is False
+        assert metadata.exit_wave_propagation is ExitWavePropagation.ANGULAR_SPECTRUM
 
 
 class TestCropRegionFromCenterExtent:

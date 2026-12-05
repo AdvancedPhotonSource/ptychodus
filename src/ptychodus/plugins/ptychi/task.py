@@ -53,12 +53,19 @@ from ptychi.api import ObjectPosOriginCoordsMethods
 from ptychi.api.options.task import PtychographyTaskOptions
 
 from ptychodus.api.assemble import compute_detector_sums
-from ptychodus.api.geometry import PixelGeometry
+from ptychodus.api.constants import format_length
+from ptychodus.api.geometry import ImageExtent, PixelGeometry
 from ptychodus.api.object import Object, ObjectPosition
 from ptychodus.api.patch import iter_probe_patches
 from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import LossValue, Product
+from ptychodus.api.propagate import (
+    ExitWavePropagation,
+    compute_detector_pixel_geometry,
+    compute_minimum_sampled_extent,
+    compute_sampling_numbers,
+)
 from ptychodus.api.reconstruct import (
     ReconstructInput,
     ReconstructOutput,
@@ -78,6 +85,7 @@ __all__ = [
     'load_task_options',
     'load_task_options_from_mapping',
     'reconstruct_with_ptychi',
+    'verify_exit_wave_propagation',
 ]
 
 
@@ -266,7 +274,7 @@ def _align_probe_pixel_geometry(
 def _raise_pad_for_shift(
     task_options: PtychographyTaskOptions, near_field_pad_for_shift: int
 ) -> None:
-    """Raise `pad_for_shift` from pty-chi's default for a near-field reconstruction.
+    """Raise `pad_for_shift` from pty-chi's default for an angular-spectrum reconstruction.
 
     Unlike the product-derived fields beside it, this is a tunable with no formula
     behind it, so a value the caller chose is left alone and only the default is
@@ -281,8 +289,8 @@ def _raise_pad_for_shift(
 
     forward_model_options.pad_for_shift = near_field_pad_for_shift
     logger.info(
-        'Raised pad_for_shift to %d for a near-field product. Set it explicitly, or pass '
-        'near_field_pad_for_shift, to use a different value.',
+        'Raised pad_for_shift to %d for an angular-spectrum product. Set it explicitly, or '
+        'pass near_field_pad_for_shift, to use a different value.',
         near_field_pad_for_shift,
     )
 
@@ -317,13 +325,23 @@ class ProbeGauge:
         return self.to_ptychi / self.expected_factor
 
 
+def _get_ptychi_probe_pixel_geometry(task_options: PtychographyTaskOptions) -> PixelGeometry:
+    """The probe pitch pty-chi propagates on: the probe's as the options state it, falling
+    back to the object's, which is the same inheritance pty-chi applies."""
+    object_options = task_options.object_options
+    probe_options = task_options.probe_options
+    pixel_width_m = probe_options.pixel_size_m or object_options.pixel_size_m
+    aspect_ratio = probe_options.pixel_size_aspect_ratio or object_options.pixel_size_aspect_ratio
+    return PixelGeometry(width_m=pixel_width_m, height_m=pixel_width_m / aspect_ratio)
+
+
 def _build_ptychi_propagator(task_options: PtychographyTaskOptions, probe: ProbeEnsemble) -> Any:
     """Build the free-space propagator pty-chi's forward model will build.
 
-    Mirrors the selection in its forward model: an infinite distance is far field and
-    takes the plain FFT, and otherwise the Fresnel number decides between the Fresnel
-    transform and the angular spectrum. The probe pixel size is whatever the options
-    state, falling back to the object's, which is the same inheritance pty-chi applies.
+    Mirrors the selection in its forward model: an infinite distance takes the plain FFT,
+    and otherwise the object pixel's Fresnel number decides between the Fresnel transform
+    and the angular spectrum. Once :func:`verify_exit_wave_propagation` passes, that
+    selection is the propagator the product declares.
     """
     from ptychi import propagate
 
@@ -332,17 +350,13 @@ def _build_ptychi_propagator(task_options: PtychographyTaskOptions, probe: Probe
     if math.isinf(distance_m):
         return propagate.FourierPropagator()
 
-    object_options = task_options.object_options
-    probe_options = task_options.probe_options
-    pixel_width_m = probe_options.pixel_size_m or object_options.pixel_size_m
-    aspect_ratio = probe_options.pixel_size_aspect_ratio or object_options.pixel_size_aspect_ratio
-
+    pixel_geometry = _get_ptychi_probe_pixel_geometry(task_options)
     parameters = propagate.WavefieldPropagatorParameters.create_simple(
         wavelength_m=task_options.data_options.wavelength_m,
         width_px=probe.width_px,
         height_px=probe.height_px,
-        pixel_width_m=pixel_width_m,
-        pixel_height_m=pixel_width_m / aspect_ratio,
+        pixel_width_m=pixel_geometry.width_m,
+        pixel_height_m=pixel_geometry.height_m,
         propagation_distance_m=distance_m,
     )
 
@@ -637,23 +651,28 @@ def align_task_options_with_product(
     the settings alone. The copy is deep: a caller that has attached task arrays
     to the options pays to duplicate them, though no in-ptychodus path does.
 
-    `free_space_propagation_distance_m` follows the product's declared propagation
-    regime: infinite for far field, and the demagnified detector distance for near
-    field. A caller-supplied distance that disagrees is overwritten with a warning,
-    as any other product-derived field would be. A product whose declared regime
-    contradicts its own geometry warns separately and is not corrected.
+    `free_space_propagation_distance_m` follows the product's declared exit-wave
+    propagation: infinite for Fraunhofer, which pty-chi runs as a plain FFT; the lab-frame
+    detector distance for the Fresnel transform, whose probe keeps its curvature; and the
+    demagnified detector distance for the angular spectrum, which propagates in the
+    equivalent parallel-beam geometry. A caller-supplied distance that disagrees is
+    overwritten with a warning, as any other product-derived field would be. A Fraunhofer
+    product whose geometry needs the Fresnel transform warns separately and is not
+    corrected. Whether pty-chi will run the declared propagator is checked where the
+    patterns are at hand, by :func:`verify_exit_wave_propagation`.
 
-    Two more options follow the regime, and they are different kinds of thing.
+    Two more options follow the propagation, and they are different kinds of thing.
     `fft_shift` is product-derived in both directions: ptychodus stores patterns with
-    the DC component centered, so far field must roll it to the corner the plain FFT
-    puts it at, and a near-field measurement is real-space intensity that must not be
-    rolled at all. Neither is a choice, so both are overwritten the way the distance is.
+    the DC component centered, so Fraunhofer must roll it to the corner the plain FFT
+    puts it at, while the Fresnel transform and the angular spectrum are centered in and
+    out and must not be rolled at all. Neither is a choice, so both are overwritten the
+    way the distance is.
 
-    `pad_for_shift` is a tunable rather than a fact about the product. A near-field
-    bright-field probe wants a positive value and there is no formula for it, so a
-    caller's choice is never clobbered: it is raised to `near_field_pad_for_shift`
-    only when it is still at pty-chi's default of zero. Pass that keyword to use a
-    different value.
+    `pad_for_shift` is a tunable rather than a fact about the product. An
+    angular-spectrum bright-field probe wants a positive value and there is no formula
+    for it, so a caller's choice is never clobbered: it is raised to
+    `near_field_pad_for_shift` only when it is still at pty-chi's default of zero. Pass
+    that keyword to use a different value.
 
     The probe pixel fields are written from the product's probe pixel geometry
     by :func:`_align_probe_pixel_geometry`, which leaves them ``None`` -- pty-chi
@@ -699,20 +718,30 @@ def align_task_options_with_product(
 
     _overwrite(aligned.data_options, 'wavelength_m', metadata.photon_wavelength_m)
 
-    # Near field: pty-chi propagates in the equivalent parallel-beam geometry, so a
-    # cone beam contributes its demagnified distance. Without a focusing optic the
-    # magnification is 1 and this is the detector distance unchanged.
+    exit_wave_propagation = metadata.exit_wave_propagation
+
+    # The angular spectrum propagates in the equivalent parallel-beam geometry, so a cone
+    # beam contributes its demagnified distance; without a focusing optic the
+    # magnification is 1 and this is the detector distance unchanged. The Fresnel
+    # transform propagates the lab-frame distance, its probe carrying the focus curvature.
+    if exit_wave_propagation is ExitWavePropagation.FRAUNHOFER:
+        propagation_distance_m = math.inf
+    elif exit_wave_propagation is ExitWavePropagation.FRESNEL_TRANSFORM:
+        propagation_distance_m = metadata.detector_distance_m
+    else:
+        propagation_distance_m = metadata.detector_distance_m / metadata.magnification
+
+    _overwrite(aligned.data_options, 'free_space_propagation_distance_m', propagation_distance_m)
+
+    # Fraunhofer compares against a plain FFT, whose DC sits at a corner; the Fresnel
+    # transform and the angular spectrum are centered, with no DC corner to roll to.
     _overwrite(
         aligned.data_options,
-        'free_space_propagation_distance_m',
-        math.inf if metadata.far_field else metadata.detector_distance_m / metadata.magnification,
+        'fft_shift',
+        exit_wave_propagation is ExitWavePropagation.FRAUNHOFER,
     )
 
-    # Far field compares against a plain FFT, whose DC sits at a corner; near field is
-    # real-space intensity with no DC corner to roll to.
-    _overwrite(aligned.data_options, 'fft_shift', metadata.far_field)
-
-    if not metadata.far_field:
+    if exit_wave_propagation.is_near_field:
         _raise_pad_for_shift(aligned, near_field_pad_for_shift)
 
     warn_if_propagation_regime_disagrees(product)
@@ -722,6 +751,162 @@ def align_task_options_with_product(
     _align_probe_pixel_geometry(aligned, product, object_geometry)
 
     return aligned
+
+
+def _format_pitch(pixel_geometry: PixelGeometry) -> str:
+    return f'{format_length(pixel_geometry.width_m)} x {format_length(pixel_geometry.height_m)}'
+
+
+def verify_exit_wave_propagation(
+    task_options: PtychographyTaskOptions,
+    parameters: ReconstructInput,
+    *,
+    pitch_rel_tol: float = 1.0e-6,
+    sampling_rel_tol: float = 1.0e-12,
+) -> None:
+    """Raise unless pty-chi will propagate the exit wave as the product declares.
+
+    pty-chi has no detector pitch: it propagates the probe grid, and for a finite distance
+    it picks the Fresnel transform or the angular spectrum from the object pixel's Fresnel
+    number. Two checks make that selection the declared one.
+
+    First, given the detector pitch of the patterns, the pitch the declaration implies for
+    the probe grid (:func:`ptychodus.api.propagate.compute_detector_pixel_geometry`) must
+    match it within *pitch_rel_tol*. A mismatch means the object pitch belongs to another
+    propagation -- a declaration changed after the arrays were built, say. It raises for
+    the Fresnel transform and the angular spectrum, and only warns for Fraunhofer.
+
+    Second, for the Fresnel transform and the angular spectrum, every sampling number
+    (:func:`ptychodus.api.propagate.compute_sampling_numbers`) must reach one, within
+    *sampling_rel_tol*. The angular spectrum is undersampled below it. pty-chi selects the
+    angular spectrum there instead of the Fresnel transform, so a declared Fresnel
+    transform would not run. At or above one, pty-chi's selection is the declared
+    propagator: the object pixel's Fresnel number times the extent is the sampling number
+    for the angular spectrum and its reciprocal for the Fresnel transform.
+
+    Degenerate geometry is left to the reconstruction to report.
+    """
+    product = parameters.product
+    metadata = product.metadata
+    exit_wave_propagation = metadata.exit_wave_propagation
+    probe_geometry = product.probes.get_geometry()
+    extent = ImageExtent(width_px=probe_geometry.width_px, height_px=probe_geometry.height_px)
+    wavelength_m = metadata.photon_wavelength_m
+    detector_distance_m = metadata.detector_distance_m
+    magnification = metadata.magnification
+
+    try:
+        implied_pixel_geometry = compute_detector_pixel_geometry(
+            _get_ptychi_probe_pixel_geometry(task_options),
+            extent,
+            exit_wave_propagation=exit_wave_propagation,
+            wavelength_m=wavelength_m,
+            detector_distance_m=detector_distance_m,
+            magnification=magnification,
+        )
+    except ZeroDivisionError:
+        logger.debug('Product geometry is degenerate; skipping the propagation check.')
+        return
+
+    logger.debug(
+        'The declared %s propagation implies a %s detector pitch.',
+        exit_wave_propagation.value,
+        _format_pitch(implied_pixel_geometry),
+    )
+    detector_pixel_geometry = parameters.detector_pixel_geometry
+
+    if detector_pixel_geometry is not None and not (
+        math.isclose(
+            implied_pixel_geometry.width_m, detector_pixel_geometry.width_m, rel_tol=pitch_rel_tol
+        )
+        and math.isclose(
+            implied_pixel_geometry.height_m,
+            detector_pixel_geometry.height_m,
+            rel_tol=pitch_rel_tol,
+        )
+    ):
+        message = (
+            f'The object pitch of product "{metadata.name}" implies a detector pitch of '
+            f'{_format_pitch(implied_pixel_geometry)} under its declared '
+            f'{exit_wave_propagation.value} propagation, but the patterns have '
+            f'{_format_pitch(detector_pixel_geometry)}.'
+        )
+
+        if exit_wave_propagation is ExitWavePropagation.FRAUNHOFER:
+            logger.warning(message)
+        else:
+            raise ValueError(message)
+
+    if exit_wave_propagation is ExitWavePropagation.FRAUNHOFER:
+        return
+
+    sampled_pixel_geometry = (
+        implied_pixel_geometry if detector_pixel_geometry is None else detector_pixel_geometry
+    )
+
+    try:
+        sampling_numbers = compute_sampling_numbers(
+            sampled_pixel_geometry,
+            extent,
+            exit_wave_propagation=exit_wave_propagation,
+            wavelength_m=wavelength_m,
+            detector_distance_m=detector_distance_m,
+            magnification=magnification,
+        )
+    except ZeroDivisionError:
+        logger.debug('Product geometry is degenerate; skipping the sampling check.')
+        return
+
+    least_sampling_number = min(sampling_numbers)
+
+    if least_sampling_number >= 1.0 or math.isclose(
+        least_sampling_number, 1.0, rel_tol=sampling_rel_tol
+    ):
+        return
+
+    minimum_extent = compute_minimum_sampled_extent(
+        sampled_pixel_geometry,
+        extent,
+        exit_wave_propagation=exit_wave_propagation,
+        wavelength_m=wavelength_m,
+        detector_distance_m=detector_distance_m,
+        magnification=magnification,
+        rel_tol=sampling_rel_tol,
+    )
+    remedies = [
+        f'bin the patterns by at least {math.ceil(1.0 / least_sampling_number)}, at the cost '
+        'of resolution',
+        f'crop them to at least {minimum_extent.width_px} x {minimum_extent.height_px} '
+        'pixels, if the detector has them',
+    ]
+
+    if exit_wave_propagation.is_near_field:
+        problem = 'is undersampled on this grid'
+        fresnel_sampling_number = min(
+            compute_sampling_numbers(
+                sampled_pixel_geometry,
+                extent,
+                exit_wave_propagation=ExitWavePropagation.FRESNEL_TRANSFORM,
+                wavelength_m=wavelength_m,
+                detector_distance_m=detector_distance_m,
+                magnification=magnification,
+            )
+        )
+
+        if fresnel_sampling_number >= 1.0:
+            remedies.append(
+                'declare Fresnel-transform propagation, if the illumination fits within the '
+                f'detector, whose sampling number is {fresnel_sampling_number:.3g} here'
+            )
+    else:
+        problem = 'is not what pty-chi runs on this grid, where it selects the angular spectrum'
+
+    raise ValueError(
+        f'The declared {exit_wave_propagation.value} propagation of product '
+        f'"{metadata.name}" {problem}: its sampling numbers are '
+        f'{sampling_numbers[0]:.3g} (width) and {sampling_numbers[1]:.3g} (height), and both '
+        f'must reach 1. To fix it, {"; or ".join(remedies)}.'
+    )
 
 
 def _recover_layer_spacing_m(task: Any, object_in: Object) -> Sequence[float]:
@@ -785,6 +970,8 @@ def reconstruct_with_ptychi(
             'free_space_propagation_distance_m is NaN; call '
             'align_task_options_with_product() before reconstructing.'
         )
+
+    verify_exit_wave_propagation(task_options, parameters)
 
     num_epochs = task_options.reconstructor_options.num_epochs
     product_in = parameters.product

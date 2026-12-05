@@ -53,6 +53,7 @@ from ptychodus.api.simulate.probe import (
 )
 from ptychodus.api.propagate import (
     AngularSpectrumPropagator,
+    ExitWavePropagation,
     FresnelTransformPropagator,
     compute_far_field_pixel_geometry,
     PropagatorParameters,
@@ -945,7 +946,7 @@ class TestGenerateAveragePatternProbeWithoutDetectorPitch:
                 bad_pixels=numpy.zeros((_BACKPROP_NUM_PX, _BACKPROP_NUM_PX), dtype=bool),
                 photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
                 detector_distance_m=_BACKPROP_DISTANCE_M,
-                far_field=False,
+                exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
             )
 
 
@@ -964,7 +965,7 @@ class TestGenerateAveragePatternProbeNearField:
             _assembled_data(patterns),
             photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
             detector_distance_m=_BACKPROP_DISTANCE_M,
-            far_field=False,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
         )
 
         assert result.get_pixel_geometry() == geometry.get_pixel_geometry()
@@ -983,7 +984,7 @@ class TestGenerateAveragePatternProbeNearField:
             _assembled_data(patterns),
             photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
             detector_distance_m=_BACKPROP_DISTANCE_M,
-            far_field=False,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
         )
 
     def test_matches_a_directly_constructed_angular_spectrum_propagator(self) -> None:
@@ -998,7 +999,7 @@ class TestGenerateAveragePatternProbeNearField:
             _assembled_data(patterns),
             photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
             detector_distance_m=_BACKPROP_DISTANCE_M,
-            far_field=False,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
         )
 
         params = PropagatorParameters(
@@ -1017,7 +1018,7 @@ class TestGenerateAveragePatternProbeNearField:
         numpy.testing.assert_allclose(result.get_array()[0], expected, rtol=1e-12)
 
     def test_the_far_field_path_is_unchanged_by_default(self) -> None:
-        """far_field defaults to True, so existing callers keep the Fraunhofer check."""
+        """Fraunhofer is the default, so existing callers keep the Fourier-pitch check."""
         patterns = numpy.ones((1, _BACKPROP_NUM_PX, _BACKPROP_NUM_PX))
 
         with pytest.raises(ValueError, match='does not match'):
@@ -1027,6 +1028,27 @@ class TestGenerateAveragePatternProbeNearField:
                 photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
                 detector_distance_m=_BACKPROP_DISTANCE_M,
             )
+
+    def test_the_fresnel_transform_takes_the_fourier_path(self) -> None:
+        """The Fresnel transform's quadratic phases belong to the propagator rather than
+        the probe, so its estimate is Fraunhofer's, pitch check included."""
+        rng = numpy.random.default_rng(8)
+        patterns = rng.random((3, _BACKPROP_NUM_PX, _BACKPROP_NUM_PX))
+        fraunhofer, fresnel = (
+            _average_pattern_probe(
+                _sample_plane_geometry(),
+                _assembled_data(patterns),
+                photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
+                detector_distance_m=_BACKPROP_DISTANCE_M,
+                exit_wave_propagation=exit_wave_propagation,
+            )
+            for exit_wave_propagation in (
+                ExitWavePropagation.FRAUNHOFER,
+                ExitWavePropagation.FRESNEL_TRANSFORM,
+            )
+        )
+
+        numpy.testing.assert_array_equal(fresnel.get_array(), fraunhofer.get_array())
 
 
 _FZP_NUM_PX = 64
@@ -2166,7 +2188,9 @@ def _fzp_probe_at_defocus(*, equivalent: bool) -> Probe:
     )
     return to_reconstruction_frame(
         probe,
-        far_field=not equivalent,
+        exit_wave_propagation=(
+            ExitWavePropagation.ANGULAR_SPECTRUM if equivalent else ExitWavePropagation.FRAUNHOFER
+        ),
         photon_wavelength_m=_FZP_WAVELENGTH_M,
         defocus_distance_m=_EQUIVALENT_FRAME_DEFOCUS_M,
     )
@@ -2181,7 +2205,9 @@ def _kb_probe_at_defocus(*, equivalent: bool) -> Probe:
     )
     return to_reconstruction_frame(
         probe,
-        far_field=not equivalent,
+        exit_wave_propagation=(
+            ExitWavePropagation.ANGULAR_SPECTRUM if equivalent else ExitWavePropagation.FRAUNHOFER
+        ),
         photon_wavelength_m=_KB_WAVELENGTH_M,
         defocus_distance_m=_EQUIVALENT_FRAME_DEFOCUS_M,
     )
@@ -2284,7 +2310,7 @@ class TestEquivalentFrame:
         probe = _fzp_probe_at_defocus(equivalent=False)
         unchanged = to_reconstruction_frame(
             probe,
-            far_field=True,
+            exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
             photon_wavelength_m=_FZP_WAVELENGTH_M,
             defocus_distance_m=_EQUIVALENT_FRAME_DEFOCUS_M,
         )

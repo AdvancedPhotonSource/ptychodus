@@ -13,6 +13,7 @@ from ptychodus.api.probe import ProbeGeometry, ProbeEnsemble
 from ptychodus.api.typing import ComplexArrayType, RealArrayType
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata, transform_product
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.model.analysis.affine import AffineTransformEstimator
 from ptychodus.model.analysis.settings import AffineTransformEstimatorSettings
 from ptychodus.model.product import ProbePositionsRepository
@@ -1344,12 +1345,34 @@ def test_a_focused_far_field_product_calibrates_like_an_unfocused_one() -> None:
     assert focused.metadata.focus_object_distance_m == -0.01
 
 
+def test_a_fresnel_transform_product_calibrates_like_a_fraunhofer_one() -> None:
+    """Both object pixels are lambda z_d / (N dx_d), proportional to the detector distance."""
+    positions = _grid_positions(4, 1.0e-6, (0.0, 0.0))
+    transform = AffineTransform.from_components(_CALIBRATION_COMPONENTS)
+    base = _make_product(positions, focus_object_distance_m=-0.01)
+    fresnel = replace(
+        base,
+        metadata=replace(
+            base.metadata, exit_wave_propagation=ExitWavePropagation.FRESNEL_TRANSFORM
+        ),
+    )
+
+    fraunhofer_metadata = transform_product(base, transform).metadata
+    fresnel_metadata = transform_product(fresnel, transform).metadata
+
+    assert fresnel_metadata.detector_distance_m == fraunhofer_metadata.detector_distance_m
+    assert fresnel_metadata.exit_wave_propagation is ExitWavePropagation.FRESNEL_TRANSFORM
+
+
 def test_transform_product_rejects_cone_beam_near_field() -> None:
     """With a focusing optic in near field the object pixel follows the magnification."""
     base = _make_product(_grid_positions(4, 1.0e-6, (0.0, 0.0)), focus_object_distance_m=-0.01)
-    product = replace(base, metadata=replace(base.metadata, far_field=False))
+    product = replace(
+        base,
+        metadata=replace(base.metadata, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM),
+    )
 
-    with pytest.raises(ValueError, match='far-field'):
+    with pytest.raises(ValueError, match='angular-spectrum'):
         transform_product(product, AffineTransform.from_components(_CALIBRATION_COMPONENTS))
 
 
@@ -1361,10 +1384,13 @@ def test_transform_product_rejects_parallel_beam_near_field() -> None:
     refused, reached by a geometry whose focus-object distance is the default of zero.
     """
     base = _make_product(_grid_positions(4, 1.0e-6, (0.0, 0.0)))
-    product = replace(base, metadata=replace(base.metadata, far_field=False))
+    product = replace(
+        base,
+        metadata=replace(base.metadata, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM),
+    )
     assert product.metadata.focus_object_distance_m == 0.0
 
-    with pytest.raises(ValueError, match='far-field'):
+    with pytest.raises(ValueError, match='angular-spectrum'):
         transform_product(product, AffineTransform.from_components(_CALIBRATION_COMPONENTS))
 
 

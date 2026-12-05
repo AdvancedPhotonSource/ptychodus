@@ -25,6 +25,7 @@ from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
 from ptychodus.api.propagate import (
     AngularSpectrumPropagator,
+    ExitWavePropagation,
     FresnelTransformPropagator,
     PropagatorParameters,
 )
@@ -173,16 +174,18 @@ class TestOutputProperties:
         assert pg.width_m == pytest.approx(lambda_z / probe_geometry.width_m)
         assert pg.height_m == pytest.approx(lambda_z / probe_geometry.height_m)
 
-    @pytest.mark.parametrize('far_field', [True, False])
-    def test_round_trips_the_probe_photon_count(self, far_field: bool) -> None:
+    @pytest.mark.parametrize('exit_wave_propagation', list(ExitWavePropagation))
+    def test_round_trips_the_probe_photon_count(
+        self, exit_wave_propagation: ExitWavePropagation
+    ) -> None:
         """A probe normalized to ``probe_photon_count`` against a transparent object
         simulates patterns carrying exactly that many photons.
 
         The end-to-end statement of the scaling convention: a field array holds photons
         per pixel, so ``sum|P|^2`` is the photon count, propagation to the detector
         leaves it alone, and the detector sums the estimator reads back recover what
-        went in. Parameterized over both regimes because they take different
-        propagators, and only the far-field one changes pitch.
+        went in. Parameterized over every exit-wave propagation because they take
+        different propagators, and only the single-FFT one changes pitch.
         """
         photon_count = 1.0e6
         coord = numpy.arange(_PROBE_PX) - _PROBE_PX // 2
@@ -191,7 +194,7 @@ class TestOutputProperties:
             Probe(array=disk, pixel_geometry=_pixel_geometry()), photon_count
         ).get_array()
 
-        metadata = dataclasses.replace(_metadata(), far_field=far_field)
+        metadata = dataclasses.replace(_metadata(), exit_wave_propagation=exit_wave_propagation)
         product = dataclasses.replace(_make_product([_center_pos()], probe), metadata=metadata)
 
         result = generate_diffraction_data(product)
@@ -398,7 +401,7 @@ def _near_field_product(
         _make_product([_center_pos()], probe_array, _flat_object()),
         metadata=dataclasses.replace(
             _metadata(),
-            far_field=False,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
             focus_object_distance_m=focus_object_distance_m,
             detector_distance_m=detector_distance_m,
         ),
@@ -425,7 +428,9 @@ class TestNearField:
         far = dataclasses.replace(
             _near_field_product(probe),
             metadata=dataclasses.replace(
-                _metadata(), far_field=True, detector_distance_m=_NEAR_FIELD_DISTANCE_M
+                _metadata(),
+                exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
+                detector_distance_m=_NEAR_FIELD_DISTANCE_M,
             ),
         )
 
@@ -471,15 +476,36 @@ class TestNearField:
 
         numpy.testing.assert_allclose(result.get_pattern(0), expected, rtol=1e-12)
 
-    def test_the_propagator_is_chosen_by_sampling_not_by_declaration(self) -> None:
-        """Declaring near field does not force a near-field grid: choose_propagator
-        picks whatever is correctly sampled, so a far-field-sampled geometry still
-        lands on the reciprocal grid. A product declaring a regime its own geometry
-        contradicts is what warn_if_propagation_regime_disagrees reports.
-        """
+    def test_the_propagator_follows_the_declaration_and_warns_when_undersampled(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An angular-spectrum product keeps the projected grid even where the geometry
+        undersamples it, so its reported pitch stays the one the product declares."""
         probe = _random_probe(numpy.random.default_rng(56))
         # 1 m is three orders beyond the angular-spectrum crossover for this grid.
         product = _near_field_product(probe, detector_distance_m=_DETECTOR_DISTANCE_M)
+
+        with caplog.at_level('WARNING', logger='ptychodus.api.propagate'):
+            result = generate_diffraction_data(product)
+
+        assert result.get_pixel_geometry().width_m == pytest.approx(_PIXEL_SIZE_M)
+        assert 'undersamples' in caplog.text
+
+    def test_a_fresnel_transform_cone_beam_reports_the_fraunhofer_pitch(self) -> None:
+        """The Fresnel transform propagates the lab-frame distance onto the reciprocal
+        grid, so the magnification never enters the reported pitch."""
+        probe = _random_probe(numpy.random.default_rng(57))
+        product = _near_field_product(
+            probe,
+            focus_object_distance_m=_NEAR_FIELD_FOCUS_M,
+            detector_distance_m=_DETECTOR_DISTANCE_M,
+        )
+        product = dataclasses.replace(
+            product,
+            metadata=dataclasses.replace(
+                product.metadata, exit_wave_propagation=ExitWavePropagation.FRESNEL_TRANSFORM
+            ),
+        )
 
         result = generate_diffraction_data(product)
 

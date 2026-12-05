@@ -256,7 +256,7 @@ class EstimateSizeViewController(ParameterViewController):
         self._widget.setToolTip(
             'Set the size from the second moments of the mean diffraction pattern. A size '
             'at the sample is taken at the defocus distance above; a waist at the focus '
-            'does not depend on it. Needs far-field data.'
+            'does not depend on it. Unavailable under angular-spectrum (near-field) propagation.'
         )
         self._widget.setEnabled(item.can_estimate_size_from_diffraction())
         self._widget.clicked.connect(self._estimate)

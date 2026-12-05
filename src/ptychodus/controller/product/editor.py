@@ -24,6 +24,7 @@ from PyQt5.QtWidgets import (
 from ptychodus.api.constants import LengthUnit
 from ptychodus.api.diffraction import Polarization
 from ptychodus.api.defocus import AutofocusEstimate, ParallaxEstimate
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.scattering.geometry import ScatteringIssue, find_scattering_issues
 from ptychodus.model.observer import Observable, Observer
 
@@ -74,7 +75,7 @@ class _Row(Enum):
     DIFFRACTION_DATASET = ('Diffraction Dataset', True)
     FOCUS_OBJECT_DISTANCE_MM = ('Focus-Object Distance [mm]', True)
     DEFOCUS_DISTANCE_MM = ('Defocus Distance [mm]', True)
-    FAR_FIELD = ('Far Field', True)
+    EXIT_WAVE_PROPAGATION = ('Exit Wave Propagation', True)
     TWO_THETA_DEG = ('Two Theta [deg]', True)
     DETECTOR_GAMMA_DEG = ('Detector Gamma [deg]', True)
     INCIDENCE_ANGLE_DEG = ('Incidence Angle [deg]', True)
@@ -100,9 +101,21 @@ class _Row(Enum):
         return list(cls)[index]
 
 
-# The regime is a two-state physical property, so the cell reads as a named choice
-# rather than a bare True/False.
-FAR_FIELD_CHOICES: Final[dict[bool, str]] = {True: 'Far Field', False: 'Near Field'}
+# The cell reads as a named choice rather than the stored enum value.
+EXIT_WAVE_PROPAGATION_CHOICES: Final[dict[ExitWavePropagation, str]] = {
+    ExitWavePropagation.FRAUNHOFER: 'Fraunhofer (far field)',
+    ExitWavePropagation.FRESNEL_TRANSFORM: 'Fresnel transform',
+    ExitWavePropagation.ANGULAR_SPECTRUM: 'Angular spectrum (near field)',
+}
+
+
+def parse_exit_wave_propagation_label(text: str) -> ExitWavePropagation | None:
+    """The propagation an `EXIT_WAVE_PROPAGATION_CHOICES` label names, or None for another text."""
+    for propagation, label in EXIT_WAVE_PROPAGATION_CHOICES.items():
+        if label == text:
+            return propagation
+
+    return None
 
 
 class _Col(IntEnum):
@@ -219,8 +232,9 @@ class ProductPropertyTableModel(QAbstractTableModel):
                                 # zero keeps no optic from reading as -0.
                                 distance_m = -metadata_item.focus_object_distance_m.get_value()
                                 return f'{LengthUnit.MILLIMETER.convert(distance_m) + 0.0:.4g}'
-                            case _Row.FAR_FIELD:
-                                return FAR_FIELD_CHOICES[metadata_item.far_field.get_value()]
+                            case _Row.EXIT_WAVE_PROPAGATION:
+                                propagation = metadata_item.get_exit_wave_propagation()
+                                return EXIT_WAVE_PROPAGATION_CHOICES[propagation]
                             case _Row.TWO_THETA_DEG:
                                 return f'{metadata_item.two_theta_deg.get_value():.4g}'
                             case _Row.DETECTOR_GAMMA_DEG:
@@ -241,15 +255,17 @@ class ProductPropertyTableModel(QAbstractTableModel):
         metadata_item = self._product_item.get_metadata_item()
         return find_scattering_issues(
             metadata_item.get_scattering_geometry(),
-            far_field=metadata_item.far_field.get_value(),
+            near_field=metadata_item.get_exit_wave_propagation().is_near_field,
             num_object_layers=self._product_item.get_object_item().get_num_layers(),
         )
 
     def _describe_scattering_geometry(self) -> str:
-        """The regime and propagation, e.g. 'Bragg, far field', flagged when unsupported."""
+        """The regime and propagation, e.g. 'Bragg, fraunhofer (far field)', flagged when
+        unsupported."""
         metadata_item = self._product_item.get_metadata_item()
         regime = metadata_item.get_scattering_geometry().regime
-        propagation = FAR_FIELD_CHOICES[metadata_item.far_field.get_value()].lower()
+        label = EXIT_WAVE_PROPAGATION_CHOICES[metadata_item.get_exit_wave_propagation()]
+        propagation = label.lower()
         text = f'{regime.value.capitalize()}, {propagation}'
         issues = self._find_scattering_issues()
         return f'{text} \u2014 not supported (see tooltip)' if issues else text
@@ -345,13 +361,13 @@ class ProductPropertyTableModel(QAbstractTableModel):
                         -LengthUnit.MILLIMETER.to_meters(distance_mm)
                     )
                     return True
-                case _Row.FAR_FIELD:
-                    text = str(value)
+                case _Row.EXIT_WAVE_PROPAGATION:
+                    propagation = parse_exit_wave_propagation_label(str(value))
 
-                    if text not in FAR_FIELD_CHOICES.values():
+                    if propagation is None:
                         return False
 
-                    metadata_item.far_field.set_value(text == FAR_FIELD_CHOICES[True])
+                    metadata_item.set_exit_wave_propagation(propagation)
                     return True
                 case _Row.TWO_THETA_DEG | _Row.DETECTOR_GAMMA_DEG | _Row.INCIDENCE_ANGLE_DEG:
                     # Positions follow: the positions item re-carries them into the new
@@ -409,10 +425,10 @@ class _PropertyValueDelegate(QStyledItemDelegate):
         self, parent: QWidget, option: QStyleOptionViewItem, index: QModelIndex
     ) -> QWidget:
         match self._source_row(index):
-            case _Row.FAR_FIELD:
+            case _Row.EXIT_WAVE_PROPAGATION:
                 combo = QComboBox(parent)
 
-                for text in FAR_FIELD_CHOICES.values():
+                for text in EXIT_WAVE_PROPAGATION_CHOICES.values():
                     combo.addItem(text, text)
 
                 return combo
@@ -541,7 +557,7 @@ class ProductEditorViewController(Observer, DiffractionDatasetRepositoryObserver
         has_dataset = self._product.get_dataset() is not None
         self._dialog.actions_view.estimate_probe_photon_count_button.setEnabled(has_dataset)
         self._dialog.actions_view.estimate_defocus_button.setEnabled(
-            has_dataset and metadata.far_field.get_value()
+            has_dataset and not metadata.get_exit_wave_propagation().is_near_field
         )
 
     def _estimate_probe_photon_count(self) -> None:

@@ -32,7 +32,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast, Final, Literal
+from typing import TYPE_CHECKING, Any, cast, Final, Literal, TypeVar
 
 import numpy
 from pydantic import BaseModel
@@ -76,6 +76,7 @@ from ptychodus.api.probe import Probe, ProbeGeometry
 from ptychodus.api.simulate.probe import generate_average_pattern_probe, rescale_probe_intensity
 from ptychodus.api.probe_positions import ProbePositionSequence
 from ptychodus.api.product import Product
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.reconstruct import (
     PositionIndexFilter,
     ReconstructInput,
@@ -119,6 +120,8 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+_SettingT = TypeVar('_SettingT')
 
 
 def _group_rank() -> int:
@@ -245,17 +248,17 @@ def resolve_quantity(
 def resolve_flag(
     logger: logging.Logger,
     quantity: str,
-    override: bool | None,
-    from_file: bool | None,
-    fallback: bool,
+    override: _SettingT | None,
+    from_file: _SettingT | None,
+    fallback: _SettingT,
     flag: str,
     *,
     level: int = logging.INFO,
-) -> bool:
-    """Pick a boolean from the command line, the file, or a fallback, and say which.
+) -> _SettingT:
+    """Pick a setting from the command-line *flag*, the file, or a fallback, and say which.
 
-    The boolean sibling of :func:`resolve_quantity`, with the same precedence and the
-    same reason for reporting it: a run that guessed the propagation regime must stay
+    The non-numeric sibling of :func:`resolve_quantity`, with the same precedence and the
+    same reason for reporting it: a run that guessed the exit-wave propagation must stay
     distinguishable from one that read it off the instrument. Unlike a geometry
     quantity there is always a fallback, so this never raises.
     """
@@ -808,22 +811,29 @@ def parse_reconstruction(
 
 
 def default_reconstruction(
-    libraries: PluginCatalog[ReconstructorLibrary], *, far_field: bool
+    libraries: PluginCatalog[ReconstructorLibrary], *, exit_wave_propagation: ExitWavePropagation
 ) -> ResolvedReconstruction:
-    """The run made when no options are given: stock pty-chi, its algorithm by regime.
+    """The run made when no options are given: stock pty-chi, its algorithm by propagation.
+
+    Angular-spectrum (near-field) propagation falls back to BH; Fraunhofer and the
+    Fresnel transform to LSQML.
 
     Raises:
         OptionsError: if pty-chi is not installed, since only an options document can then
             say what to run.
     """
-    algorithm = _DEFAULT_FAR_FIELD_ALGORITHM if far_field else _DEFAULT_NEAR_FIELD_ALGORITHM
+    algorithm = (
+        _DEFAULT_NEAR_FIELD_ALGORITHM
+        if exit_wave_propagation.is_near_field
+        else _DEFAULT_FAR_FIELD_ALGORITHM
+    )
 
     try:
         plugin, reconstructor = resolve_reconstructor(libraries, _DEFAULT_LIBRARY, algorithm)
     except OptionsError as exc:
         raise OptionsError(f'{exc} Pass --options to name a library that is.') from exc
 
-    if not far_field:
+    if exit_wave_propagation.is_near_field:
         logger.info('No options given; using %s for a near-field reconstruction.', algorithm)
 
     return ResolvedReconstruction(
@@ -895,7 +905,7 @@ def resolve_ptychi_reconstruction(
     libraries: PluginCatalog[ReconstructorLibrary],
     options_file: Path | None,
     *,
-    far_field: bool,
+    exit_wave_propagation: ExitWavePropagation,
     num_sync_epochs: int | None = None,
 ) -> ResolvedReconstruction:
     """The pty-chi run a pty-chi driver makes: from `options_file`, else the default.
@@ -907,7 +917,7 @@ def resolve_ptychi_reconstruction(
         OptionsError: if the document is unusable or names another library.
     """
     resolved = (
-        default_reconstruction(libraries, far_field=far_field)
+        default_reconstruction(libraries, exit_wave_propagation=exit_wave_propagation)
         if options_file is None
         else read_reconstruction(libraries, options_file)
     )
@@ -1028,7 +1038,7 @@ def generate_average_pattern_initial_probe(
     *,
     photon_wavelength_m: float,
     detector_distance_m: float,
-    far_field: bool,
+    exit_wave_propagation: ExitWavePropagation,
     focus_object_distance_m: float,
     probe_photon_count: float,
     propagation_distance_m: float = 0.0,
@@ -1036,10 +1046,10 @@ def generate_average_pattern_initial_probe(
     """The cold-start probe, back-propagated from the mean pattern and normalized.
 
     Back-propagating the mean pattern estimates the probe without asserting an optic at
-    all, so one command shape serves zone plates, KB mirrors and pinholes alike. In far
-    field the estimate is the beam at its waist, carried to the object by the defocus the
-    product states; in near field the back-propagation already lands it in the object
-    plane of the equivalent geometry. *propagation_distance_m* moves it further, to refine
+    all, so one command shape serves zone plates, KB mirrors and pinholes alike. Under
+    Fraunhofer and the Fresnel transform the estimate is the beam at its waist, carried to
+    the object by the defocus the product states; under the angular spectrum the
+    back-propagation already lands it in the object plane of the equivalent geometry. *propagation_distance_m* moves it further, to refine
     where the probe plane sits. The mean pattern carries the mean transmitted photons,
     which is less than the incident photon count wherever the sample absorbs, so the
     probe is rescaled to *probe_photon_count*, the illumination it states.
@@ -1054,9 +1064,10 @@ def generate_average_pattern_initial_probe(
         flat_field=assembled_data.get_flat_field(),
         photon_wavelength_m=photon_wavelength_m,
         detector_distance_m=detector_distance_m,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         defocus_distance_m=(
-            (-focus_object_distance_m if far_field else 0.0) + propagation_distance_m
+            (0.0 if exit_wave_propagation.is_near_field else -focus_object_distance_m)
+            + propagation_distance_m
         ),
     )
     return rescale_probe_intensity(probe, probe_photon_count)

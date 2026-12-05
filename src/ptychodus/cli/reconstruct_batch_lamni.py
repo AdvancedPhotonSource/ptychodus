@@ -84,6 +84,7 @@ from ptychodus.api.geometry import ImageExtent
 from ptychodus.api.io import StandardFileLayout
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.preprocess.diffraction import FilterValuesStep
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.cli._batch_lamni_settings import (
     Batch,
     BatchSettings,
@@ -426,9 +427,13 @@ def reconstruct_batch_lamni(
     selected = plan_batch_lamni(settings)
     registry = PluginRegistry.load_plugins()
     libraries = registry.reconstructor_libraries
+    stated_propagation = settings.metadata_overrides.exit_wave_propagation
     resolved = (
         default_reconstruction(
-            libraries, far_field=settings.metadata_overrides.far_field is not False
+            libraries,
+            exit_wave_propagation=(
+                ExitWavePropagation.FRAUNHOFER if stated_propagation is None else stated_propagation
+            ),
         )
         if options is None
         else ptychi_reconstruction(libraries, options)

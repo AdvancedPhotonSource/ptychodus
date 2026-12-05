@@ -1,8 +1,8 @@
 """Flat-phased apertures: a disk, a rectangle and a super-Gaussian profile.
 
 Each forms an amplitude at the object plane, takes the quadratic phase of a beam sampled
-the product's defocus past the focus when the detector is in the far field, and is then
-carried by its propagation distance.
+the product's defocus past the focus under Fraunhofer or Fresnel-transform propagation, and
+is then carried by its propagation distance.
 """
 
 from __future__ import annotations

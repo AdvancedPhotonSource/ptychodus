@@ -36,7 +36,7 @@ from ptychodus.api.object import Object, ObjectGeometry, compute_object_geometry
 from ptychodus.api.product import Product, ProductMetadata
 from ptychodus.api.scattering.geometry import ScatteringGeometry
 from ptychodus.api.simulate.diffraction import generate_diffraction_data
-from ptychodus.api.propagate import compute_magnification
+from ptychodus.api.propagate import ExitWavePropagation, compute_magnification
 
 DETECTOR_PIXEL_M = 7.5e-5
 # noqa: E402
@@ -325,7 +325,7 @@ def _phase_scan() -> tuple[
 def _generate(
     initial_object: rs.InitialObject,
     *,
-    far_field: bool = True,
+    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
     scattering_geometry: ScatteringGeometry | None = None,
     incident_beam: IncidentBeamEstimate | None = None,
 ) -> numpy.ndarray:
@@ -338,7 +338,7 @@ def _generate(
         positions,
         probe,
         detector_extent=extent,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         scattering_geometry=(
             ScatteringGeometry() if scattering_geometry is None else scattering_geometry
         ),
@@ -358,7 +358,10 @@ def test_stxm_dpc_generates_a_structured_object_at_the_measured_transmission() -
     'kwargs',
     [
         dict(initial_object=rs.InitialObject.UNIFORM),
-        dict(initial_object=rs.InitialObject.STXM_DPC, far_field=False),
+        dict(
+            initial_object=rs.InitialObject.STXM_DPC,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+        ),
         dict(
             initial_object=rs.InitialObject.STXM_DPC,
             scattering_geometry=ScatteringGeometry(two_theta_deg=30.0),
@@ -556,37 +559,64 @@ def test_conditioning_profiles_offer_the_detector_map_options() -> None:
     assert not args.divide_flat_field
 
 
-class TestNearFieldOptIn:
-    """Near field is declared, never inferred, and no existing run changes."""
+class TestExitWavePropagationOption:
+    """The exit-wave propagation is declared, never inferred."""
 
-    def test_every_profile_defaults_to_far_field(self) -> None:
+    _REQUIRED_ARGUMENTS = (
+        '--diffraction-file',
+        'd',
+        '--position-file',
+        'p',
+        '--output-directory',
+        'o',
+    )
+
+    def test_every_profile_defaults_to_fraunhofer(self) -> None:
         for name, profile in _profiles().items():
-            assert profile.default_far_field is True, name
+            assert profile.default_exit_wave_propagation is ExitWavePropagation.FRAUNHOFER, name
 
-    def test_the_flag_is_unset_rather_than_false_by_default(self) -> None:
-        # The file may declare the regime, so "the user said nothing" has to stay
-        # distinguishable from "the user asked for far field".
+    def test_the_option_is_unset_by_default(self) -> None:
+        # The file may declare the propagation, so "the user said nothing" has to stay
+        # distinguishable from an explicit choice.
         for name, profile in _profiles().items():
-            assert _defaults(profile).near_field is None, name
+            assert _defaults(profile).exit_wave_propagation is None, name
 
-    def test_the_flag_is_accepted_with_a_focus_distance(self) -> None:
+    def test_the_angular_spectrum_is_accepted_with_a_focus_distance(self) -> None:
         parser = rs.build_standard_parser(_profiles()['lamni'])
 
         args = parser.parse_args(
             [
-                '--diffraction-file',
-                'd',
-                '--position-file',
-                'p',
-                '--output-directory',
-                'o',
-                '--near-field',
+                *self._REQUIRED_ARGUMENTS,
+                '--exit-wave-propagation',
+                'angular_spectrum',
                 '--focus-object-distance-m=-9e-4',
             ]
         )
 
-        assert args.near_field is True
+        assert args.exit_wave_propagation is ExitWavePropagation.ANGULAR_SPECTRUM
         assert args.focus_object_distance_m == pytest.approx(-9e-4)
+
+    def test_the_fresnel_transform_parses_to_the_enum(self) -> None:
+        parser = rs.build_standard_parser(_profiles()['lamni'])
+
+        args = parser.parse_args(
+            [*self._REQUIRED_ARGUMENTS, '--exit-wave-propagation', 'fresnel_transform']
+        )
+
+        assert args.exit_wave_propagation is ExitWavePropagation.FRESNEL_TRANSFORM
+
+    @pytest.mark.parametrize(
+        'arguments',
+        [
+            ['--exit-wave-propagation', 'near_field'],
+            ['--near-field'],
+        ],
+    )
+    def test_anything_else_is_rejected(self, arguments: list[str]) -> None:
+        parser = rs.build_standard_parser(_profiles()['lamni'])
+
+        with pytest.raises(SystemExit):
+            parser.parse_args([*self._REQUIRED_ARGUMENTS, *arguments])
 
     def test_a_negative_focus_distance_needs_the_equals_form(self) -> None:
         """The common case is negative, and argparse reads a bare -9e-4 as an option.
@@ -617,12 +647,16 @@ class TestNearFieldOptIn:
 
 
 class TestNearFieldProbeGeometry:
-    """The regime decides how the detector grid maps onto the object."""
+    """The declared propagation decides how the detector grid maps onto the object."""
 
     def _geometry(self, *, magnification: float) -> ProbeGeometry:
-        return ProbeGeometry.from_near_field(
+        # The angular spectrum's pitch involves neither wavelength nor distance.
+        return ProbeGeometry.from_detector(
             PixelGeometry(width_m=DETECTOR_PIXEL_M, height_m=DETECTOR_PIXEL_M),
             ImageExtent(width_px=64, height_px=64),
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+            wavelength_m=1.0e-10,
+            detector_distance_m=1.0,
             magnification=magnification,
         )
 

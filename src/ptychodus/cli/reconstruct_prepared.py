@@ -326,7 +326,9 @@ def main() -> ExitCode:
 
     if resolved is None:
         try:
-            resolved = default_reconstruction(libraries, far_field=product.metadata.far_field)
+            resolved = default_reconstruction(
+                libraries, exit_wave_propagation=product.metadata.exit_wave_propagation
+            )
         except OptionsError as exc:
             logger.error('%s', exc)
             return ExitCode.USAGE

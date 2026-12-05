@@ -23,6 +23,7 @@ import pytest
 pytest.importorskip('ptychi')
 
 from ptychodus.api.product import LossValue  # noqa: E402
+from ptychodus.api.propagate import ExitWavePropagation  # noqa: E402
 from ptychodus.api.reconstruct import ReconstructOutput  # noqa: E402
 
 from ptychodus.cli import reconstruct_subprocess  # noqa: E402
@@ -149,7 +150,9 @@ def _stub_reconstruction(
     monkeypatch.setattr(
         reconstruct_subprocess,
         'load_product',
-        lambda path: argparse.Namespace(metadata=argparse.Namespace(far_field=True)),
+        lambda path: argparse.Namespace(
+            metadata=argparse.Namespace(exit_wave_propagation=ExitWavePropagation.FRAUNHOFER)
+        ),
     )
 
     class _Input:

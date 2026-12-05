@@ -25,6 +25,7 @@ export interface RunRead {
 
 export type Polarization = 'left_circular' | 'right_circular';
 export type ScatteringRegime = 'transmission' | 'bragg' | 'laue';
+export type ExitWavePropagation = 'fraunhofer' | 'fresnel_transform' | 'angular_spectrum';
 
 export interface DerivedFromEdge {
   kind: 'diffraction' | 'product' | 'fluorescence';
@@ -125,7 +126,7 @@ export interface ProductRead extends RowBase {
   comments: string | null;
   detector_distance_m: number | null;
   focus_object_distance_m: number | null;
-  far_field: boolean | null;
+  exit_wave_propagation: ExitWavePropagation | null;
   photon_energy_eV: number | null;
   probe_photon_count: number | null;
   exposure_time_s: number | null;

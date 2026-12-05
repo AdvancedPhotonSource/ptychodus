@@ -14,6 +14,7 @@ from ....model.diffraction import DetectorSettings, DiffractionSettings
 from ....model.product import ProductSettings
 from ....view.diffraction import OpenDatasetWizardMetadataPage
 from ...parameters import LengthParameterViewController
+from ...product.editor import EXIT_WAVE_PROPAGATION_CHOICES
 
 
 @dataclass(frozen=True)
@@ -140,9 +141,9 @@ def _format_focus_object_distance(metadata: DiffractionMetadata) -> str:
     return f'{distance_m / LengthUnit.MILLIMETER.meters_per_unit:.3f} {LengthUnit.MILLIMETER.label}{side}'
 
 
-def _format_far_field(metadata: DiffractionMetadata) -> str:
-    far_field = metadata.far_field
-    return '—' if far_field is None else ('Far field' if far_field else 'Near field')
+def _format_exit_wave_propagation(metadata: DiffractionMetadata) -> str:
+    propagation = metadata.exit_wave_propagation
+    return '—' if propagation is None else EXIT_WAVE_PROPAGATION_CHOICES[propagation]
 
 
 def _format_photon_energy(metadata: DiffractionMetadata) -> str:
@@ -237,10 +238,10 @@ class OpenDatasetWizardMetadataViewController:
                 apply=self._apply_focus_object_distance,
             ),
             _MetadataRow(
-                name='Propagation Regime',
-                is_present=lambda m: m.far_field is not None,
-                format_value=_format_far_field,
-                apply=self._apply_far_field,
+                name='Exit Wave Propagation',
+                is_present=lambda m: m.exit_wave_propagation is not None,
+                format_value=_format_exit_wave_propagation,
+                apply=self._apply_exit_wave_propagation,
             ),
             _MetadataRow(
                 name='Beam Center',
@@ -329,12 +330,12 @@ class OpenDatasetWizardMetadataViewController:
         if distance_m is not None:
             self._product_settings.focus_object_distance_m.set_value(distance_m)
 
-    # --- Propagation regime ---
+    # --- Exit-wave propagation ---
 
-    def _apply_far_field(self, metadata: DiffractionMetadata) -> None:
-        far_field = metadata.far_field
-        if far_field is not None:
-            self._product_settings.far_field.set_value(far_field)
+    def _apply_exit_wave_propagation(self, metadata: DiffractionMetadata) -> None:
+        propagation = metadata.exit_wave_propagation
+        if propagation is not None:
+            self._product_settings.exit_wave_propagation.set_value(propagation.value)
 
     # --- Beam center ---
 

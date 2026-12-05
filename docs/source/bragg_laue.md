@@ -76,12 +76,12 @@ from ptychodus.api.simulate.object import generate_uniform_object
 geometry = ScatteringGeometry(two_theta_deg=33.6, detector_gamma_deg=0.5, incidence_angle_deg=17.2)
 
 # Positions as the scan recorded them, carried into the exit frame.
-transform = resolve_exit_frame_transform(geometry, far_field=True)
+transform = resolve_exit_frame_transform(geometry, near_field=False)
 positions = ProbePositionSequence(list(transform_probe_positions(lab_positions, transform)))
 
 # A zone-plate probe describes the beam's cross section, so it is resampled too.
 probes = transform_probe_to_exit_frame(
-    ProbeEnsemble.from_probe(zone_plate_probe), geometry, far_field=True
+    ProbeEnsemble.from_probe(zone_plate_probe), geometry, near_field=False
 )
 
 product = Product(

@@ -48,7 +48,7 @@ from ptychodus.api.object import ObjectGeometry, ObjectGeometryProvider, compute
 from ptychodus.api.plugins import Plugin, PluginCatalog, PluginRegistry
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
-from ptychodus.api.propagate import compute_product_geometry
+from ptychodus.api.propagate import ExitWavePropagation, compute_product_geometry
 from ptychodus.api.reconstruct import (
     PositionIndexFilter,
     ReconstructInput,
@@ -98,7 +98,7 @@ class _CanvasGeometryProvider(ObjectGeometryProvider):
 
     @property
     def exit_wave_propagation_distance_m(self) -> float:
-        if self._metadata.far_field:
+        if not self._metadata.exit_wave_propagation.is_near_field:
             return self._metadata.detector_distance_m
 
         geometry = compute_product_geometry(
@@ -107,13 +107,13 @@ class _CanvasGeometryProvider(ObjectGeometryProvider):
             exposure_time_s=self._metadata.exposure_time_s,
             detector_distance_m=self._metadata.detector_distance_m,
             focus_object_distance_m=self._metadata.focus_object_distance_m,
-            far_field=self._metadata.far_field,
+            exit_wave_propagation=self._metadata.exit_wave_propagation,
         )
         return geometry.object_plane_propagation_distance_m
 
     @property
-    def far_field(self) -> bool:
-        return self._metadata.far_field
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        return self._metadata.exit_wave_propagation
 
     def get_probe_positions(self) -> Sequence[ProbePosition]:
         return self._positions
@@ -464,6 +464,7 @@ def _synthesize(
         diffraction_patterns=data.get_patterns(),
         bad_pixels=data.get_bad_pixels(),
         product=truth,
+        detector_pixel_geometry=data.get_pixel_geometry(),
     )
 
 

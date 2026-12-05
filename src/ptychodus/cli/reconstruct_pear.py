@@ -109,9 +109,7 @@ from ptychodus.api.affine import AffineTransform, transform_probe_positions
 from ptychodus.api.probe import Probe, ProbeGeometry, ProbeEnsemble, shift_probe
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
-from ptychodus.api.propagate import (
-    compute_magnification,
-)
+from ptychodus.api.propagate import ExitWavePropagation, compute_magnification
 from ptychodus.api.reconstruct import prepare_reconstruct_input
 from ptychodus.api.simulate.object import generate_uniform_object
 from ptychodus.api.simulate.probe import (
@@ -213,6 +211,15 @@ class PearParameters(BaseModel):
     # Near field only, and required there: the data cannot estimate it. 0 is a parallel beam.
     focal_sample_dist_m: float | None = None
     near_field_ptycho: bool = False
+
+    @property
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        """The angular spectrum for a near-field scan, else Fraunhofer."""
+        return (
+            ExitWavePropagation.ANGULAR_SPECTRUM
+            if self.near_field_ptycho
+            else ExitWavePropagation.FRAUNHOFER
+        )
 
     # --- diffraction preprocessing ---
     diff_pattern_size_pix: int = 0
@@ -909,24 +916,19 @@ def main() -> ExitCode:
     magnification = compute_magnification(detector_distance_m, focus_object_distance_m)
     image_extent = assembled_data.get_image_extent()
 
-    if params.near_field_ptycho:
-        # Near field: the detector pixels project onto the sample through the cone,
-        # demagnified by M. Keying this off `magnification != 1.0` instead would send
-        # the parallel-beam case -- no focusing optic, so M is exactly 1 and the object
-        # pixel equals the detector pixel -- down the far-field branch, which returns a
-        # completely different pixel size with nothing to signal the substitution.
-        probe_geometry = ProbeGeometry.from_near_field(
-            detector_pixel_geometry,
-            image_extent,
-            magnification=magnification,
-        )
-    else:
-        probe_geometry = ProbeGeometry.from_far_field(
-            assembled_data.get_pixel_geometry(),
-            image_extent,
-            wavelength_m=wavelength_m,
-            distance_m=detector_distance_m,
-        )
+    # Near field: the detector pixels project onto the sample through the cone,
+    # demagnified by M. Keying this off `magnification != 1.0` instead would send the
+    # parallel-beam case -- no focusing optic, so M is exactly 1 and the object pixel
+    # equals the detector pixel -- down the far-field branch, which returns a completely
+    # different pixel size with nothing to signal the substitution.
+    probe_geometry = ProbeGeometry.from_detector(
+        assembled_data.get_pixel_geometry(),
+        image_extent,
+        exit_wave_propagation=params.exit_wave_propagation,
+        wavelength_m=wavelength_m,
+        detector_distance_m=detector_distance_m,
+        magnification=magnification,
+    )
 
     logger.info('Probe geometry: %s (magnification %g)', probe_geometry, magnification)
 
@@ -972,7 +974,7 @@ def main() -> ExitCode:
                 # The product's focus in the probe's frame.
                 defocus_distance_m=-focus_object_distance_m,
             ),
-            far_field=not params.near_field_ptycho,
+            exit_wave_propagation=params.exit_wave_propagation,
             photon_wavelength_m=wavelength_m,
             defocus_distance_m=-focus_object_distance_m,
         ).get_array()
@@ -1108,7 +1110,7 @@ def main() -> ExitCode:
             mass_attenuation_m2_per_kg=0.0,
             tomography_angle_deg=0.0,
             focus_object_distance_m=focus_object_distance_m,
-            far_field=not params.near_field_ptycho,
+            exit_wave_propagation=params.exit_wave_propagation,
         ),
         probe_positions=positions,
         probes=probe_ensemble,

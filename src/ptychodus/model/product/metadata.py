@@ -4,6 +4,7 @@ import logging
 
 from ptychodus.api.diffraction import Polarization
 from ptychodus.api.product import ProductMetadata
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.scattering.geometry import ScatteringGeometry
 
 from ..parameters import Parameter, ParameterGroup
@@ -66,7 +67,7 @@ class MetadataRepositoryItem(ParameterGroup):
         focus_object_distance_m: float | None = None,
         tilt_angle_deg: float | None = None,
         polarization: Polarization | None = None,
-        far_field: bool | None = None,
+        exit_wave_propagation: ExitWavePropagation | None = None,
         i0_photons_per_count: float | None = None,
         scattering_geometry: ScatteringGeometry | None = None,
     ) -> None:
@@ -143,12 +144,13 @@ class MetadataRepositoryItem(ParameterGroup):
 
         self._add_parameter('polarization', self.polarization)
 
-        self.far_field = settings.far_field.copy()
+        # Stored as its string value for INI round-trip, like the polarization.
+        self.exit_wave_propagation = settings.exit_wave_propagation.copy()
 
-        if far_field is not None:
-            self.far_field.set_value(far_field)
+        if exit_wave_propagation is not None:
+            self.exit_wave_propagation.set_value(exit_wave_propagation.value)
 
-        self._add_parameter('far_field', self.far_field)
+        self._add_parameter('exit_wave_propagation', self.exit_wave_propagation)
 
         self.i0_photons_per_count = settings.i0_photons_per_count.copy()
 
@@ -184,7 +186,7 @@ class MetadataRepositoryItem(ParameterGroup):
         self.polarization.set_value(
             metadata.polarization.value if metadata.polarization is not None else ''
         )
-        self.far_field.set_value(metadata.far_field)
+        self.exit_wave_propagation.set_value(metadata.exit_wave_propagation.value)
         self.i0_photons_per_count.set_value(metadata.i0_photons_per_count)
         self.two_theta_deg.set_value(metadata.scattering_geometry.two_theta_deg)
         self.detector_gamma_deg.set_value(metadata.scattering_geometry.detector_gamma_deg)
@@ -207,10 +209,16 @@ class MetadataRepositoryItem(ParameterGroup):
             focus_object_distance_m=self.focus_object_distance_m.get_value(),
             tilt_angle_deg=self.tilt_angle_deg.get_value(),
             polarization=self._parse_polarization(self.polarization.get_value()),
-            far_field=self.far_field.get_value(),
+            exit_wave_propagation=self.get_exit_wave_propagation(),
             i0_photons_per_count=self.i0_photons_per_count.get_value(),
             scattering_geometry=self.get_scattering_geometry(),
         )
+
+    def get_exit_wave_propagation(self) -> ExitWavePropagation:
+        return self._parse_exit_wave_propagation(self.exit_wave_propagation.get_value())
+
+    def set_exit_wave_propagation(self, value: ExitWavePropagation) -> None:
+        self.exit_wave_propagation.set_value(value.value)
 
     def get_scattering_geometry(self) -> ScatteringGeometry:
         return ScatteringGeometry(
@@ -228,3 +236,15 @@ class MetadataRepositoryItem(ParameterGroup):
         except ValueError:
             logger.warning('Unknown polarization value in settings: %r; treating as None.', raw)
             return None
+
+    @staticmethod
+    def _parse_exit_wave_propagation(raw: str) -> ExitWavePropagation:
+        try:
+            return ExitWavePropagation(raw)
+        except ValueError:
+            logger.warning(
+                'Unknown exit-wave propagation value in settings: %r; treating as %s.',
+                raw,
+                ExitWavePropagation.FRAUNHOFER.value,
+            )
+            return ExitWavePropagation.FRAUNHOFER

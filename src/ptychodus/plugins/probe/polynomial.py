@@ -86,11 +86,11 @@ class HermiteGaussProbeGenerator(ProbeGenerator):
             defocus_distance_m=defocus_distance_m,
         )
         # As for an optic: the beam at the defocus, with the focus's spherical wave divided
-        # out in near field. The propagation distance then moves the plane within that
-        # frame, as it does for every other generator.
+        # out under angular-spectrum propagation. The propagation distance then moves the
+        # plane within that frame, as it does for every other generator.
         probe = to_reconstruction_frame(
             probe,
-            far_field=geometry_provider.far_field,
+            exit_wave_propagation=geometry_provider.exit_wave_propagation,
             photon_wavelength_m=photon_wavelength_m,
             defocus_distance_m=defocus_distance_m,
         )

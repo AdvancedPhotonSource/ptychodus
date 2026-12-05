@@ -63,6 +63,7 @@ from ptychodus.api.preprocess.noise import compute_robust_statistics
 from ptychodus.api.probe import Probe, ProbeGeometry, ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.scattering.frame import (
     resolve_exit_frame_transform,
     transform_probe_to_exit_frame,
@@ -151,9 +152,9 @@ class InstrumentProfile:
     # None means the file must record a pixel size and it is an error when it does not.
     default_detector_pixel_size_m: float | None = None
 
-    # Near field is opt-in everywhere: no instrument declares it by default, so no
-    # existing run changes behavior.
-    default_far_field: bool = True
+    # Fraunhofer everywhere: an instrument whose data needs the Fresnel transform or the
+    # angular spectrum states it here, else a run states it with --exit-wave-propagation.
+    default_exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER
 
     # STXM-DPC everywhere, since every instrument here measures hard x-rays in transmission;
     # an instrument whose data it misleads opts out here rather than in every command.
@@ -325,14 +326,18 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         help=profile.fzp_preset_help,
     )
     parser.add_argument(
-        '--near-field',
-        action='store_true',
-        # None, not False: the file may declare the regime, and "unset" has to stay
-        # distinguishable from "the user asked for far field".
+        '--exit-wave-propagation',
+        type=ExitWavePropagation,
+        choices=list(ExitWavePropagation),
+        # None: the file may declare the propagation, and "unset" has to stay
+        # distinguishable from an explicit choice.
         default=None,
         help=(
-            'Reconstruct in the near field: the object is sampled at the detector pitch '
-            'demagnified, rather than through the Fraunhofer relation.'
+            'How the exit wave reaches the detector. fraunhofer and fresnel_transform '
+            'sample the object through the Fourier relation, the latter keeping the '
+            'quadratic phase; angular_spectrum (near field) samples it at the detector '
+            'pitch demagnified. Unset, it is read from the diffraction file, else the '
+            f'instrument default ({profile.default_exit_wave_propagation}).'
         ),
     )
     parser.add_argument(
@@ -343,8 +348,8 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
             'Signed position of the beam focus with the origin at the object, so a focus '
             'upstream is negative. Its negation is the defocus every model probe is built '
             'at, and in near field it sets the magnification besides. Unset, it is read '
-            'from the diffraction file, else estimated from far-field data; near field '
-            'requires it (0 for a parallel beam). '
+            'from the diffraction file, else estimated from the data unless the '
+            'propagation is angular_spectrum, which requires it (0 for a parallel beam). '
             'Attach a negative value with "=" -- argparse reads a bare -9e-4 as an '
             'option name, though -0.0009 is fine.'
         ),
@@ -355,7 +360,8 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         default=0.0,
         help=(
             'Propagate the data-derived initial probe this far after back-propagating it, '
-            'to refine where the probe plane sits; in far field it adds to the defocus. '
+            'to refine where the probe plane sits; unless the propagation is angular_spectrum, '
+            'it adds to the defocus. '
             'Ignored with --fzp-preset or --probe-file.'
         ),
     )
@@ -477,7 +483,8 @@ def _add_scattering_geometry_arguments(parser: argparse.ArgumentParser) -> None:
 def _add_defocus_estimate_arguments(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group(
         'defocus estimate',
-        'In far field, when neither --focus-object-distance-m nor the diffraction file states '
+        'Unless the propagation is angular_spectrum, when neither --focus-object-distance-m '
+        'nor the diffraction file states '
         'the focus, the defocus is measured from the parallax between bright-field images, '
         'in one binned pass over the patterns, and the focus set from it; an unresolved '
         'estimate leaves the focus at zero. A resolved estimate is then refined by autofocus: '
@@ -863,14 +870,14 @@ def _generate_initial_object(
     probe: Probe,
     *,
     detector_extent: ImageExtent,
-    far_field: bool,
+    exit_wave_propagation: ExitWavePropagation,
     scattering_geometry: ScatteringGeometry,
 ) -> Object:
     """The object the reconstruction starts from, scaled to the measured transmission.
 
     STXM-DPC reads the incident-beam estimate's moments, already corrected for beam decay
-    by I0, and the probe sets the region it is supported on. It needs far-field data, and
-    a forward geometry: off axis the positions are in the exit frame while the centroids
+    by I0, and the probe sets the region it is supported on. It needs Fraunhofer or
+    Fresnel-transform propagation, and a forward geometry: off axis the positions are in the exit frame while the centroids
     are not. Where it cannot serve, or fails, the object is uniform. Either way it is not
     transparent but scaled to the mean transmission the patterns imply, so the exit wave
     predicts the detector sums recorded instead of the unobstructed beam; absorption
@@ -880,7 +887,7 @@ def _generate_initial_object(
     transmission = incident_beam.mean_amplitude_transmission
 
     if initial_object is InitialObject.STXM_DPC:
-        if not far_field:
+        if exit_wave_propagation.is_near_field:
             logger.info('STXM-DPC needs far-field data; generating a uniform initial object.')
         elif not scattering_geometry.is_forward:
             logger.info('STXM-DPC needs a forward geometry; generating a uniform initial object.')
@@ -935,7 +942,7 @@ def _build_initial_probe(
     *,
     photon_wavelength_m: float,
     detector_distance_m: float,
-    far_field: bool,
+    exit_wave_propagation: ExitWavePropagation,
     focus_object_distance_m: float,
     probe_photon_count: float,
     scattering_geometry: ScatteringGeometry,
@@ -980,14 +987,16 @@ def _build_initial_probe(
                     # The displacement the product states, in the probe's frame.
                     defocus_distance_m=-focus_object_distance_m,
                 ),
-                far_field=far_field,
+                exit_wave_propagation=exit_wave_propagation,
                 photon_wavelength_m=photon_wavelength_m,
                 defocus_distance_m=-focus_object_distance_m,
             ),
             probe_photon_count,
         )
         return transform_probe_to_exit_frame(
-            ProbeEnsemble.from_probe(zone_plate_probe), scattering_geometry, far_field=far_field
+            ProbeEnsemble.from_probe(zone_plate_probe),
+            scattering_geometry,
+            near_field=exit_wave_propagation.is_near_field,
         ).get_mean_probe()
 
     # No zone-plate preset was asked for, so the cold start comes from the data.
@@ -997,7 +1006,7 @@ def _build_initial_probe(
         assembled_data,
         photon_wavelength_m=photon_wavelength_m,
         detector_distance_m=detector_distance_m,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         focus_object_distance_m=focus_object_distance_m,
         probe_photon_count=probe_photon_count,
         propagation_distance_m=args.probe_propagation_distance_m,
@@ -1120,23 +1129,24 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
         None,
         '--photon-energy-eV',
     )
-    far_field = resolve_flag(
+    exit_wave_propagation = resolve_flag(
         logger,
-        'Far field',
-        False if args.near_field else None,
-        metadata.far_field,
-        profile.default_far_field,
-        '--near-field',
+        'Exit-wave propagation',
+        args.exit_wave_propagation,
+        metadata.exit_wave_propagation,
+        profile.default_exit_wave_propagation,
+        '--exit-wave-propagation',
     )
     # The one statement of the defocus every model probe is built at, and in near field
-    # the magnification besides. Near field needs it now, for the probe geometry; far
-    # field estimates an unstated one once the object geometry exists.
+    # the magnification besides. Near field needs it now, for the probe geometry;
+    # Fraunhofer and the Fresnel transform estimate an unstated one once the object
+    # geometry exists.
     stated_focus_object_distance_m = resolve_stated_focus_object_distance_m(
         logger, args.focus_object_distance_m, metadata.focus_object_distance_m
     )
     focus_object_distance_m = 0.0
 
-    if not far_field:
+    if exit_wave_propagation.is_near_field:
         try:
             focus_object_distance_m = require_near_field_focus_object_distance_m(
                 stated_focus_object_distance_m, source='--focus-object-distance-m'
@@ -1264,7 +1274,9 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     scattering_geometry = _resolve_scattering_geometry(
         logger, args, metadata.scattering_geometry, profile
     )
-    exit_transform = resolve_exit_frame_transform(scattering_geometry, far_field=far_field)
+    exit_transform = resolve_exit_frame_transform(
+        scattering_geometry, near_field=exit_wave_propagation.is_near_field
+    )
 
     if exit_transform != AffineTransform.create_identity():
         positions = ProbePositionSequence(
@@ -1274,22 +1286,21 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     photon_wavelength_m = energy_eV_to_wavelength_m(photon_energy_eV)
     # Keyed off the declaration rather than off a magnification of one: a near-field
     # scan with no focusing optic is a parallel beam at M = 1, and sampling that through
-    # the Fraunhofer relation would still be wrong.
-    if far_field:
-        probe_geometry = ProbeGeometry.from_far_field(
-            assembled_data.get_pixel_geometry(),
-            assembled_data.get_image_extent(),
-            wavelength_m=photon_wavelength_m,
-            distance_m=detector_distance_m,
-        )
-    else:
-        magnification = compute_magnification(detector_distance_m, focus_object_distance_m)
+    # the Fraunhofer relation would still be wrong. Fraunhofer and the Fresnel transform
+    # ignore the magnification, which cancels in their Fourier relation.
+    magnification = compute_magnification(detector_distance_m, focus_object_distance_m)
+
+    if exit_wave_propagation.is_near_field:
         logger.info('Magnification: %g', magnification)
-        probe_geometry = ProbeGeometry.from_near_field(
-            assembled_data.get_pixel_geometry(),
-            assembled_data.get_image_extent(),
-            magnification=magnification,
-        )
+
+    probe_geometry = ProbeGeometry.from_detector(
+        assembled_data.get_pixel_geometry(),
+        assembled_data.get_image_extent(),
+        exit_wave_propagation=exit_wave_propagation,
+        wavelength_m=photon_wavelength_m,
+        detector_distance_m=detector_distance_m,
+        magnification=magnification,
+    )
     logger.info('Probe geometry: %s', probe_geometry)
     _log_scattering_geometry(logger, scattering_geometry, exit_transform, probe_geometry)
 
@@ -1312,7 +1323,7 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     )
     logger.info('Object geometry: %s', object_geometry)
 
-    if far_field and stated_focus_object_distance_m is None:
+    if not exit_wave_propagation.is_near_field and stated_focus_object_distance_m is None:
         focus_object_distance_m = estimate_focus_object_distance_m(
             logger,
             assembled_data,
@@ -1339,7 +1350,7 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
         assembled_data,
         photon_wavelength_m=photon_wavelength_m,
         detector_distance_m=detector_distance_m,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         focus_object_distance_m=focus_object_distance_m,
         probe_photon_count=probe_photon_count,
         scattering_geometry=scattering_geometry,
@@ -1364,7 +1375,7 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
         positions,
         probe,
         detector_extent=assembled_data.get_image_extent(),
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         scattering_geometry=scattering_geometry,
     )
 
@@ -1374,7 +1385,7 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
             comments=f'Reconstructed from {args.diffraction_file.name}',
             detector_distance_m=detector_distance_m,
             focus_object_distance_m=focus_object_distance_m,
-            far_field=far_field,
+            exit_wave_propagation=exit_wave_propagation,
             photon_energy_eV=photon_energy_eV,
             probe_photon_count=probe_photon_count,
             exposure_time_s=float(metadata.exposure_time_s or 0.0),
@@ -1395,7 +1406,7 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
         resolved = resolve_ptychi_reconstruction(
             registry.reconstructor_libraries,
             args.options,
-            far_field=far_field,
+            exit_wave_propagation=exit_wave_propagation,
             num_sync_epochs=args.num_sync_epochs,
         )
     except OptionsError as exc:

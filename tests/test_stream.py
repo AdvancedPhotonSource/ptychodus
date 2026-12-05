@@ -37,6 +37,7 @@ from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.preprocess.diffraction import BinningStep
 from ptychodus.api.probe_positions import ProbePositionSequence
 from ptychodus.api.product import Product
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.reconstruct import (
     ReconstructInput,
     ReconstructOutput,
@@ -998,7 +999,9 @@ def test_the_parallax_is_not_measured_in_near_field(monkeypatch: pytest.MonkeyPa
     setup = _setup()
     session = _streamed_session(setup)
     metadata = setup.configuration.create_metadata('scan', tomography_angle_deg=0.0)
-    snapshot = session.snapshot(replace(metadata, far_field=False))
+    snapshot = session.snapshot(
+        replace(metadata, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM)
+    )
     assert snapshot is not None
 
     def fail(*args: object) -> None:

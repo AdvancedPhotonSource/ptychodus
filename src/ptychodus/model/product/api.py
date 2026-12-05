@@ -13,6 +13,7 @@ from ptychodus.api.defocus import (
     estimate_defocus_from_assembled_data,
 )
 from ptychodus.api.probe import OPRWeightPolicy
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.scattering.geometry import ScatteringGeometry
 from ptychodus.api.product import (
     Product,
@@ -549,7 +550,7 @@ class ProductAPI:
         tomography_angle_deg: float | None = None,
         tilt_angle_deg: float | None = None,
         polarization: Polarization | None = None,
-        far_field: bool | None = None,
+        exit_wave_propagation: ExitWavePropagation | None = None,
         i0_photons_per_count: float | None = None,
         scattering_geometry: ScatteringGeometry | None = None,
         dataset: AssembledDiffractionDataset | None = None,
@@ -568,7 +569,7 @@ class ProductAPI:
                 tomography_angle_deg=tomography_angle_deg,
                 tilt_angle_deg=tilt_angle_deg,
                 polarization=polarization,
-                far_field=far_field,
+                exit_wave_propagation=exit_wave_propagation,
                 i0_photons_per_count=i0_photons_per_count,
                 scattering_geometry=scattering_geometry,
                 dataset=dataset,
@@ -653,7 +654,7 @@ class ProductAPI:
         threshold, and *autofocus*, defaults to the corresponding product setting.
         *on_finished* receives the parallax estimate (None when none could be made), the
         autofocus estimate (None when autofocus did not run or failed), and whether a
-        defocus was applied. Far field only.
+        defocus was applied. Unavailable under angular-spectrum (near-field) propagation.
 
         The work runs in the background unless *block*, which runs it inline so the focus
         position is set by the time this returns.
@@ -688,8 +689,8 @@ class ProductAPI:
             finish(None, None, False)
             return
 
-        if not metadata.far_field:
-            logger.warning('The defocus is estimated from far-field data only.')
+        if metadata.exit_wave_propagation.is_near_field:
+            logger.warning('The defocus is not estimated from near-field data.')
             finish(None, None, False)
             return
 
@@ -814,7 +815,7 @@ class ProductAPI:
 
         metadata = item.get_metadata_item().get_metadata()
 
-        if metadata.focus_object_distance_m != 0.0 or not metadata.far_field:
+        if metadata.focus_object_distance_m != 0.0 or metadata.exit_wave_propagation.is_near_field:
             return
 
         self.estimate_defocus(product_index, block=block)

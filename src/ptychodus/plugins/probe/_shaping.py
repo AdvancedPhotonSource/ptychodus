@@ -35,12 +35,12 @@ def shape_parametric_field(
 ) -> Probe:
     """Curve a footprint at the object to the product's defocus, then carry it to another plane.
 
-    In far field the defocus is the curvature of the beam the footprint models. In near
-    field the footprint is left as it is, which is the Fresnel-scaled equivalent
-    parallel-beam frame the magnification already places the probe in. The propagation
-    moves the plane afterwards.
+    Under Fraunhofer and Fresnel-transform propagation the defocus is the curvature of the
+    beam the footprint models. Under the angular spectrum the footprint is left as it is,
+    which is the Fresnel-scaled equivalent parallel-beam frame the magnification already
+    places the probe in. The propagation moves the plane afterwards.
     """
-    if geometry_provider.far_field:
+    if not geometry_provider.exit_wave_propagation.is_near_field:
         probe = apply_defocus_phase(
             probe,
             photon_wavelength_m=geometry_provider.photon_wavelength_m,

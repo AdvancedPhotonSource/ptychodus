@@ -27,7 +27,7 @@ from ptychodus.api.constants import energy_eV_to_wavelength_m
 from ptychodus.api.diffraction import BadPixels, CropRegion
 from ptychodus.api.geometry import PixelGeometry
 from ptychodus.api.io import StandardFileLayout, save_product
-from ptychodus.api.propagate import compute_magnification
+from ptychodus.api.propagate import ExitWavePropagation, compute_magnification
 from ptychodus.api.object import (
     LayerFillMode,
     Object,
@@ -170,7 +170,7 @@ def _build_initial_probe(
     detector_distance_m: float,
     num_positions: int,
     rng: numpy.random.Generator,
-    far_field: bool,
+    exit_wave_propagation: ExitWavePropagation,
     focus_object_distance_m: float,
     probe_photon_count: float,
 ) -> ProbeEnsemble:
@@ -186,7 +186,7 @@ def _build_initial_probe(
                 assembled_data,
                 photon_wavelength_m=photon_wavelength_m,
                 detector_distance_m=detector_distance_m,
-                far_field=far_field,
+                exit_wave_propagation=exit_wave_propagation,
                 focus_object_distance_m=focus_object_distance_m,
                 probe_photon_count=probe_photon_count,
             )
@@ -204,7 +204,7 @@ def _build_initial_probe(
                     # The displacement the product states, in the probe's frame.
                     defocus_distance_m=-focus_object_distance_m,
                 ),
-                far_field=far_field,
+                exit_wave_propagation=exit_wave_propagation,
                 photon_wavelength_m=photon_wavelength_m,
                 defocus_distance_m=-focus_object_distance_m,
             ).get_array(),
@@ -346,17 +346,18 @@ def reconstruct_one_scan(
         level=logging.DEBUG,
     )
 
-    far_field = resolve_flag(
+    exit_wave_propagation = resolve_flag(
         logger,
-        'Far field',
-        overrides.far_field,
-        metadata.far_field,
-        True,
-        'metadata_overrides.far_field',
+        'Exit-wave propagation',
+        overrides.exit_wave_propagation,
+        metadata.exit_wave_propagation,
+        ExitWavePropagation.FRAUNHOFER,
+        'metadata_overrides.exit_wave_propagation',
         level=logging.DEBUG,
     )
     # The one statement of the defocus. Near field needs it now, for the probe geometry;
-    # far field estimates an unstated one per scan, so a drifting defocus is followed.
+    # Fraunhofer and the Fresnel transform estimate an unstated one per scan, so a
+    # drifting defocus is followed.
     focus_source = 'metadata_overrides.focus_object_distance_m'
     stated_focus_object_distance_m = resolve_stated_focus_object_distance_m(
         logger,
@@ -367,7 +368,7 @@ def reconstruct_one_scan(
     )
     focus_object_distance_m = 0.0
 
-    if not far_field:
+    if exit_wave_propagation.is_near_field:
         focus_object_distance_m = require_near_field_focus_object_distance_m(
             stated_focus_object_distance_m, source=focus_source
         )
@@ -437,27 +438,25 @@ def reconstruct_one_scan(
         )
 
     photon_wavelength_m = energy_eV_to_wavelength_m(photon_energy_eV)
-    if far_field:
-        probe_geometry = ProbeGeometry.from_far_field(
-            assembled_data.get_pixel_geometry(),
-            assembled_data.get_image_extent(),
-            wavelength_m=photon_wavelength_m,
-            distance_m=detector_distance_m,
-        )
-    else:
-        magnification = compute_magnification(detector_distance_m, focus_object_distance_m)
+    magnification = compute_magnification(detector_distance_m, focus_object_distance_m)
+
+    if exit_wave_propagation.is_near_field:
         logger.debug('Magnification: %g', magnification)
-        probe_geometry = ProbeGeometry.from_near_field(
-            assembled_data.get_pixel_geometry(),
-            assembled_data.get_image_extent(),
-            magnification=magnification,
-        )
+
+    probe_geometry = ProbeGeometry.from_detector(
+        assembled_data.get_pixel_geometry(),
+        assembled_data.get_image_extent(),
+        exit_wave_propagation=exit_wave_propagation,
+        wavelength_m=photon_wavelength_m,
+        detector_distance_m=detector_distance_m,
+        magnification=magnification,
+    )
 
     object_geometry = compute_object_geometry(
         positions, probe_geometry, padding_px=settings.initial_object.object_padding_px
     )
 
-    if far_field and stated_focus_object_distance_m is None:
+    if not exit_wave_propagation.is_near_field and stated_focus_object_distance_m is None:
         focus_object_distance_m = estimate_focus_object_distance_m(
             logger,
             assembled_data,
@@ -487,7 +486,7 @@ def reconstruct_one_scan(
         detector_distance_m=detector_distance_m,
         num_positions=len(positions),
         rng=rng,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         focus_object_distance_m=focus_object_distance_m,
         probe_photon_count=probe_photon_count,
     )
@@ -511,7 +510,7 @@ def reconstruct_one_scan(
             comments=request.text,
             detector_distance_m=detector_distance_m,
             focus_object_distance_m=focus_object_distance_m,
-            far_field=far_field,
+            exit_wave_propagation=exit_wave_propagation,
             photon_energy_eV=photon_energy_eV,
             probe_photon_count=probe_photon_count,
             exposure_time_s=float(metadata.exposure_time_s or 0.0),

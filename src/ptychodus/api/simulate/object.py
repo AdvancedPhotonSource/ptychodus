@@ -38,10 +38,11 @@ from ..probe import Probe, ProbeEnsemble
 from ..probe_positions import ProbePosition, ProbePositionSequence
 from ..propagate import (
     AngularSpectrumPropagator,
+    ExitWavePropagation,
     FresnelTransformPropagator,
     Propagator,
     PropagatorParameters,
-    choose_propagator,
+    build_exit_wave_propagator,
 )
 from ..spectral import (
     FourierSandwich,
@@ -688,26 +689,21 @@ class SpectralModulus(StrEnum):
 
 
 def _build_propagator_pair(
-    parameters: PropagatorParameters, *, far_field: bool
+    parameters: PropagatorParameters, *, exit_wave_propagation: ExitWavePropagation
 ) -> tuple[Propagator, Propagator]:
     """The detector propagator of the multislice forward model, and its adjoint.
 
-    Far field is the Fresnel transform onto the reciprocal grid; near field is the
-    propagator :func:`ptychodus.api.propagate.choose_propagator` samples correctly. The
-    adjoint is the same propagator over the negated distance: the exact inverse of a
-    single-FFT propagator, which is unitary, and the conjugate transfer function of the
-    angular spectrum, which is its adjoint with or without the evanescent cutoff.
+    The forward propagator is the one the declaration names
+    (:func:`ptychodus.api.propagate.build_exit_wave_propagator`): the Fresnel transform onto
+    the reciprocal grid, or the angular spectrum on the object grid. The adjoint is the
+    same propagator over the negated distance: the exact inverse of a single-FFT
+    propagator, which is unitary, and the conjugate transfer function of the angular
+    spectrum, which is its adjoint with or without the evanescent cutoff.
     """
     backward_parameters = replace(
         parameters, propagation_distance_m=-parameters.propagation_distance_m
     )
-
-    if far_field:
-        return FresnelTransformPropagator(parameters), FresnelTransformPropagator(
-            backward_parameters
-        )
-
-    forward, _ = choose_propagator(parameters)
+    forward = build_exit_wave_propagator(exit_wave_propagation, parameters)
 
     if isinstance(forward, AngularSpectrumPropagator):
         return forward, AngularSpectrumPropagator(backward_parameters)
@@ -864,7 +860,7 @@ def generate_spectral_object(
     probe: Probe,
     photon_wavelength_m: float,
     propagation_distance_m: float,
-    far_field: bool,
+    exit_wave_propagation: ExitWavePropagation,
     start: Object | None = None,
     num_iterations: int = 3,
     stop_when_residual_rises: bool = False,
@@ -995,8 +991,8 @@ def generate_spectral_object(
     if max_cached_bytes < 0:
         raise ValueError('The cache budget must be non-negative!')
 
-    if far_field and propagation_distance_m == 0.0:
-        raise ValueError('Far-field propagation requires a nonzero distance!')
+    if not exit_wave_propagation.is_near_field and propagation_distance_m == 0.0:
+        raise ValueError('Fresnel-transform propagation requires a nonzero distance!')
 
     pixel_geometry = geometry.get_pixel_geometry()
     probe_pixel_geometry = probe.get_pixel_geometry()
@@ -1074,7 +1070,7 @@ def generate_spectral_object(
             pixel_height_m=probe_pixel_geometry.height_m,
             propagation_distance_m=propagation_distance_m,
         ),
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
     )
     sandwich = (
         FourierSandwich(forward)

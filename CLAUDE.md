@@ -109,6 +109,7 @@ One term per concept, everywhere. Code renames freely to these terms, with no al
 - **Probe positions** — not scan positions, points, path or trajectory. A **scan** is one acquisition. The **probe photon count** is photons per exposure only.
 - **Diffraction patterns**; a **frame** is a raw readout or a coordinate frame. **Indexes** — **indices** only for numpy.
 - **Probe**; **illumination** only for the summed intensity map; **beam** the incident beam.
+- **Exit-wave propagation** — **Fraunhofer**, **Fresnel transform** or **angular spectrum**, declared on the product; **far field** and **near field** name regimes (near field is the angular spectrum), never a stored flag. The **sampling number** is the extent times one detector pixel's Fresnel number at the declared distance — not the full-aperture **Fresnel number**.
 - **Object**, the **sample** it describes — not specimen. **Product** — not result or output; **reconstruction** is the process.
 - **Initial guess**, **warm start**, **cold start**, **generator**; a GUI **source** is always qualified — not starting guess, initialization or user-facing builder (the `*Builder` classes are internal).
 - **I0** (**calibrated** in photons) and **detector sum** — not monitor, measured, totals or total counts.

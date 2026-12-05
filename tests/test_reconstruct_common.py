@@ -50,6 +50,7 @@ from ptychodus.api.defocus import AutofocusEstimate, ParallaxEstimate
 from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.reconstruct import (
     PositionIndexFilter,
@@ -729,13 +730,21 @@ def test_a_missing_staged_options_file_falls_back_rather_than_failing(
     assert any('stock options' in record.getMessage() for record in caplog.records)
 
 
-def test_the_stock_fallback_follows_the_propagation_regime() -> None:
+def test_the_stock_fallback_follows_the_exit_wave_propagation() -> None:
     libraries = PluginRegistry.load_plugins().reconstructor_libraries
 
-    far = default_reconstruction(libraries, far_field=True)
-    near = default_reconstruction(libraries, far_field=False)
+    fraunhofer = default_reconstruction(
+        libraries, exit_wave_propagation=ExitWavePropagation.FRAUNHOFER
+    )
+    fresnel = default_reconstruction(
+        libraries, exit_wave_propagation=ExitWavePropagation.FRESNEL_TRANSFORM
+    )
+    near = default_reconstruction(
+        libraries, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM
+    )
 
-    assert far.selectors() == {'library': 'PtyChi', 'algorithm': 'LSQML'}
+    assert fraunhofer.selectors() == {'library': 'PtyChi', 'algorithm': 'LSQML'}
+    assert fresnel.selectors() == {'library': 'PtyChi', 'algorithm': 'LSQML'}
     assert near.selectors() == {'library': 'PtyChi', 'algorithm': 'BH'}
 
 
@@ -743,16 +752,22 @@ def test_the_default_is_a_fresh_object_each_time() -> None:
     # The per-scan loop edits the options it is handed, and a shared object would carry
     # one projection's edits into the next.
     libraries = PluginRegistry.load_plugins().reconstructor_libraries
-    first = default_reconstruction(libraries, far_field=True).options
+    first = default_reconstruction(
+        libraries, exit_wave_propagation=ExitWavePropagation.FRAUNHOFER
+    ).options
     first.task.reconstructor_options.num_epochs = 11  # type: ignore[attr-defined]
 
-    second = default_reconstruction(libraries, far_field=True).options
+    second = default_reconstruction(
+        libraries, exit_wave_propagation=ExitWavePropagation.FRAUNHOFER
+    ).options
     assert second.task.reconstructor_options.num_epochs != 11  # type: ignore[attr-defined]
 
 
 def test_a_written_document_reads_back_as_the_same_run(tmp_path: Path) -> None:
     libraries = PluginRegistry.load_plugins().reconstructor_libraries
-    resolved = default_reconstruction(libraries, far_field=False)
+    resolved = default_reconstruction(
+        libraries, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM
+    )
     resolved.options.task.reconstructor_options.num_epochs = 9  # type: ignore[attr-defined]
     options_file = tmp_path / 'reconstruct_options.yaml'
     options_file.write_text(resolved.dump())
@@ -1207,24 +1222,48 @@ def test_an_explicit_extent_overrides_the_warm_start() -> None:
 
 
 class TestResolveFlag:
-    """Provenance matters as much as the value: a guessed regime must look guessed."""
+    """Provenance matters as much as the value: a guessed propagation must look guessed."""
 
     def test_the_command_line_wins(self, caplog: pytest.LogCaptureFixture) -> None:
         with caplog.at_level(logging.INFO):
-            assert resolve_flag(logging.getLogger(), 'Far field', False, True, True, '--x') is False
+            resolved = resolve_flag(
+                logging.getLogger(),
+                'Exit-wave propagation',
+                ExitWavePropagation.FRESNEL_TRANSFORM,
+                ExitWavePropagation.ANGULAR_SPECTRUM,
+                ExitWavePropagation.FRAUNHOFER,
+                '--x',
+            )
 
+        assert resolved is ExitWavePropagation.FRESNEL_TRANSFORM
         assert '--x' in caplog.text
 
     def test_the_file_wins_over_the_fallback(self, caplog: pytest.LogCaptureFixture) -> None:
         with caplog.at_level(logging.INFO):
-            assert resolve_flag(logging.getLogger(), 'Far field', None, False, True, '--x') is False
+            resolved = resolve_flag(
+                logging.getLogger(),
+                'Exit-wave propagation',
+                None,
+                ExitWavePropagation.ANGULAR_SPECTRUM,
+                ExitWavePropagation.FRAUNHOFER,
+                '--x',
+            )
 
+        assert resolved is ExitWavePropagation.ANGULAR_SPECTRUM
         assert 'diffraction file' in caplog.text
 
     def test_the_fallback_says_it_guessed(self, caplog: pytest.LogCaptureFixture) -> None:
         with caplog.at_level(logging.INFO):
-            assert resolve_flag(logging.getLogger(), 'Far field', None, None, True, '--x') is True
+            resolved = resolve_flag(
+                logging.getLogger(),
+                'Exit-wave propagation',
+                None,
+                None,
+                ExitWavePropagation.FRAUNHOFER,
+                '--x',
+            )
 
+        assert resolved is ExitWavePropagation.FRAUNHOFER
         assert 'built-in default' in caplog.text
 
 

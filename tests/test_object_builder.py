@@ -42,6 +42,7 @@ from ptychodus.api.object import (
 )
 from ptychodus.api.plugins import PluginCatalog, PluginRegistry
 from ptychodus.api.probe_positions import ProbePosition
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.simulate.object import ObjectGenerator
 from ptychodus.model.settings import SettingsRegistry
 from ptychodus.model.product.object.builder import (
@@ -122,8 +123,8 @@ class _StubObjectGeometryProvider(ObjectGeometryProvider):
         return 1.0
 
     @property
-    def far_field(self) -> bool:
-        return True
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        return ExitWavePropagation.FRAUNHOFER
 
     def get_probe_positions(self) -> Sequence[ProbePosition]:
         return ()

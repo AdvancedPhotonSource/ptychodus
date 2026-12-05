@@ -688,7 +688,9 @@ def _resolve_exit_transform(metadata: ProductMetadata) -> AffineTransform:
     """The product's exit-frame map, the identity where the frame is undefined, without warning."""
     geometry = metadata.scattering_geometry
 
-    if geometry.is_forward or find_scattering_issues(geometry, far_field=metadata.far_field):
+    if geometry.is_forward or find_scattering_issues(
+        geometry, near_field=metadata.exit_wave_propagation.is_near_field
+    ):
         return AffineTransform.create_identity()
 
     return compute_exit_frame_transform(geometry)

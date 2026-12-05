@@ -55,7 +55,11 @@ from .probe_positions import (
     calculate_probe_positions_geometry,
 )
 from .product import LossValue, Product, ProductMetadata
-from .propagate import compute_far_field_pixel_geometry, compute_near_field_pixel_geometry
+from .propagate import (
+    ExitWavePropagation,
+    compute_detector_pixel_geometry,
+    compute_object_plane_pixel_geometry,
+)
 from .reconstruct import ReconstructInput
 from .scattering.geometry import ScatteringGeometry
 
@@ -74,6 +78,7 @@ __all__ = [
     'load_diffraction_data',
     'load_fluorescence_data',
     'load_product',
+    'read_exit_wave_propagation',
     'read_photon_energy_eV',
     'save_cxi_diffraction',
     'save_cxi_product',
@@ -299,7 +304,7 @@ class ProductFileKeys(StrEnum):
     # The APS 4-ID POLAR XMCD sample tilt; not part of the scattering geometry below.
     TILT_ANGLE = 'tilt_angle_deg'
     POLARIZATION = 'polarization'
-    FAR_FIELD = 'far_field'
+    EXIT_WAVE_PROPAGATION = 'exit_wave_propagation'
     I0_PHOTONS_PER_COUNT = 'i0_photons_per_count'
     # ScatteringGeometry; absent in files that predate it, which read as forward.
     TWO_THETA = 'two_theta_deg'
@@ -321,6 +326,45 @@ class ProductFileKeys(StrEnum):
     OBJECT_PIXEL_WIDTH = 'pixel_width_m'
     LOSS_EPOCHS = 'loss_epochs'
     LOSS_VALUES = 'loss_values'
+
+
+def _parse_exit_wave_propagation(
+    raw: object, legacy_far_field: object, source: object
+) -> ExitWavePropagation:
+    """Decode a stored exit-wave propagation, falling back to the pre-rename far-field flag.
+
+    A file that records neither is Fraunhofer, the default. An unrecognized value warns and
+    is treated as absent.
+    """
+    if isinstance(raw, bytes):
+        raw = raw.decode('utf-8', errors='replace')
+
+    if raw is not None:
+        try:
+            return ExitWavePropagation(str(raw))
+        except ValueError:
+            logger.warning('Unknown exit-wave propagation %r in %s; ignoring it.', raw, source)
+
+    if legacy_far_field is None:
+        return ExitWavePropagation.FRAUNHOFER
+
+    # Angular spectrum was the only propagation a near-field flag could mean.
+    if bool(legacy_far_field):
+        return ExitWavePropagation.FRAUNHOFER
+
+    return ExitWavePropagation.ANGULAR_SPECTRUM
+
+
+def read_exit_wave_propagation(h5_file: h5py.File) -> ExitWavePropagation:
+    """Read a product file's exit-wave propagation, accepting the pre-rename far-field flag."""
+    # A frozen historical spelling rather than part of the key vocabulary: it is never
+    # written, so it has no place in ProductFileKeys.
+    legacy_key = 'far_field'
+    return _parse_exit_wave_propagation(
+        h5_file.attrs.get(ProductFileKeys.EXIT_WAVE_PROPAGATION),
+        h5_file.attrs.get(legacy_key),
+        h5_file.filename,
+    )
 
 
 def read_photon_energy_eV(h5_file: h5py.File) -> float:  # noqa: N802
@@ -361,8 +405,7 @@ def load_product(file: Path) -> Product:
         focus_object_distance_m = float(
             h5_file.attrs.get(ProductFileKeys.FOCUS_OBJECT_DISTANCE, 0.0)
         )
-        # HDF5 hands back numpy.bool; cast at the boundary as the floats above do.
-        far_field = bool(h5_file.attrs.get(ProductFileKeys.FAR_FIELD, True))
+        exit_wave_propagation = read_exit_wave_propagation(h5_file)
 
         polarization: Polarization | None = None
         if ProductFileKeys.POLARIZATION in h5_file.attrs:
@@ -386,7 +429,7 @@ def load_product(file: Path) -> Product:
             focus_object_distance_m=focus_object_distance_m,
             tilt_angle_deg=tilt_angle_deg,
             polarization=polarization,
-            far_field=far_field,
+            exit_wave_propagation=exit_wave_propagation,
             i0_photons_per_count=i0_photons_per_count,
             scattering_geometry=scattering_geometry,
         )
@@ -533,7 +576,7 @@ def save_product(file: Path, product: Product) -> None:
         h5_file.attrs[ProductFileKeys.TOMOGRAPHY_ANGLE] = metadata.tomography_angle_deg
         h5_file.attrs[ProductFileKeys.FOCUS_OBJECT_DISTANCE] = metadata.focus_object_distance_m
         h5_file.attrs[ProductFileKeys.TILT_ANGLE] = metadata.tilt_angle_deg
-        h5_file.attrs[ProductFileKeys.FAR_FIELD] = metadata.far_field
+        h5_file.attrs[ProductFileKeys.EXIT_WAVE_PROPAGATION] = metadata.exit_wave_propagation.value
         h5_file.attrs[ProductFileKeys.I0_PHOTONS_PER_COUNT] = metadata.i0_photons_per_count
         scattering_geometry = metadata.scattering_geometry
         h5_file.attrs[ProductFileKeys.TWO_THETA] = scattering_geometry.two_theta_deg
@@ -788,7 +831,7 @@ class CXIFileKeys(StrEnum):
     TILT_ANGLE = 'ptychodus/tilt_angle_deg'
     FOCUS_OBJECT_DISTANCE = 'ptychodus/focus_object_distance_m'
     POLARIZATION = 'ptychodus/polarization'
-    FAR_FIELD = 'ptychodus/far_field'
+    EXIT_WAVE_PROPAGATION = 'ptychodus/exit_wave_propagation'
     I0_PHOTONS_PER_COUNT = 'ptychodus/i0_photons_per_count'
     TWO_THETA = 'ptychodus/two_theta_deg'
     DETECTOR_GAMMA = 'ptychodus/detector_gamma_deg'
@@ -1391,7 +1434,8 @@ def _read_cxi_product_metadata(entry: h5py.Group, file_path: Path) -> ProductMet
         logger.warning('%s records no photon energy; using 0.', file_path)
 
     raw_polarization = _read_cxi_string(entry, CXIFileKeys.POLARIZATION)
-    far_field = _read_cxi_array(entry, CXIFileKeys.FAR_FIELD)
+    # The pre-rename far-field flag, read only as a fallback and never written.
+    legacy_far_field = _read_cxi_array(entry, 'ptychodus/far_field')
 
     return ProductMetadata(
         name=name,
@@ -1407,7 +1451,11 @@ def _read_cxi_product_metadata(entry: h5py.Group, file_path: Path) -> ProductMet
         polarization=(
             None if raw_polarization is None else _parse_polarization(raw_polarization, file_path)
         ),
-        far_field=True if far_field is None else bool(far_field),
+        exit_wave_propagation=_parse_exit_wave_propagation(
+            _read_cxi_string(entry, CXIFileKeys.EXIT_WAVE_PROPAGATION),
+            legacy_far_field,
+            file_path,
+        ),
         i0_photons_per_count=_read_cxi_float_or_zero(entry, CXIFileKeys.I0_PHOTONS_PER_COUNT),
         scattering_geometry=_read_cxi_scattering_geometry(entry) or ScatteringGeometry(),
     )
@@ -1422,19 +1470,18 @@ def _compute_sample_plane_pixel_geometry(
     if detector_pixel_geometry is None or len(shape) < 2:
         return None
 
-    if not metadata.far_field:
-        return compute_near_field_pixel_geometry(
-            detector_pixel_geometry, magnification=metadata.magnification
-        )
-
-    if metadata.photon_energy_eV <= 0.0 or metadata.detector_distance_m <= 0.0:
+    if not metadata.exit_wave_propagation.is_near_field and (
+        metadata.photon_energy_eV <= 0.0 or metadata.detector_distance_m <= 0.0
+    ):
         return None
 
-    return compute_far_field_pixel_geometry(
+    return compute_object_plane_pixel_geometry(
         detector_pixel_geometry,
         ImageExtent(width_px=shape[-1], height_px=shape[-2]),
+        exit_wave_propagation=metadata.exit_wave_propagation,
         wavelength_m=metadata.photon_wavelength_m,
-        propagation_distance_m=metadata.detector_distance_m,
+        detector_distance_m=metadata.detector_distance_m,
+        magnification=metadata.magnification,
     )
 
 
@@ -1985,7 +2032,7 @@ def _write_cxi_product(
         (CXIFileKeys.TOMOGRAPHY_ANGLE, metadata.tomography_angle_deg),
         (CXIFileKeys.TILT_ANGLE, metadata.tilt_angle_deg),
         (CXIFileKeys.FOCUS_OBJECT_DISTANCE, metadata.focus_object_distance_m),
-        (CXIFileKeys.FAR_FIELD, metadata.far_field),
+        (CXIFileKeys.EXIT_WAVE_PROPAGATION, metadata.exit_wave_propagation.value),
         (CXIFileKeys.I0_PHOTONS_PER_COUNT, metadata.i0_photons_per_count),
         *_scattering_geometry_datasets(metadata.scattering_geometry),
     ):
@@ -2064,22 +2111,20 @@ def _derive_detector_pixel_geometry(product: Product, extent: ImageExtent) -> Pi
     metadata = product.metadata
 
     try:
-        if metadata.far_field:
-            if metadata.photon_energy_eV <= 0.0 or metadata.detector_distance_m <= 0.0:
-                return None
+        if metadata.exit_wave_propagation.is_near_field:
+            sample_pixel_geometry = product.object_.get_pixel_geometry()
+        elif metadata.photon_energy_eV <= 0.0 or metadata.detector_distance_m <= 0.0:
+            return None
+        else:
+            sample_pixel_geometry = product.probes.get_pixel_geometry()
 
-            # The Fraunhofer relation is its own inverse.
-            return compute_far_field_pixel_geometry(
-                product.probes.get_pixel_geometry(),
-                extent,
-                wavelength_m=metadata.photon_wavelength_m,
-                propagation_distance_m=metadata.detector_distance_m,
-            )
-
-        object_pixel_geometry = product.object_.get_pixel_geometry()
-        return PixelGeometry(
-            width_m=object_pixel_geometry.width_m * metadata.magnification,
-            height_m=object_pixel_geometry.height_m * metadata.magnification,
+        return compute_detector_pixel_geometry(
+            sample_pixel_geometry,
+            extent,
+            exit_wave_propagation=metadata.exit_wave_propagation,
+            wavelength_m=metadata.photon_wavelength_m,
+            detector_distance_m=metadata.detector_distance_m,
+            magnification=metadata.magnification,
         )
     except (ValueError, ZeroDivisionError):
         return None
