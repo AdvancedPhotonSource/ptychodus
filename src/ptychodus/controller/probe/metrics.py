@@ -8,7 +8,7 @@ from PyQt5.QtCore import QAbstractItemModel
 
 from ptychodus.api.constants import LengthUnit
 from ptychodus.api.geometry import PixelGeometry
-from ptychodus.api.probe import ProbeSizeMetrics, estimate_probe_size
+from ptychodus.api.probe_metrics import ProbeSizeMetrics, estimate_probe_size
 from ptychodus.api.typing import RealArrayType
 
 from ...model.analysis import ProbeAnalyzer, ProbeMetricsReport

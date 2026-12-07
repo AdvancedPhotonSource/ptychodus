@@ -41,15 +41,17 @@ from .preprocess.noise import subtract_noise_floor
 from .probe import (
     Probe,
     ProbeEnsemble,
-    ProbeEntropyMetrics,
     ProbeGeometry,
-    ProbeSizeMetrics,
-    compute_phase_deviation_rad,
     compute_probe_mode_spectrum,
-    estimate_probe_entropy,
-    estimate_probe_size,
     orthogonalize_probe_modes,
     resample_probe_ensemble,
+)
+from .probe_metrics import (
+    ProbeEntropyMetrics,
+    ProbeSizeMetrics,
+    compute_phase_deviation_rad,
+    estimate_probe_entropy,
+    estimate_probe_size,
 )
 from .probe_positions import ProbePositionSequence
 from .product import Product, ProductMetadata
@@ -390,7 +392,7 @@ def compute_probe_comparison_report(
         erosion_divisor: See :func:`~ptychodus.api.metrics.compute_product_scoring_region`.
         mad_threshold: Significance threshold of the phase support, in units of the
             median absolute deviation above the background; see
-            :func:`~ptychodus.api.probe.estimate_probe_size`.
+            :func:`~ptychodus.api.probe_metrics.estimate_probe_size`.
         resample_test: Resample the test object and probes onto the reference's grids
             where they differ; otherwise a mismatch raises.
 

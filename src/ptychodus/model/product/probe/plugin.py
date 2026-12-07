@@ -10,7 +10,8 @@ from pydantic import BaseModel
 
 from ptychodus.api.scattering.frame import transform_probe_to_exit_frame
 from ptychodus.api.plugins import Plugin, PluginCatalog
-from ptychodus.api.probe import ProbeEnsemble, ProbeExtent, ProbeGeometryProvider
+from ptychodus.api.probe import ProbeEnsemble, ProbeGeometryProvider
+from ptychodus.api.probe_metrics import ProbeExtent
 from ptychodus.api.simulate.probe import (
     FresnelZonePlate,
     KirkpatrickBaezMirrorPreset,

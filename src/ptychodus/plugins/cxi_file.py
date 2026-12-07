@@ -1,7 +1,7 @@
 """Coherent X-ray Imaging (CXI) file plugins over :mod:`ptychodus.api.io`.
 
 One reader per kind of data detects the file's layout by itself; writers come in one
-flavor per :class:`~ptychodus.api.io.CXIVariant`, so the file suits the program that
+flavor per :class:`~ptychodus.api.cxi.CXIVariant`, so the file suits the program that
 reads it next.
 """
 
@@ -22,7 +22,7 @@ from ptychodus.api.diffraction import (
     SimpleDiffractionDataset,
 )
 from ptychodus.api.files import FileFormat
-from ptychodus.api.io import (
+from ptychodus.api.cxi import (
     CXIVariant,
     load_cxi_background,
     load_cxi_bad_pixels,

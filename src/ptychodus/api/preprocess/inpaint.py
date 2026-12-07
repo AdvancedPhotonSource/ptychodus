@@ -7,8 +7,8 @@ import numpy
 from scipy import ndimage, sparse
 from scipy.sparse.linalg import splu
 
-from .diffraction import BadPixels, DiffractionPattern, DiffractionPatterns
-from .typing import IntegerArrayType, RealArrayType
+from ..diffraction import BadPixels, DiffractionPattern, DiffractionPatterns
+from ..typing import IntegerArrayType, RealArrayType
 
 __all__ = [
     'BiharmonicInpainter',

@@ -87,7 +87,7 @@ Produce the set difference; a human decides whether the list is closed. A list e
 grep -rlE 'class [A-Za-z]+ReconstructorLibrary' src/ptychodus/plugins/*/*.py | xargs -n1 dirname | xargs -n1 basename | sort -u
 ls -d src/ptychodus/model/*/ | xargs -n1 basename | sort
 ls src/ptychodus/api/*.py | xargs -n1 basename | sed 's/\.py$//' | sort
-grep -oE "^    [A-Z_]+ = " src/ptychodus/api/io.py | tr -d ' =' | sort -u
+grep -ohE "^    [A-Z_]+ = " src/ptychodus/api/io.py src/ptychodus/api/cxi.py | tr -d ' =' | sort -u
 ```
 
 ### 5. Universal claims

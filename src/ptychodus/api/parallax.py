@@ -48,7 +48,8 @@ from .preprocess.diffraction import (
     TransposeStep,
     VerticalFlipStep,
 )
-from .probe import ProbeGeometry, estimate_probe_extent
+from .probe import ProbeGeometry
+from .probe_metrics import estimate_probe_extent
 from .probe_positions import ProbePositionSequence
 from .scattering.frame import compute_exit_frame_transform
 from .scattering.geometry import ScatteringGeometry

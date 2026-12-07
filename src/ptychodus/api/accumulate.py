@@ -32,7 +32,7 @@ from .diffraction import (
     FlatField,
 )
 from .geometry import ImageExtent
-from .inpaint import BiharmonicInpainter
+from .preprocess.inpaint import BiharmonicInpainter
 from .moments import PatternStatistics, compute_intensity_moments
 from .preprocess.diffraction import BinningStep, inpaint_bad_pixels
 from .typing import IntegerArrayType, RealArrayType

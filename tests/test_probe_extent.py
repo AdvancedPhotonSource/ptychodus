@@ -25,7 +25,8 @@ import numpy
 import pytest
 
 from ptychodus.api.moments import compute_intensity_moments
-from ptychodus.api.probe import Probe, ProbeExtent, ProbeGeometry, estimate_probe_extent
+from ptychodus.api.probe import Probe, ProbeGeometry
+from ptychodus.api.probe_metrics import ProbeExtent, estimate_probe_extent
 from ptychodus.api.simulate.probe import propagate_probe
 from ptychodus.api.constants import PI
 

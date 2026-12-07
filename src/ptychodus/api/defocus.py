@@ -25,7 +25,8 @@ from .object import ObjectGeometry
 from .parallax import measure_parallax_shifts
 from .patch import accumulate_probe_intensity_on, resolve_probe_patch_bounds_on
 from .preprocess.diffraction import BinningStep
-from .probe import Probe, ProbeEnsemble, ProbeGeometry, estimate_probe_extent
+from .probe import Probe, ProbeEnsemble, ProbeGeometry
+from .probe_metrics import estimate_probe_extent
 from .probe_positions import ProbePosition, ProbePositionSequence
 from .propagate import FresnelTransformPropagator, PropagatorParameters
 from .simulate.object import compute_stxm_dpc_signals, generate_stxm_dpc_object
@@ -173,7 +174,7 @@ def estimate_defocus_from_parallax(
     1. The shifts are fitted by least squares to ``s_b = a - lambda * z * q_b``. The
        offset ``a``, shared by every bin, absorbs both a common shift and wherever the
        beam centre lies, so ``q_b`` is measured from the DC pixel ``N // 2``.
-    2. The depth of focus is :func:`~ptychodus.api.probe.estimate_probe_extent`'s, from
+    2. The depth of focus is :func:`~ptychodus.api.probe_metrics.estimate_probe_extent`'s, from
        the mean pattern.
 
     A featureless sample gives shifts that are noise about zero, and a probe within the

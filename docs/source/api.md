@@ -45,6 +45,15 @@
    :show-inheritance:
 ```
 
+## CXI
+
+```{eval-rst}
+.. automodule:: ptychodus.api.cxi
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
 ## Defocus
 
 ```{eval-rst}
@@ -121,15 +130,6 @@
 
 ```{eval-rst}
 .. automodule:: ptychodus.api.illumination
-   :members:
-   :undoc-members:
-   :show-inheritance:
-```
-
-## Inpaint
-
-```{eval-rst}
-.. automodule:: ptychodus.api.inpaint
    :members:
    :undoc-members:
    :show-inheritance:
@@ -246,10 +246,28 @@
    :show-inheritance:
 ```
 
+### Bad-pixel inpainting
+
+```{eval-rst}
+.. automodule:: ptychodus.api.preprocess.inpaint
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
 ## Probe
 
 ```{eval-rst}
 .. automodule:: ptychodus.api.probe
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
+## Probe Metrics
+
+```{eval-rst}
+.. automodule:: ptychodus.api.probe_metrics
    :members:
    :undoc-members:
    :show-inheritance:

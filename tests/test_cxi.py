@@ -27,7 +27,7 @@ from ptychodus.api.diffraction import (
     SimpleDiffractionDataset,
 )
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
-from ptychodus.api.io import (
+from ptychodus.api.cxi import (
     CXIFileKeys,
     CXIPixelMask,
     CXIVariant,
@@ -39,8 +39,8 @@ from ptychodus.api.io import (
     save_cxi_diffraction,
     save_cxi_product,
     save_cxi_reconstruct_input,
-    save_product,
 )
+from ptychodus.api.io import save_product
 from ptychodus.api.product import Product, ProductMetadata
 from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.reconstruct import ReconstructInput, prepare_reconstruct_input

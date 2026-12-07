@@ -21,12 +21,11 @@ from ptychodus.api.probe import (
     Probe,
     ProbeEnsemble,
     ProbeFileReader,
-    ProbeExtent,
     ProbeGeometryProvider,
     conform_opr_weights,
-    estimate_probe_extent,
     resample_probe_ensemble,
 )
+from ptychodus.api.probe_metrics import ProbeExtent, estimate_probe_extent
 
 from ...parameters import ParameterGroup
 from .settings import ProbeSettings

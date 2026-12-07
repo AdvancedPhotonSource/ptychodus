@@ -6,29 +6,31 @@ import pytest
 
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
 from ptychodus.api.probe import (
-    FocusPolarity,
     OPRWeightPolicy,
     PatchBounds,
     Probe,
-    ProbeFocusCurves,
-    ProbeFocusMetric,
     ProbeGeometry,
     ProbeEnsemble,
-    ProbeSizeMetrics,
-    compute_amplitude_deviation,
     compute_opr_mode_series,
     conform_opr_weights,
+    compute_probe_mode_spectrum,
+    orthogonalize_probe_modes,
+    resample_probe_ensemble,
+    shift_probe,
+)
+from ptychodus.api.probe_metrics import (
+    FocusPolarity,
+    ProbeFocusCurves,
+    ProbeFocusMetric,
+    ProbeSizeMetrics,
+    compute_amplitude_deviation,
     compute_phase_deviation_rad,
     compute_probe_focus_curves,
-    compute_probe_mode_spectrum,
     compute_rms_contrast,
     compute_shannon_entropy,
     estimate_focal_plane,
     estimate_probe_entropy,
     estimate_probe_size,
-    orthogonalize_probe_modes,
-    resample_probe_ensemble,
-    shift_probe,
 )
 from ptychodus.api.propagate import ExitWavePropagation, PropagatedWavefield
 from ptychodus.api.constants import PI, TWO_PI_J
