@@ -220,19 +220,6 @@ def test_every_profile_offers_to_discard_i0() -> None:
         assert parser.parse_args([*required, '--discard-i0']).discard_i0 is True, name
 
 
-def test_diffraction_reader_follows_the_file_suffix() -> None:
-    from pathlib import Path
-
-    profile = _profiles()['26idc']
-
-    assert profile.get_diffraction_reader(Path('scan_29_img_005604.tif')) == 'CNM_APS_HXN_TIFF'
-    assert profile.get_diffraction_reader(Path('scan_126_img_075988.tif.gz')) == 'CNM_APS_HXN_TIFF'
-    assert profile.get_diffraction_reader(Path('scan_43_000099.h5')) == 'CNM_APS_HXN'
-    # A profile without a suffix table always uses its one reader.
-    isn = _profiles()['isn']
-    assert isn.get_diffraction_reader(Path('anything.tif')) == isn.diffraction_reader
-
-
 def test_no_profile_presets_a_zone_plate() -> None:
     """Every driver generates its initial probe from the mean pattern unless told otherwise."""
     for name, profile in _profiles().items():

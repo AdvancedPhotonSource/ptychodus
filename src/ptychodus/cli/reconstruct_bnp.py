@@ -36,7 +36,10 @@ PROFILE = InstrumentProfile(
     diffraction_reader='APS_BNP',
     position_reader='APS_BNP',
     diffraction_file_help='Any member of the bnp_flyNNNN_NNNNNN.h5 series; the rest are globbed.',
-    position_file_help='EPICS MDA file, normally mda/bnp_flyNNNN.mda.',
+    position_file_help=(
+        'EPICS MDA file, normally mda/bnp_flyNNNN.mda, or for a pre-APS-U scan its XRF map, '
+        'img.dat/bnp_flyNNNN.mda.h5.'
+    ),
     fzp_preset_help=(
         'Zone-plate preset to generate the initial probe from. None is verified for this '
         'instrument. Empty by default, so the initial probe is generated from the mean pattern. '

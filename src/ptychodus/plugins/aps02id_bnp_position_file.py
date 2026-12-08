@@ -1,12 +1,12 @@
-"""Probe position reader for pre-APS-U Bionanoprobe ``*.mda.h5`` files.
+"""Probe position reader for Bionanoprobe scans of either era.
 
 The instrument wrote probe positions two ways across the upgrade. Afterwards they live
-in the EPICS MDA file, which :mod:`ptychodus.plugins.mda` reads. Before it they live in
-the XRF map beside the data, as the two axis vectors ``MAPS/x_axis`` and ``MAPS/y_axis``
-spanning a rectangular grid, which is what this reader handles.
+in the EPICS MDA file (``mda/bnp_flyNNNN.mda``). Before it they live in the XRF map beside
+the data (``*.mda.h5``), as the two axis vectors ``MAPS/x_axis`` and ``MAPS/y_axis``
+spanning a rectangular grid. One reader takes either, choosing by the file's suffix.
 
 Positions are reported as the file states them, in micrometers converted to meters and
-not re-centered, matching :class:`MDAPositionFileReader` so the two eras agree.
+not re-centered, in both eras, so the two agree.
 """
 
 from __future__ import annotations
@@ -28,13 +28,15 @@ from ptychodus.api.probe_positions import (
     ProbePositionSequence,
 )
 
+from .mda.mda_position_file import MDAPositionFileReader
+
 logger = logging.getLogger(__name__)
+
+_DESCRIPTION: Final[str] = 'APS 2-ID-D Bionanoprobe Files'
 
 
 class BionanoprobeMAPSPositionFileReader(ProbePositionFileReader):
     """Reader for the ``MAPS`` axis vectors in a pre-APS-U Bionanoprobe XRF map."""
-
-    SIMPLE_NAME: Final[str] = 'APS_BNP_MAPS'
 
     X_AXIS_PATH: Final[str] = 'MAPS/x_axis'
     Y_AXIS_PATH: Final[str] = 'MAPS/y_axis'
@@ -91,8 +93,42 @@ class BionanoprobeMAPSPositionFileReader(ProbePositionFileReader):
         return ProbePositionSequence(point_list)
 
 
+class BionanoprobePositionFileReader(ProbePositionFileReader):
+    """Reader for Bionanoprobe probe positions, from an MDA file or a pre-APS-U XRF map.
+
+    The layout is chosen by suffix rather than by trying a parse, since the MDA reader
+    checks no signature and misreads any other file.
+    """
+
+    def __init__(self) -> None:
+        self._mda_reader = MDAPositionFileReader(scale_to_meters=1.0e-6, description=_DESCRIPTION)
+        self._maps_reader = BionanoprobeMAPSPositionFileReader()
+
+    def get_file_description(self) -> str:
+        return _DESCRIPTION
+
+    def get_file_extensions(self) -> set[str]:
+        return self._mda_reader.get_file_extensions() | self._maps_reader.get_file_extensions()
+
+    def read(self, file_path: Path) -> ProbePositionSequence:
+        suffix = file_path.suffix.casefold()
+
+        if suffix in self._mda_reader.get_file_extensions():
+            logger.debug(f'Reading "{file_path.name}" as a Bionanoprobe MDA file.')
+            return self._mda_reader.read(file_path)
+
+        if suffix in self._maps_reader.get_file_extensions():
+            logger.debug(f'Reading "{file_path.name}" as a pre-APS-U Bionanoprobe XRF map.')
+            return self._maps_reader.read(file_path)
+
+        raise ProbePositionParseError(
+            f'"{file_path.name}" is neither a Bionanoprobe MDA file (.mda) nor a pre-APS-U'
+            ' XRF map (.mda.h5).'
+        )
+
+
 def register_plugins(registry: PluginRegistry) -> None:
     registry.probe_position_file_readers.register_plugin(
-        BionanoprobeMAPSPositionFileReader(),
-        simple_name=BionanoprobeMAPSPositionFileReader.SIMPLE_NAME,
+        BionanoprobePositionFileReader(),
+        simple_name='APS_BNP',
     )

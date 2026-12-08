@@ -11,6 +11,8 @@ Three detector layouts have been written, each beside an EPICS MDA scan record
   beside a metadata-only member ``scan_<N>_000000.h5`` holding an ``/entry/instrument``
   snapshot of the beamline motors, with the MDA in ``../mda/``.
 
+One reader takes any of them, choosing the layout by the suffix of the file it is given.
+
 Patterns pair with probe positions in order: the k-th frame, sorted by frame number, is the
 k-th MDA point. Checked against the MDA's per-point ``QMPX3:Stats1:Total_RBV``, which
 peaks at that pairing in every Medipix era; ``QMPX3:TIFF1:FileNumber_RBV`` does not
@@ -380,12 +382,38 @@ class APS26IDH5DiffractionFileReader(DiffractionFileReader):
         )
 
 
+class APS26IDDiffractionFileReader(DiffractionFileReader):
+    """Reader for any 26-ID-C layout: a Medipix3 TIFF of either year or an Eiger member."""
+
+    def __init__(self) -> None:
+        self._tiff_reader = APS26IDTiffDiffractionFileReader()
+        self._h5_reader = APS26IDH5DiffractionFileReader()
+
+    def get_file_description(self) -> str:
+        return _DESCRIPTION
+
+    def get_file_extensions(self) -> set[str]:
+        return self._tiff_reader.get_file_extensions() | self._h5_reader.get_file_extensions()
+
+    def read(self, file_path: Path) -> DiffractionDataset:
+        suffix = file_path.suffix.casefold()
+
+        if suffix in self._tiff_reader.get_file_extensions():
+            logger.debug(f'Reading "{file_path.name}" as a 26-ID-C Medipix3 TIFF.')
+            return self._tiff_reader.read(file_path)
+
+        if suffix in self._h5_reader.get_file_extensions():
+            logger.debug(f'Reading "{file_path.name}" as a 26-ID-C Eiger member.')
+            return self._h5_reader.read(file_path)
+
+        raise ValueError(
+            f'"{file_path.name}" is neither a 26-ID-C Medipix3 TIFF (.tif, .tiff, .tif.gz)'
+            ' nor an Eiger member (.h5, .hdf5).'
+        )
+
+
 def register_plugins(registry: PluginRegistry) -> None:
     registry.diffraction_file_readers.register_plugin(
-        APS26IDTiffDiffractionFileReader(),
-        simple_name='CNM_APS_HXN_TIFF',
-    )
-    registry.diffraction_file_readers.register_plugin(
-        APS26IDH5DiffractionFileReader(),
+        APS26IDDiffractionFileReader(),
         simple_name='CNM_APS_HXN',
     )

@@ -29,28 +29,6 @@ def register_plugins(registry: PluginRegistry) -> None:
         ),
         simple_name='APS_2IDE',
     )
-    # MDAFile is an XDR reader, so the filter names the format it can actually open.
-    # Pre-APS-U scans keep their positions in the XRF map instead; see
-    # ptychodus.plugins.aps02id_bnp_position_file.
-    registry.probe_position_file_readers.register_plugin(
-        MDAPositionFileReader(scale_to_meters=1.0e-6, description='APS 2-ID-D Bionanoprobe Files'),
-        simple_name='APS_BNP',
-    )
-    # ISN fly scans expose one positioner -- the X setpoint -- and record both axis
-    # encoders as detector channels, so the positions are read from the channels.
-    # Descriptions observed on real 19idAERO files; the index fallbacks match them and are
-    # used only if the descriptions ever change.
-    registry.probe_position_file_readers.register_plugin(
-        MDADetectorChannelPositionFileReader(
-            scale_to_meters=1.0e-3,
-            description='APS 19-ID-E In-situ Nanoprobe Files',
-            x_channel='X Axis',
-            y_channel='Piezo Y',
-            x_index_fallback=1,
-            y_index_fallback=0,
-        ),
-        simple_name='APS_ISN_MDA',
-    )
     # 26-ID-C records the zone-plate piezo encoders as detector channels in every era --
     # in the rank-1 spirals and in each row of the rank-2 rasters, whose outer axis is X in
     # some scans and Y in others -- while the positioners and channel labels changed. The

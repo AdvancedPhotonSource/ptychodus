@@ -34,7 +34,7 @@ from ptychodus.api.plugins import PluginCatalog, PluginRegistry
 _CLI_ROOT = Path(ptychodus.__file__).parent / 'cli'
 
 # Matched against a key's last component, an option string spelled as its dest.
-_NAME_BEARING = re.compile(r'(file_type|_preset|_reader|_readers_by_suffix)$', re.IGNORECASE)
+_NAME_BEARING = re.compile(r'(file_type|_preset|_reader)$', re.IGNORECASE)
 
 # Every catalog a key's names must resolve in. A key whose default is not a literal
 # still belongs here: the guard cannot tell that the name it carries is checked elsewhere.
@@ -53,7 +53,6 @@ _CATALOGS: dict[str, tuple[str, ...]] = {
     # the standard drivers' profiles
     'InstrumentProfile.default_bad_pixels_reader': ('bad_pixels_file_readers',),
     'InstrumentProfile.diffraction_reader': ('diffraction_file_readers',),
-    'InstrumentProfile.diffraction_readers_by_suffix': ('diffraction_file_readers',),
     'InstrumentProfile.position_reader': ('probe_position_file_readers',),
     # PEAR's parameter file and instrument table; the table's fields carry no telling name
     'PearParameters.diffraction_file_type': ('diffraction_file_readers',),

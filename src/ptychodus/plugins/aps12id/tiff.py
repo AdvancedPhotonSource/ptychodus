@@ -35,7 +35,6 @@ from ptychodus.api.diffraction import (
     SimpleDiffractionDataset,
 )
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
-from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.probe_positions import (
     ProbePosition,
     ProbePositionFileReader,
@@ -45,7 +44,6 @@ from ptychodus.api.probe_positions import (
 
 logger = logging.getLogger(__name__)
 
-_SIMPLE_NAME: Final[str] = 'APS_PtychoSAXS_TIFF'
 
 # Pilatus pitch at this instrument; TIFF frames carry no detector geometry.
 _DETECTOR_PIXEL_SIZE_M: Final[float] = 172e-6
@@ -129,7 +127,9 @@ class APS12IDTIFFPositionFileReader(ProbePositionFileReader):
         point_list: list[ProbePosition] = []
         scale = LengthUnit.NANOMETER.meters_per_unit
 
-        for _, _, path in _series(file_path):
+        # A file holds one point, oversampled into rows, so the point is numbered by the
+        # file's place in the series, as its pattern is, and every row shares that index.
+        for index, (_, _, path) in enumerate(_series(file_path)):
             rows = numpy.atleast_2d(numpy.genfromtxt(path))
 
             if rows.size == 0:
@@ -139,8 +139,6 @@ class APS12IDTIFFPositionFileReader(ProbePositionFileReader):
                 raise ProbePositionParseError(
                     f'"{path}" needs at least three columns; found {rows.shape[-1]}.'
                 )
-
-            index = len(point_list)
 
             for row in rows:
                 point_list.append(
@@ -152,14 +150,3 @@ class APS12IDTIFFPositionFileReader(ProbePositionFileReader):
                 )
 
         return ProbePositionSequence(point_list)
-
-
-def register_plugins(registry: PluginRegistry) -> None:
-    registry.diffraction_file_readers.register_plugin(
-        APS12IDTIFFDiffractionFileReader(),
-        simple_name=_SIMPLE_NAME,
-    )
-    registry.probe_position_file_readers.register_plugin(
-        APS12IDTIFFPositionFileReader(),
-        simple_name=_SIMPLE_NAME,
-    )

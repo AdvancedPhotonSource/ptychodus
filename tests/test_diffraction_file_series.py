@@ -18,7 +18,7 @@ import tifffile
 from ptychodus.api.diffraction import CropRegion
 from ptychodus.plugins.aps02id_diffraction_file import APS2IDDiffractionFileReader
 from ptychodus.plugins.mda.mda_position_file import RASTER_LINE_INDEX_STRIDE
-from ptychodus.plugins.aps12id_file import APS12IDDiffractionFileReader
+from ptychodus.plugins.aps12id.raw import APS12IDDiffractionFileReader
 from ptychodus.plugins.aps19id_isn_diffraction_file import ISNDiffractionFileReader
 from ptychodus.plugins.h5_diffraction_file import H5DiffractionFileReader
 from ptychodus.plugins.tiff_diffraction_file import TiffDiffractionFileReader

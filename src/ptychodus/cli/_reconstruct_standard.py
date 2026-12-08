@@ -181,15 +181,6 @@ class InstrumentProfile:
     # zone-plate probe are then carried into the exit frame, and the product records the
     # geometry. Elsewhere the geometry stays forward.
     offers_scattering_geometry: bool = False
-    # Diffraction readers by file suffix, for an instrument whose layouts differ by format;
-    # a suffix not listed falls back to diffraction_reader.
-    diffraction_readers_by_suffix: Mapping[str, str] = field(default_factory=dict)
-
-    def get_diffraction_reader(self, file_path: Path) -> str:
-        """The diffraction reader for `file_path`, chosen by its suffix when listed."""
-        return self.diffraction_readers_by_suffix.get(
-            file_path.suffix.casefold(), self.diffraction_reader
-        )
 
 
 def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser:
@@ -1095,9 +1086,8 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     cancellation = None if args.prepare_only else install_signal_handlers()
 
     registry = PluginRegistry.load_plugins()
-    diffraction_reader_name = profile.get_diffraction_reader(args.diffraction_file)
     diffraction_reader = registry.diffraction_file_readers.get_strategy_by_name(
-        diffraction_reader_name
+        profile.diffraction_reader
     )
     position_reader = registry.probe_position_file_readers.get_strategy_by_name(
         profile.position_reader
@@ -1105,7 +1095,9 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     # Read first, because its extent is the crop when --crop-extent-px is omitted.
     probe_from_file = _read_initial_probe(logger, args, registry)
 
-    logger.info('Reading diffraction from %s as %s', args.diffraction_file, diffraction_reader_name)
+    logger.info(
+        'Reading diffraction from %s as %s', args.diffraction_file, profile.diffraction_reader
+    )
     raw_dataset = diffraction_reader.read(args.diffraction_file)
     metadata = raw_dataset.get_metadata()
 

@@ -75,9 +75,7 @@ def _aps2id_reader(*, line_index_stride: int | None = None) -> APS2IDDiffraction
 
 MILLIMETER_M = 1e-3
 
-MDA_READER_NAMES = frozenset(
-    {'MDA', 'APS_2IDD', 'APS_2IDE', 'APS_34IDE', 'APS_BNP', 'APS_ISN_MDA', 'CNM_APS_HXN'}
-)
+MDA_READER_NAMES = frozenset({'MDA', 'APS_2IDD', 'APS_2IDE', 'APS_34IDE', 'CNM_APS_HXN'})
 
 
 @pytest.fixture

@@ -1,5 +1,6 @@
-"""Tests for the APS 12-ID-E readers -- the 2026 master-file layout, processed HDF5, TIFF
-and valid-pixel mask -- and the pre-APS-U Bionanoprobe position reader.
+"""Tests for the APS 12-ID-E readers -- the 2026 master-file layout, processed HDF5, TIFF,
+the reader that chooses among them, and the valid-pixel mask -- and the Bionanoprobe
+position readers.
 
 Fixtures are synthetic. The 2026 fixtures reproduce the layout observed in 12-ID-E data
 from 2026_2 on; the processed, TIFF and Bionanoprobe fixtures pin the readers against
@@ -17,18 +18,28 @@ import numpy
 import pytest
 import tifffile
 
-from ptychodus.plugins.aps02id_bnp_position_file import BionanoprobeMAPSPositionFileReader
-from ptychodus.plugins.aps12id_file import APS12IDDiffractionFileReader, APS12IDPositionFileReader
-from ptychodus.plugins.aps12id_processed_file import (
+from ptychodus.api.plugins import PluginRegistry
+from ptychodus.plugins.aps02id_bnp_position_file import (
+    BionanoprobeMAPSPositionFileReader,
+    BionanoprobePositionFileReader,
+)
+from ptychodus.plugins.aps12id.processed import (
     APS12IDProcessedDiffractionFileReader,
     APS12IDProcessedPositionFileReader,
 )
-from ptychodus.plugins.aps12id_tiff_file import (
+from ptychodus.plugins.aps12id.raw import APS12IDDiffractionFileReader, APS12IDPositionFileReader
+from ptychodus.plugins.aps12id.scan_file import (
+    APS12IDScanDiffractionFileReader,
+    APS12IDScanPositionFileReader,
+)
+from ptychodus.plugins.aps12id.tiff import (
     APS12IDTIFFDiffractionFileReader,
     APS12IDTIFFPositionFileReader,
 )
 from ptychodus.plugins.bad_pixels import APS12IDValidPixelMaskFileReader
 from ptychodus.api.probe_positions import ProbePositionParseError
+
+from mda_file_fixtures import write_nested_mda
 
 _NM = 1e-9
 _UM = 1e-6
@@ -371,9 +382,11 @@ class TestAPS12IDTIFFReaders:
 
         positions = APS12IDTIFFPositionFileReader().read(tmp_path / 'sample_007_00000_0.dat')
 
-        assert len(positions) == _NUM_LINES * _POINTS_PER_LINE * 4
-        assert [point.index for point in positions][:4] == [0, 0, 0, 0]
-        assert len({point.index for point in positions}) == _NUM_LINES * _POINTS_PER_LINE
+        # Numbered like the patterns, one per file: 0..N-1, each repeated per row.
+        num_points = _NUM_LINES * _POINTS_PER_LINE
+        assert [point.index for point in positions] == [
+            index for index in range(num_points) for _ in range(4)
+        ]
 
     def test_positions_negate_x_and_scale_from_nanometers(self, tmp_path: Path) -> None:
         _write_tiff_scan(tmp_path)
@@ -429,3 +442,96 @@ class TestBionanoprobeMAPSPositionReader:
 
         with pytest.raises(ProbePositionParseError):
             BionanoprobeMAPSPositionFileReader().read(file)
+
+
+class TestAPS12IDScanReaders:
+    """One reader per kind of data takes a file of any 12-ID-E layout."""
+
+    def test_a_raw_master_and_frame_are_read_as_raw(self, tmp_path: Path) -> None:
+        master = _write_step_scan(tmp_path)
+        frame = master.parent / 'sample_0042_00002.h5'
+
+        for entry_point in (master, frame):
+            dataset = APS12IDScanDiffractionFileReader().read(entry_point)
+            positions = APS12IDScanPositionFileReader().read(entry_point)
+
+            assert sum(dataset.get_metadata().num_patterns_per_array) == 3
+            assert len(positions) == 3
+
+    def test_a_processed_line_file_and_empty_master_are_read_as_processed(
+        self, tmp_path: Path
+    ) -> None:
+        master = _write_processed_scan(tmp_path, beam_center_yx=None)
+        line_file = tmp_path / 'sample_007_00001.h5'
+
+        for entry_point in (master, line_file):
+            dataset = APS12IDScanDiffractionFileReader().read(entry_point)
+            positions = APS12IDScanPositionFileReader().read(entry_point)
+
+            assert len(dataset) == _NUM_LINES
+            assert len(positions) == _NUM_LINES * _POINTS_PER_LINE
+
+    def test_a_tiff_frame_and_dat_file_are_read_as_a_tiff_scan(self, tmp_path: Path) -> None:
+        first = _write_tiff_scan(tmp_path)
+
+        dataset = APS12IDScanDiffractionFileReader().read(first)
+        positions = APS12IDScanPositionFileReader().read(first.with_suffix('.dat'))
+
+        assert len(dataset) == _NUM_LINES * _POINTS_PER_LINE
+        assert len(positions) == _NUM_LINES * _POINTS_PER_LINE
+
+    def test_an_unknown_suffix_names_every_layout(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match='TIFF frame'):
+            APS12IDScanDiffractionFileReader().read(tmp_path / 'sample_0042_master.npy')
+
+        with pytest.raises(ProbePositionParseError, match='raw or processed'):
+            APS12IDScanPositionFileReader().read(tmp_path / 'sample_0042_master.npy')
+
+    def test_one_reader_registers_per_kind_of_data(self) -> None:
+        registry = PluginRegistry.load_plugins()
+
+        assert isinstance(
+            registry.diffraction_file_readers.get_strategy_by_name('APS_PtychoSAXS'),
+            APS12IDScanDiffractionFileReader,
+        )
+        assert isinstance(
+            registry.probe_position_file_readers.get_strategy_by_name('APS_PtychoSAXS'),
+            APS12IDScanPositionFileReader,
+        )
+
+
+class TestBionanoprobePositionReader:
+    """One reader takes either era's file, by its suffix."""
+
+    def test_an_xrf_map_is_read_through_its_axis_vectors(self, tmp_path: Path) -> None:
+        file = tmp_path / 'bnp_fly0001.mda.h5'
+
+        with h5py.File(file, 'w') as h5_file:
+            h5_file.create_dataset('MAPS/x_axis', data=numpy.array([0.0, 1.0]))
+            h5_file.create_dataset('MAPS/y_axis', data=numpy.array([5.0]))
+
+        positions = BionanoprobePositionFileReader().read(file)
+
+        assert [point.x_m for point in positions] == pytest.approx([0.0, 1.0 * _UM])
+
+    def test_an_mda_file_is_read_in_micrometers(self, tmp_path: Path) -> None:
+        file = write_nested_mda(
+            tmp_path / 'bnp_fly0001.mda', ys=[10.0, 20.0], xs_per_row=[[1.0, 2.0], [3.0, 4.0]]
+        )
+
+        positions = BionanoprobePositionFileReader().read(file)
+
+        assert [point.x_m for point in positions] == pytest.approx(
+            [value * _UM for value in (1.0, 2.0, 3.0, 4.0)]
+        )
+        assert positions[2].y_m == pytest.approx(20.0 * _UM)
+
+    def test_an_unknown_suffix_names_both_eras(self, tmp_path: Path) -> None:
+        with pytest.raises(ProbePositionParseError, match='MDA file .* XRF map'):
+            BionanoprobePositionFileReader().read(tmp_path / 'bnp_fly0001.txt')
+
+    def test_it_registers_as_aps_bnp(self) -> None:
+        registry = PluginRegistry.load_plugins()
+        reader = registry.probe_position_file_readers.get_strategy_by_name('APS_BNP')
+
+        assert isinstance(reader, BionanoprobePositionFileReader)
