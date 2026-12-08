@@ -644,18 +644,45 @@ class ProbePositionStream:
     def __init__(self, axes: Collection[Axis]) -> None:
         self._lock = threading.Lock()
         self._axes = {axis: _AxisSamples() for axis in axes}
+        self._num_samples_invalid = dict.fromkeys(self._axes, 0)
+        self._is_i0_left_out = False
+
+    @property
+    def num_samples_invalid(self) -> int:
+        with self._lock:
+            return sum(self._num_samples_invalid.values())
 
     def append(self, update: PositionUpdate, arrival_s: float) -> None:
+        """Add the samples of `update`, discarding those that are invalid.
+
+        A sample that is not finite, or an I0 that is negative, is treated as never sent:
+        it is never an anchor, so the axis interpolates across it. The first of an axis is
+        logged, and every one is counted.
+        """
         samples = self._axes.get(update.axis)
 
         if samples is None:
             return
 
+        indexes = numpy.asarray(update.indexes, dtype=numpy.int64)
+        values = numpy.asarray(update.values, dtype=numpy.float64)
+        valid = numpy.isfinite(values)
+
+        if update.axis is Axis.I0:
+            valid &= values >= 0.0
+
+        num_invalid = valid.size - int(numpy.count_nonzero(valid))
+
         with self._lock:
-            samples.extend(
-                numpy.asarray(update.indexes, dtype=numpy.int64),
-                numpy.asarray(update.values, dtype=numpy.float64),
-                arrival_s,
+            samples.extend(indexes[valid], values[valid], arrival_s)
+            is_first_invalid = num_invalid > 0 and self._num_samples_invalid[update.axis] == 0
+            self._num_samples_invalid[update.axis] += num_invalid
+
+        if is_first_invalid:
+            requirement = 'finite and non-negative' if update.axis is Axis.I0 else 'finite'
+            logger.warning(
+                f'{num_invalid} {update.axis.upper()} sample(s) are not {requirement}; they '
+                'and any later ones are discarded, and the axis interpolates across them.'
             )
 
     def _snapshot(self) -> dict[Axis, _AxisSamples]:
@@ -683,8 +710,9 @@ class ProbePositionStream:
         """The positions at `indexes`, and the mask of those x and y both cover.
 
         Each axis is interpolated by :func:`interpolate_at_indexes`. I0 is attached
-        when it covers every covered index, and otherwise left out with a warning, since
-        a position sequence carries I0 on every position or on none.
+        when it covers every covered index and otherwise left out, since a position
+        sequence carries I0 on every position or on none. I0 commonly trails x and y, so
+        leaving it out, and attaching it again, is logged only as information.
         """
         targets = numpy.asarray(indexes, dtype=numpy.int64)
         resampled: dict[Axis, tuple[BooleanArrayType, RealArrayType]] = {}
@@ -703,11 +731,21 @@ class ProbePositionStream:
 
         if Axis.I0 in resampled:
             i0_in_range, i0_values = resampled[Axis.I0]
+            is_i0_left_out = not (i0_in_range | ~covered).all()
 
-            if (i0_in_range | ~covered).all():
+            if not is_i0_left_out:
                 i0 = i0_values
-            else:
-                logger.warning('I0 does not cover every paired frame; leaving it out.')
+
+            with self._lock:
+                is_i0_changed = is_i0_left_out != self._is_i0_left_out
+                self._is_i0_left_out = is_i0_left_out
+
+            if is_i0_changed:
+                logger.info(
+                    'I0 does not cover every paired frame; leaving it out.'
+                    if is_i0_left_out
+                    else 'I0 covers every paired frame; using it.'
+                )
 
         positions = [
             ProbePosition(
@@ -920,6 +958,10 @@ class ScanSession:
     @property
     def num_frames_pending(self) -> int:
         return sum(block.data.get_num_patterns() for block in self._pending)
+
+    @property
+    def num_samples_invalid(self) -> int:
+        return self.positions.num_samples_invalid
 
     @property
     def has_frames(self) -> bool:
@@ -1556,6 +1598,9 @@ class ScanPipeline:
             'num_frames_duplicated': finished.get('duplicated', 0) + session.num_frames_duplicated,
             'num_frames_regressed': finished.get('regressed', 0) + session.num_frames_regressed,
             'num_frames_discarded': self._num_frames_discarded,
+            'num_samples_invalid': (
+                finished.get('samples_invalid', 0) + session.num_samples_invalid
+            ),
             'num_trigger_failures': self._num_trigger_failures,
             'num_ingest_errors': self._num_ingest_errors,
             'num_estimates': self._num_estimates,
@@ -1736,6 +1781,7 @@ class ScanPipeline:
             'filtered': counts.get('filtered', 0) + session.num_frames_filtered,
             'duplicated': counts.get('duplicated', 0) + session.num_frames_duplicated,
             'regressed': counts.get('regressed', 0) + session.num_frames_regressed,
+            'samples_invalid': counts.get('samples_invalid', 0) + session.num_samples_invalid,
         }
 
     def _on_configure(self, setup: ScanSetup) -> None:
@@ -1868,6 +1914,14 @@ class ScanPipeline:
         if product is not None:
             final = product
             self._publish(lambda: self._publisher.publish_estimate(final))
+
+            has_i0_axis = session.setup.configuration.i0_name is not None
+
+            if has_i0_axis and product.probe_positions.get_i0() is None:
+                logger.warning(
+                    f'The final estimate of "{label}" has no I0, which does not cover every '
+                    'paired frame.'
+                )
 
         layout = session.setup.layout
         diffraction_uuid: UUID | None = None

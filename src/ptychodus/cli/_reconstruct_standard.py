@@ -419,6 +419,13 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         'the instrument names one) leaves I0 to correct beam decay only.',
     )
     parser.add_argument(
+        '--discard-i0',
+        action='store_true',
+        help='Store the probe positions without the I0 the file records, when it is unreliable. '
+        'Beam decay goes uncorrected, and the probe photon count is estimated from the '
+        'detector sums alone.',
+    )
+    parser.add_argument(
         '--tomography-angle-deg',
         type=float,
         default=None,
@@ -739,16 +746,14 @@ def _reject_i0_outliers(
     """Drop patterns whose position-side I0 is a MAD outlier.
 
     I0 is recorded per position, not per pattern, so the rejection is expressed as a set of
-    scan indexes and then applied to the patterns. Only fly scans carry it: the softGlueZynq
+    scan indexes and then applied to the patterns. Fly scans record it: the softGlueZynq
     stream reduces the I0 counter over each trigger group, while step-scan motor readbacks
-    have no counter to reduce.
+    have no counter to reduce. Positions carry none when it was discarded or invalid.
     """
     counts = positions.get_i0()
 
     if counts is None:
-        logger.warning(
-            'Ignoring --i0-mad-k: these positions carry no I0. Only fly scans record it.'
-        )
+        logger.warning('Ignoring --i0-mad-k: these positions carry no I0.')
         return assembled_data
 
     lower, upper = _mad_bounds(numpy.asarray(counts, dtype=float), mad_k)
@@ -1256,6 +1261,10 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     )
     positions = position_reader.read(args.position_file)
     logger.info('Read %d probe positions', len(positions))
+
+    if args.discard_i0 and positions.get_i0() is not None:
+        logger.info('Discarding the I0 the probe positions carry (--discard-i0).')
+        positions = positions.without_i0()
 
     if profile.offers_pattern_filters:
         # I0 lives on the positions, so its filter has to wait until they are read. The end

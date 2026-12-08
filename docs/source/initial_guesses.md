@@ -469,6 +469,8 @@ The product's `probe_photon_count` and the mean transmission that generated obje
 
 Without a calibration the intensity transmission is the mean total over the incident photon count. Either way the mean amplitude transmission is its square root, clipped to `[0, 1]`. The photon count is only filled while it is zero, so a value from the user or a file is kept; **Estimate Probe Photon Count** in the product editor replaces it.
 
+I0 that is not finite and non-negative is discarded with a warning: in a file, one invalid reading discards all of that file's I0, while the streaming processor discards only the invalid samples and interpolates across them. To store the probe positions without their I0 when it is unreliable, check **Discard I0** in the probe positions editor or pass `--discard-i0` to the standard drivers; after changing **Discard I0** on loaded data, use **Estimate Probe Photon Count** again. The streaming processor uses no I0 while `i0_name` is unset.
+
 ### Multislice Objects
 
 Every object, generated or read from a file, is passed through `generate_layers`. If `object_layer_spacing_m` is empty, the object keeps the slices it already has — an unset spacing expresses no preference, so it never collapses a multislice warm start. If spacings are supplied, the requested number of slices is `len(object_layer_spacing_m) + 1` and the object is resliced onto that depth grid.

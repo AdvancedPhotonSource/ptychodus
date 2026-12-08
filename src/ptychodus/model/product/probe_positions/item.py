@@ -57,6 +57,9 @@ class ProbePositionsRepositoryItem(ParameterGroup):
 
         self._add_group('builder', builder, observe=True)
 
+        self.discard_i0 = settings.discard_i0.copy()
+        self._add_parameter('discard_i0', self.discard_i0)
+
         self.expand_bbox = settings.expand_bbox.copy()
         self._add_parameter('expand_bbox', self.expand_bbox)
 
@@ -184,6 +187,10 @@ class ProbePositionsRepositoryItem(ParameterGroup):
                 list(transform_probe_positions(probe_positions, self._exit_transform))
             )
 
+        if self.discard_i0.get_value() and probe_positions.get_i0() is not None:
+            logger.info('Discarding the I0 the probe positions carry.')
+            probe_positions = probe_positions.without_i0()
+
         # build() always returns a ProbePositionSequence, and the class has no
         # mutators, so there is nothing to defend against by copying. This path
         # runs once per reconstructor iteration; the old round-trip through
@@ -193,7 +200,7 @@ class ProbePositionsRepositoryItem(ParameterGroup):
         self.notify_observers()
 
     def _update(self, observable: Observable) -> None:
-        if observable is self._builder:
+        if observable is self._builder or observable is self.discard_i0:
             self._rebuild()
         elif observable is self._metadata_item:
             if self._resolve_exit_transform():

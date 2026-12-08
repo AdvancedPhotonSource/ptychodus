@@ -470,16 +470,54 @@ def test_i0_is_left_out_when_it_does_not_cover_every_frame(
     stream.append(PositionUpdate(Axis.Y, indexes, numpy.zeros(4)), 0)
     stream.append(PositionUpdate(Axis.I0, indexes[:2], numpy.ones(2)), 0)
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.INFO, logger='ptychodus.cli._stream'):
         _, partial = stream.at(indexes)
-
-    _, covered = stream.at(indexes[:2])
+        _, again = stream.at(indexes)
+        _, covered = stream.at(indexes[:2])
 
     assert partial.get_i0() is None
-    assert any('I0' in record.getMessage() for record in caplog.records)
+    assert again.get_i0() is None
     counts = covered.get_i0()
     assert counts is not None
     numpy.testing.assert_allclose(counts, [1.0, 1.0])
+    # I0 commonly trails x and y, so each change is information, logged once.
+    messages = [record.getMessage() for record in caplog.records]
+    assert all(record.levelno == logging.INFO for record in caplog.records)
+    assert messages == [
+        'I0 does not cover every paired frame; leaving it out.',
+        'I0 covers every paired frame; using it.',
+    ]
+
+
+def test_invalid_samples_are_discarded_and_interpolated_across(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stream = ProbePositionStream([Axis.X, Axis.Y, Axis.I0])
+    indexes = numpy.arange(5)
+
+    with caplog.at_level(logging.WARNING, logger='ptychodus.cli._stream'):
+        stream.append(
+            PositionUpdate(Axis.X, indexes, numpy.array([0.0, 1.0, numpy.nan, 3.0, 4.0])), 0
+        )
+        stream.append(PositionUpdate(Axis.Y, indexes, numpy.zeros(5)), 0)
+        stream.append(
+            PositionUpdate(Axis.I0, indexes, numpy.array([10.0, numpy.inf, 30.0, -1.0, 50.0])), 0
+        )
+        stream.append(PositionUpdate(Axis.I0, numpy.array([5]), numpy.array([numpy.nan])), 0)
+
+    covered, positions = stream.at(indexes)
+
+    assert covered.all()
+    assert stream.num_samples_invalid == 4
+    numpy.testing.assert_allclose(positions.get_coordinates_x_m(), [0.0, 1.0, 2.0, 3.0, 4.0])
+    counts = positions.get_i0()
+    assert counts is not None
+    numpy.testing.assert_allclose(counts, [10.0, 20.0, 30.0, 40.0, 50.0])
+    # The first invalid sample of each axis is logged; later ones are only counted.
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 2
+    assert messages[0].startswith('1 X sample(s) are not finite;')
+    assert messages[1].startswith('2 I0 sample(s) are not finite and non-negative;')
 
 
 def test_pruning_keeps_what_frames_still_need() -> None:
@@ -993,6 +1031,41 @@ def test_positions_before_the_first_frame_are_kept_and_index_anomalies_counted()
     assert counters['num_frames_paired'] == 5
     assert counters['num_frames_duplicated'] == 1
     assert counters['num_frames_regressed'] == 1
+
+
+def test_invalid_samples_are_counted_and_a_final_estimate_without_i0_is_warned_about(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    recorder = _Recorder()
+    pipeline, _ = _pipeline(recorder, i0_name='I0')
+    indexes, patterns = _frames()
+    x_update, y_update = _position_updates()
+    x_values = x_update.values.copy()
+    x_values[3] = numpy.nan
+    # Discarded, the leading I0 readings leave the first frames uncovered, as nothing is
+    # extrapolated.
+    i0_values = numpy.full(x_update.indexes.shape, 1e5)
+    i0_values[:2] = numpy.nan
+    pipeline.submit_positions(
+        [
+            PositionUpdate(Axis.X, x_update.indexes, x_values),
+            y_update,
+            PositionUpdate(Axis.I0, x_update.indexes, i0_values),
+        ]
+    )
+    pipeline.start()
+
+    for index, pattern in zip(indexes, patterns, strict=True):
+        pipeline.submit_frame(int(index), pattern)
+
+    with caplog.at_level(logging.WARNING, logger='ptychodus.cli._stream'):
+        pipeline.stop(timeout_s=120.0)
+
+    counters = pipeline.get_counters()
+    assert counters['num_frames_paired'] == len(indexes)
+    assert counters['num_samples_invalid'] == 3
+    without_i0 = [message for message in caplog.messages if 'has no I0' in message]
+    assert len(without_i0) == 1
 
 
 def test_the_parallax_is_not_measured_in_near_field(monkeypatch: pytest.MonkeyPatch) -> None:

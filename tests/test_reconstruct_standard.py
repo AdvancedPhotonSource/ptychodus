@@ -211,6 +211,15 @@ def test_pattern_filters_are_offered_only_where_the_profile_asks() -> None:
             assert not hasattr(args, absent), f'{name}.{absent}'
 
 
+def test_every_profile_offers_to_discard_i0() -> None:
+    required = ['--diffraction-file', 'd', '--position-file', 'p', '--output-directory', 'o']
+
+    for name, profile in _profiles().items():
+        assert _defaults(profile).discard_i0 is False, name
+        parser = rs.build_standard_parser(profile)
+        assert parser.parse_args([*required, '--discard-i0']).discard_i0 is True, name
+
+
 def test_diffraction_reader_follows_the_file_suffix() -> None:
     from pathlib import Path
 
