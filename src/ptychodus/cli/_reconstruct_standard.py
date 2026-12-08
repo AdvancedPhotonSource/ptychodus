@@ -215,7 +215,8 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
     parser.add_argument(
         '--no-save-diffraction',
         action='store_true',
-        help='Skip diffraction.h5. The assembled patterns can run to several GB.',
+        help='Skip diffraction.h5. The assembled patterns can run to several GB. Not allowed '
+        'with --prepare-only, whose prepared directory needs it.',
     )
 
     if profile.conditions_patterns:
@@ -399,7 +400,8 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
             '--probe-photon-count',
             type=float,
             default=None,
-            help='Override the probe photon count, the photons per exposure.',
+            help='Override the probe photon count, the photons per exposure. Takes '
+            'precedence over the count --i0-photons-per-count sets.',
         )
     parser.add_argument(
         '--i0-photons-per-count',
@@ -407,14 +409,15 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         default=profile.default_i0_photons_per_count,
         help='Incident photons per unit of the I0 the probe positions carry, which sets the '
         'probe photon count and the object transmission from I0. Zero (the default unless '
-        'the instrument names one) leaves I0 to correct beam decay only.',
+        'the instrument names one) leaves I0 to correct beam decay only. Ignored with '
+        '--discard-i0.',
     )
     parser.add_argument(
         '--discard-i0',
         action='store_true',
         help='Store the probe positions without the I0 the file records, when it is unreliable. '
         'Beam decay goes uncorrected, and the probe photon count is estimated from the '
-        'detector sums alone.',
+        'detector sums alone. Options acting on I0 are then ignored.',
     )
     parser.add_argument(
         '--tomography-angle-deg',
@@ -442,7 +445,8 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         help=(
             'Stop before reconstructing: write diffraction.h5, the initial product.h5 and '
             'reconstruct_options.yaml to the output directory and exit. Reconstruct it '
-            'later with "ptychodus-reconstruct -i OUTPUT_DIR -o RESULT_DIR".'
+            'later with "ptychodus-reconstruct -i OUTPUT_DIR -o RESULT_DIR". Not allowed '
+            'with --no-save-diffraction.'
         ),
     )
     add_log_level_argument(parser)
@@ -597,7 +601,8 @@ def _add_pattern_filter_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             'Drop patterns whose position-side I0 is more than this many MADs from the median. '
-            'The beamline script uses 5.0. Fly scans only. Omit to skip.'
+            'The beamline script uses 5.0. Fly scans only. Omit to skip. Ignored with '
+            '--discard-i0.'
         ),
     )
     parser.add_argument(

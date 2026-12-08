@@ -269,7 +269,10 @@ def add_detector_map_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         '--subtract-background',
         action='store_true',
-        help='Subtract the background from the patterns rather than carrying it alongside.',
+        help=(
+            'Subtract the background from the patterns rather than carrying it alongside.'
+            ' Does nothing without a background from --background-file or the diffraction file.'
+        ),
     )
     parser.add_argument(
         '--flat-field-file',
@@ -288,7 +291,10 @@ def add_detector_map_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         '--divide-flat-field',
         action='store_true',
-        help='Divide the patterns by the flat field rather than carrying it alongside.',
+        help=(
+            'Divide the patterns by the flat field rather than carrying it alongside.'
+            ' Does nothing without a flat field from --flat-field-file or the diffraction file.'
+        ),
     )
 
 
