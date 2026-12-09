@@ -1,5 +1,5 @@
 from __future__ import annotations
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -528,16 +528,72 @@ def _require_points(
     return ProbePositionSequence(point_list)
 
 
+@dataclass(frozen=True)
+class MDAI0Source:
+    """Where an MDA file records I0: a detector channel, and optionally its elapsed time.
+
+    With `clock_channel` and `clock_frequency_hz`, I0 is the count of `channel` divided by
+    the elapsed time the clock channel counted, a rate. Without them it is the count.
+    """
+
+    channel: str
+    clock_channel: str | None = None
+    clock_frequency_hz: float | None = None
+
+
+def _find_channel(scan: MDAScan, name: str) -> RealArrayType | None:
+    """The detector channel of `scan` whose PV is `name`, or None unless recorded exactly once."""
+    matches = [i for i, d in enumerate(scan.info.detector) if d.name == name]
+
+    if len(matches) != 1 or scan.data.detector_array.ndim != 2:
+        return None
+
+    return scan.data.detector_array[matches[0]]
+
+
+def _fill_from_nearest(values: RealArrayType) -> RealArrayType:
+    """`values` with each NaN replaced by the nearest finite value, or unchanged if none is."""
+    finite = numpy.flatnonzero(numpy.isfinite(values))
+
+    if finite.size in (0, values.size):
+        return values
+
+    points = numpy.arange(values.size)
+    right = numpy.clip(numpy.searchsorted(finite, points), 0, finite.size - 1)
+    left = numpy.clip(right - 1, 0, finite.size - 1)
+    nearest = numpy.where(
+        numpy.abs(finite[left] - points) < numpy.abs(finite[right] - points), left, right
+    )
+    filled: RealArrayType = values[finite[nearest]]
+    return filled
+
+
 class MDAPositionFileReader(ProbePositionFileReader):
-    """Read probe positions from a two-dimensional raster: one positioner per axis.
+    """Read probe positions from an MDA scan of one of three kinds, told apart by its structure.
 
-    The outer scan supplies y and each of its lower scans supplies that row's x.
+    - A raster: the outer scan drives y and each lower scan one row's x. Its points are
+      numbered line-major when `line_index_stride` is set -- the need of an instrument
+      whose detector records fewer points per line than the positioner is driven over, see
+      RASTER_LINE_INDEX_STRIDE -- and by running count otherwise. A line holding at least
+      the stride is rejected rather than allowed to collide with the next line.
+    - A raster with a spectrum level: a rank-3 step scan whose innermost level records a
+      fluorescence spectrum at each point and drives nothing. It is read as the raster
+      above that level, numbered by running count, since a step scan triggers one frame
+      per point and its frames are numbered the same way.
+    - A point list: the outer scan drives both axes and any lower level drives nothing, as
+      a spiral scan read from a table of positions does. `point_list_positioners` names
+      the (x, y) positioner PVs; the points are numbered by running count.
 
-    `line_index_stride` selects how points are numbered. Left at None they are numbered
-    by running count over the whole raster. Set to RASTER_LINE_INDEX_STRIDE they are
-    numbered line-major, which is what an instrument needs whose detector records fewer
-    points per line than the positioner is driven over; see that constant. A line holding
-    at least the stride is rejected rather than allowed to collide with the next line.
+    `scale_to_meters` converts the recorded unit, and `x_scale_to_meters`, when given,
+    replaces it for x, as for a sample tilted about the vertical axis, which foreshortens
+    x by the cosine of the tilt.
+
+    `i0_sources` lists where an instrument records I0, in order of preference; the first
+    the file records at every point is read. A point whose clock counted nothing -- the
+    positioner's surplus points, and stray points where a detector frame was still
+    recorded -- takes the I0 of the nearest point in its row whose clock counted, or of the
+    nearest such row when none in its row did, so the point keeps its position and its frame
+    pairs with it. A file that records none of the sources gives positions without I0.
     """
 
     def __init__(
@@ -546,10 +602,18 @@ class MDAPositionFileReader(ProbePositionFileReader):
         *,
         description: str,
         line_index_stride: int | None = None,
+        x_scale_to_meters: float | None = None,
+        point_list_positioners: tuple[str, str] | None = None,
+        i0_sources: Sequence[MDAI0Source] = (),
     ) -> None:
         self._scale_to_meters = scale_to_meters
         self._description = description
         self._line_index_stride = line_index_stride
+        self._x_scale_to_meters = (
+            scale_to_meters if x_scale_to_meters is None else x_scale_to_meters
+        )
+        self._point_list_positioners = point_list_positioners
+        self._i0_sources = tuple(i0_sources)
 
     def get_file_description(self) -> str:
         return self._description
@@ -557,30 +621,109 @@ class MDAPositionFileReader(ProbePositionFileReader):
     def get_file_extensions(self) -> set[str]:
         return {'.mda'}
 
-    def read(self, file_path: Path) -> ProbePositionSequence:
-        point_list: list[ProbePosition] = list()
+    def _read_i0(self, source: MDAI0Source, scan: MDAScan, num_points: int) -> RealArrayType | None:
+        """I0 at the first `num_points` points of `scan`, NaN where the clock counted nothing.
 
-        mda_file = MDAFile.read(file_path)
-        data_rank = mda_file.header.data_rank
+        None when the scan does not record the source's channels.
+        """
+        counts = _find_channel(scan, source.channel)
 
-        # A deeper file nests another scan under each row, so its lower scans hold
-        # rasters rather than rows. Pairing them with the outer readback would return one
-        # point per raster -- a handful of positions for a scan of thousands of frames,
-        # silently, and along whichever axis the outermost scan happened to drive.
-        if data_rank > 2:
-            raise ProbePositionParseError(
-                f'"{file_path}" is a rank-{data_rank} scan of {mda_file.header.dimensions};'
-                ' this reader needs a two-dimensional raster.'
+        if counts is None or counts.size < num_points:
+            return None
+
+        counts = counts[:num_points].astype(numpy.float64)
+
+        if source.clock_channel is None or source.clock_frequency_hz is None:
+            return counts
+
+        clock = _find_channel(scan, source.clock_channel)
+
+        if clock is None or clock.size < num_points:
+            return None
+
+        elapsed_s = clock[:num_points].astype(numpy.float64) / source.clock_frequency_hz
+        rate = numpy.full(num_points, numpy.nan)
+        exposed = elapsed_s > 0.0
+        rate[exposed] = counts[exposed] / elapsed_s[exposed]
+        return rate
+
+    def _read_i0_rows(
+        self, scans: Sequence[MDAScan], num_points: Sequence[int], file_path: Path
+    ) -> list[RealArrayType] | None:
+        """I0 per scan from the first source recorded at every point, or None.
+
+        A point whose clock counted nothing takes the I0 of the nearest point in its row
+        whose clock counted, and a row in which none did takes the nearest such row's.
+        """
+        for source in self._i0_sources:
+            read_rows = [self._read_i0(source, scan, n) for scan, n in zip(scans, num_points)]
+
+            if any(row is None for row in read_rows):
+                continue
+
+            rows = [_fill_from_nearest(row) for row in read_rows if row is not None]
+            measured = [k for k, row in enumerate(rows) if numpy.isfinite(row).all()]
+
+            if not measured:
+                logger.info(f'"{file_path}" records no elapsed time, so the positions carry no I0.')
+                return None
+
+            for k, row in enumerate(rows):
+                if not numpy.isfinite(row).all():
+                    donor = rows[min(measured, key=lambda m: abs(m - k))]
+                    rows[k] = donor[numpy.minimum(numpy.arange(row.size), donor.size - 1)]
+
+            return rows
+
+        if self._i0_sources:
+            logger.info(
+                f'"{file_path}" records none of {[s.channel for s in self._i0_sources]} at'
+                ' every point, so the positions carry no I0.'
             )
 
-        yscan = mda_file.scan
+        return None
+
+    def read(self, file_path: Path) -> ProbePositionSequence:
+        mda_file = MDAFile.read(file_path)
+        data_rank = mda_file.header.data_rank
+        outer = mda_file.scan
+        rows = outer.lower_scans
+
+        if data_rank in (2, 3) and rows and rows[0].info.num_positioners > 0:
+            third_level = [lower for row in rows for lower in row.lower_scans[:1]]
+
+            if data_rank == 3 and (
+                not third_level or any(lower.info.num_positioners > 0 for lower in third_level)
+            ):
+                # A deeper file nests another raster under each row. Pairing it with the
+                # outer readback would return one point per raster, silently, along
+                # whichever axis the outermost scan happened to drive.
+                raise ProbePositionParseError(
+                    f'"{file_path}" is a rank-3 scan of {mda_file.header.dimensions} whose'
+                    ' innermost level is not a spectrum; this reader needs a raster.'
+                )
+
+            stride = self._line_index_stride if data_rank == 2 else None
+            return self._read_raster(mda_file, file_path, stride)
+
+        if self._point_list_positioners is not None and outer.info.num_positioners >= 2:
+            if not rows or rows[0].info.num_positioners == 0:
+                return self._read_point_list(mda_file, file_path, self._point_list_positioners)
+
+        raise ProbePositionParseError(
+            f'"{file_path}" is a rank-{data_rank} scan of {mda_file.header.dimensions} that is'
+            ' neither a raster, with x driven in each row, nor a list of points driven in'
+            ' both axes.'
+        )
+
+    def _read_raster(
+        self, mda_file: MDAFile, file_path: Path, stride: int | None
+    ) -> ProbePositionSequence:
         yarray = _require_positioners(mda_file, 1, file_path)[0, :]
+        xscans = mda_file.scan.lower_scans[: len(yarray)]
+        xarrays = [xscan.data.readback_array[0, :] for xscan in xscans]
 
-        stride = self._line_index_stride
-
-        for line, (y, xscan) in enumerate(zip(yarray, yscan.lower_scans)):
-            xarray = xscan.data.readback_array[0, :]
-
+        for line, xarray in enumerate(xarrays):
             if stride is not None and len(xarray) >= stride:
                 raise ProbePositionParseError(
                     f'Line {line} of "{file_path}" holds {len(xarray)} points, which reaches'
@@ -588,13 +731,52 @@ class MDAPositionFileReader(ProbePositionFileReader):
                     ' with the next line.'
                 )
 
+        i0_rows = self._read_i0_rows(xscans, [len(x) for x in xarrays], file_path)
+        point_list: list[ProbePosition] = list()
+
+        for line, (y, xarray) in enumerate(zip(yarray, xarrays)):
+            i0 = None if i0_rows is None else i0_rows[line]
+
             for column, x in enumerate(xarray):
-                point = ProbePosition(
-                    index=len(point_list) if stride is None else line * stride + column,
-                    x_m=float(x) * self._scale_to_meters,
-                    y_m=float(y) * self._scale_to_meters,
+                point_list.append(
+                    ProbePosition(
+                        index=len(point_list) if stride is None else line * stride + column,
+                        x_m=float(x) * self._x_scale_to_meters,
+                        y_m=float(y) * self._scale_to_meters,
+                        i0=None if i0 is None else float(i0[column]),
+                    )
                 )
-                point_list.append(point)
+
+        return _require_points(point_list, mda_file, file_path)
+
+    def _read_point_list(
+        self, mda_file: MDAFile, file_path: Path, positioners: tuple[str, str]
+    ) -> ProbePositionSequence:
+        outer = mda_file.scan
+        names = [p.name for p in outer.info.positioner]
+        readback = _require_positioners(mda_file, 2, file_path)
+
+        try:
+            xarray = readback[names.index(positioners[0]), :]
+            yarray = readback[names.index(positioners[1]), :]
+        except ValueError:
+            raise ProbePositionParseError(
+                f'"{file_path}" drives {names}, not the positioners {list(positioners)}.'
+            ) from None
+
+        i0_rows = self._read_i0_rows([outer], [len(xarray)], file_path)
+        i0 = None if i0_rows is None else i0_rows[0]
+        point_list: list[ProbePosition] = list()
+
+        for index, (x, y) in enumerate(zip(xarray, yarray)):
+            point_list.append(
+                ProbePosition(
+                    index=index,
+                    x_m=float(x) * self._x_scale_to_meters,
+                    y_m=float(y) * self._scale_to_meters,
+                    i0=None if i0 is None else float(i0[index]),
+                )
+            )
 
         return _require_points(point_list, mda_file, file_path)
 

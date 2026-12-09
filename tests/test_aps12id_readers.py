@@ -38,6 +38,7 @@ from ptychodus.plugins.aps12id.tiff import (
 )
 from ptychodus.plugins.bad_pixels import APS12IDValidPixelMaskFileReader
 from ptychodus.api.probe_positions import ProbePositionParseError
+from ptychodus.plugins.mda.mda_position_file import RASTER_LINE_INDEX_STRIDE
 
 from mda_file_fixtures import write_nested_mda
 
@@ -411,19 +412,40 @@ class TestBionanoprobeMAPSPositionReader:
 
         return file
 
-    def test_expands_the_axis_vectors_into_a_row_major_grid(self, tmp_path: Path) -> None:
+    def test_expands_the_axis_vectors_into_a_line_major_grid(self, tmp_path: Path) -> None:
+        """Numbered line-major, as the line files' patterns are."""
         file = self._write(tmp_path / 'bnp_fly0001.mda.h5', [0.0, 1.0, 2.0], [10.0, 20.0])
 
         positions = BionanoprobeMAPSPositionFileReader().read(file)
 
         assert len(positions) == 6
-        assert [point.index for point in positions] == [0, 1, 2, 3, 4, 5]
+        stride = RASTER_LINE_INDEX_STRIDE
+        assert [point.index for point in positions] == [0, 1, 2, stride, stride + 1, stride + 2]
         assert positions[0].x_m == pytest.approx(0.0)
         assert positions[1].x_m == pytest.approx(1.0 * _UM)
         assert positions[0].y_m == pytest.approx(10.0 * _UM)
         # The row advances only after every column of the previous one.
         assert positions[3].y_m == pytest.approx(20.0 * _UM)
         assert positions[3].x_m == pytest.approx(0.0)
+
+    @pytest.mark.parametrize('scaler_name', ['US_IC', 'us_ic'])
+    def test_us_ic_is_the_i0(self, scaler_name: str, tmp_path: Path) -> None:
+        """Older IDL maps name the scaler in lower case."""
+        file = self._write(tmp_path / 'bnp_fly0001.mda.h5', [0.0, 1.0], [10.0])
+
+        with h5py.File(file, 'a') as h5_file:
+            h5_file['MAPS/scaler_names'] = numpy.array([b'ds_ic', scaler_name.encode()])
+            h5_file['MAPS/scalers'] = numpy.array([[[1.0, 2.0]], [[30.0, 40.0]]])
+
+        i0 = BionanoprobeMAPSPositionFileReader().read(file).get_i0()
+
+        assert i0 is not None
+        assert i0.tolist() == pytest.approx([30.0, 40.0])
+
+    def test_a_map_without_us_ic_gives_no_i0(self, tmp_path: Path) -> None:
+        file = self._write(tmp_path / 'bnp_fly0001.mda.h5', [0.0, 1.0], [10.0])
+
+        assert BionanoprobeMAPSPositionFileReader().read(file).get_i0() is None
 
     def test_positions_are_not_recentered(self, tmp_path: Path) -> None:
         """Reported as the file states them, matching the post-upgrade MDA reader."""
@@ -525,6 +547,7 @@ class TestBionanoprobePositionReader:
             [value * _UM for value in (1.0, 2.0, 3.0, 4.0)]
         )
         assert positions[2].y_m == pytest.approx(20.0 * _UM)
+        assert positions[2].index == RASTER_LINE_INDEX_STRIDE
 
     def test_an_unknown_suffix_names_both_eras(self, tmp_path: Path) -> None:
         with pytest.raises(ProbePositionParseError, match='MDA file .* XRF map'):

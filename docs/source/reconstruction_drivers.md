@@ -10,15 +10,16 @@ Ten commands differ only in which instrument they read. The last four differ in 
 
 | Command | Instrument | Diffraction input | Position input |
 | --- | --- | --- | --- |
-| `ptychodus-reconstruct-2ide` | APS 2-ID-E XFM | `fly###_data_NNN.h5` series | EPICS MDA, `mda/2xfm_NNNN.mda` |
+| `ptychodus-reconstruct-2idd` | APS 2-ID-D Microprobe, before APS-U | `scanNNN_master.h5`, `spiralNNN_master.h5` or VelociProbe `flyNNN_master.h5`; or a per-line `scanNNN_NNNNNN.h5` series | EPICS MDA, `mda/2idd_NNNN.mda`, or for a VelociProbe scan its encoder file, `positions/flyNNN_0.txt` |
+| `ptychodus-reconstruct-2ide` | APS 2-ID-E XFM, every era | `fly###_data_NNN.h5` series | EPICS MDA, `mda/2xfm_NNNN.mda` |
 | `ptychodus-reconstruct-12ide` | APS 12-ID-E Ptycho-SAXS | `<sample>_<scan>_master.h5` or any frame file (2026_2 layout onward) | The same master; positions are read from it |
 | `ptychodus-reconstruct-26idc` | CNM/APS 26-ID-C Hard X-ray Nanoprobe | Any `scan_N_img_F.tif`/`.tif.gz` frame, or `scan_N_F.h5` member | EPICS MDA, `26idbSOFT_NNNN.mda` |
 | `ptychodus-reconstruct-34ide` | APS 34-ID-E Microdiffraction | One scan's TIFF series | EPICS MDA, `mda_files/34ide_NNNNNN.mda` |
-| `ptychodus-reconstruct-bnp` | APS 2-ID-D Bionanoprobe | `bnp_flyNNNN_NNNNNN.h5` series | EPICS MDA, `mda/bnp_flyNNNN.mda`, or for a pre-APS-U scan its XRF map, `img.dat/bnp_flyNNNN.mda.h5` |
+| `ptychodus-reconstruct-bnp` | APS 2-ID-D Bionanoprobe, 2017 onward | `bnp_flyNNNN_NNNNNN.h5` (or older `scanNNN_NNN.h5`) series | EPICS MDA, `mda/bnp_flyNNNN.mda`, or for a pre-APS-U scan its XRF map, `img.dat/bnp_flyNNNN.mda.h5` |
 | `ptychodus-reconstruct-isn` | APS 19-ID-E In-situ Nanoprobe | `PTYCHO/scan_NNNN_FFFFF.h5` series | `Processed/SOCKETSERVER/Scan_NNNN_position.h5`, or for an older scan its EPICS MDA, `mda/19ide_NNNN.mda` |
 | `ptychodus-reconstruct-lamni` | APS 31-ID-E LamNI | Raw LamNI HDF5 | LamNI `.dat` (Orchestra or softGlueZynq) |
 | `ptychodus-reconstruct-polar` | APS 4-ID-B,G,H POLAR | `scan_NNNNNN_master.hdf` | The same master file, or its `pos_stream` file |
-| `ptychodus-reconstruct-velociprobe` | APS 33-ID-C VelociProbe | `fly###_master.h5` | Encoder text file, `fly###_0.txt` |
+| `ptychodus-reconstruct-velociprobe` | APS VelociProbe, at 2-ID-D and 33-ID-C | `fly###_master.h5` | Encoder text file, `fly###_0.txt` |
 | `ptychodus-reconstruct-foldslice` | Any, via fold_slice | Preprocessed `..._dp.hdf5` | Matching `..._para.hdf5` |
 | `ptychodus-reconstruct-pear` | Any, via a PEAR parameter file | Named in the parameter file | Named in the parameter file |
 | `ptychodus-reconstruct-batch-lamni` | APS 31-ID-E LamNI, a whole tomogram | Named in the settings file | Named in the settings file |

@@ -18,10 +18,13 @@ import tifffile
 from ptychodus.api.diffraction import CropRegion
 from ptychodus.plugins.aps02id_diffraction_file import APS2IDDiffractionFileReader
 from ptychodus.plugins.mda.mda_position_file import RASTER_LINE_INDEX_STRIDE
+from ptychodus.plugins import aps02id_diffraction_file
 from ptychodus.plugins.aps12id.raw import APS12IDDiffractionFileReader
 from ptychodus.plugins.aps19id_isn_diffraction_file import ISNDiffractionFileReader
 from ptychodus.plugins.h5_diffraction_file import H5DiffractionFileReader
 from ptychodus.plugins.tiff_diffraction_file import TiffDiffractionFileReader
+
+from mda_file_fixtures import write_nested_mda
 
 _DETECTOR_H = 4
 _DETECTOR_W = 6
@@ -33,10 +36,8 @@ _DATA_PATH = '/entry/data/data'
 _TEST_DESCRIPTION = 'Test Files'
 
 
-def _aps2id_reader(*, line_index_stride: int | None = None) -> APS2IDDiffractionFileReader:
-    return APS2IDDiffractionFileReader(
-        description=_TEST_DESCRIPTION, line_index_stride=line_index_stride
-    )
+def _aps2id_reader(**kwargs: object) -> APS2IDDiffractionFileReader:
+    return APS2IDDiffractionFileReader(description=_TEST_DESCRIPTION, **kwargs)  # type: ignore[arg-type]
 
 
 def _tiff_reader() -> TiffDiffractionFileReader:
@@ -91,29 +92,29 @@ def test_2id_series_handles_a_six_digit_frame_field(tmp_path: Path) -> None:
         for frame in range(3):
             _write_h5(tmp_path / f'bnp_fly{scan:04d}_{frame:06d}.h5', 2)
 
-    num_arrays, _, labels = _totals(_aps2id_reader(), tmp_path / 'bnp_fly0675_000000.h5')
+    reader = _aps2id_reader(line_counter_base=0)
+    num_arrays, _, labels = _totals(reader, tmp_path / 'bnp_fly0675_000000.h5')
 
     assert num_arrays == 3
     assert all(label.startswith('bnp_fly0675_') for label in labels)
 
 
-def test_2id_reader_reads_each_files_own_frame_count(tmp_path: Path) -> None:
-    """A cut-short line must survive rather than be dropped during assembly.
+def test_2id_reader_drops_lines_shorter_than_a_full_line(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Which frames a short line lost is not recorded, so its patterns cannot be placed.
 
-    Declaring the first file's count for every array makes any array that disagrees fail
-    its length check, and the failure surfaces only as a warning.
+    A one-frame file the detector writes between lines is the shortest of them.
     """
-    for frame, num_frames in enumerate((3, 5, 2), start=1):
+    for frame, num_frames in enumerate((5, 1, 5, 3), start=1):
         _write_h5(tmp_path / f'fly054_data_{frame:03d}.h5', num_frames)
 
-    dataset = _aps2id_reader().read(tmp_path / 'fly054_data_001.h5')
+    with caplog.at_level('WARNING'):
+        dataset = _aps2id_reader().read(tmp_path / 'fly054_data_001.h5')
 
-    assert list(dataset.get_metadata().num_patterns_per_array) == [3, 5, 2]
-
-    # Indexes run continuously across the ragged arrays, so the patterns still pair with
-    # their positions by index.
-    indexes = numpy.concatenate([array.get_indexes() for array in dataset])
-    assert indexes.tolist() == list(range(10))
+    assert list(dataset.get_metadata().num_patterns_per_array) == [5, 5]
+    assert [array.get_label() for array in dataset] == ['fly054_data_001', 'fly054_data_003']
+    assert 'counters [2, 4]' in caplog.text
 
 
 def test_2id_reader_supplies_the_eiger_pitch(tmp_path: Path) -> None:
@@ -243,7 +244,7 @@ def test_h5_reader_supplies_a_pitch_only_when_given_one(tmp_path: Path) -> None:
     assert with_pitch.detector_pixel_geometry.height_m == pytest.approx(75e-6)
 
 
-# --- 2-ID-E line-major numbering
+# --- 2-ID line-major numbering
 #
 # The pairing these produce, against a real MDA raster, is covered in
 # tests/test_mda_position_file.py; these pin what the diffraction side contributes.
@@ -253,22 +254,12 @@ def _indexes(reader, path: Path) -> list[int]:
     return [int(i) for array in reader.read(path) for i in array.get_indexes()]
 
 
-def test_2id_reader_numbers_by_running_count_by_default(tmp_path: Path) -> None:
-    """2-ID-D and the Bionanoprobe keep the contiguous numbering, so the stride is opt-in."""
-    for frame in (1, 2, 3):
-        _write_h5(tmp_path / f'fly007_data_{frame:03d}.h5', 2)
-
-    reader = _aps2id_reader()
-
-    assert _indexes(reader, tmp_path / 'fly007_data_001.h5') == [0, 1, 2, 3, 4, 5]
-
-
-def test_2id_reader_numbers_line_major_when_given_a_stride(tmp_path: Path) -> None:
+def test_2id_reader_numbers_line_major(tmp_path: Path) -> None:
     """A pattern is named by its line and column, so the line comes off the file counter."""
     for frame in (1, 2, 3):
         _write_h5(tmp_path / f'fly007_data_{frame:03d}.h5', 2)
 
-    reader = _aps2id_reader(line_index_stride=RASTER_LINE_INDEX_STRIDE)
+    reader = _aps2id_reader()
 
     assert _indexes(reader, tmp_path / 'fly007_data_001.h5') == [
         0,
@@ -280,12 +271,27 @@ def test_2id_reader_numbers_line_major_when_given_a_stride(tmp_path: Path) -> No
     ]
 
 
+def test_2id_reader_counts_lines_from_the_base_its_series_prefix_selects(tmp_path: Path) -> None:
+    """The Bionanoprobe counted its line files from 1 until 2021 and from 0 since."""
+    for frame in (0, 1):
+        _write_h5(tmp_path / f'bnp_fly0007_{frame:06d}.h5', 2)
+
+    for frame in (1, 2):
+        _write_h5(tmp_path / f'scan007_{frame:03d}.h5', 2)
+
+    reader = _aps2id_reader(line_counter_base=1, line_counter_base_by_prefix={'bnp_': 0})
+    expected = [0, 1, RASTER_LINE_INDEX_STRIDE, RASTER_LINE_INDEX_STRIDE + 1]
+
+    assert _indexes(reader, tmp_path / 'bnp_fly0007_000000.h5') == expected
+    assert _indexes(reader, tmp_path / 'scan007_001.h5') == expected
+
+
 def test_2id_reader_keeps_line_numbers_across_a_missing_member(tmp_path: Path) -> None:
     """Reading the line off the counter is what keeps a hole from shifting later lines."""
     for frame in (1, 3):
         _write_h5(tmp_path / f'fly007_data_{frame:03d}.h5', 2)
 
-    reader = _aps2id_reader(line_index_stride=RASTER_LINE_INDEX_STRIDE)
+    reader = _aps2id_reader()
 
     assert _indexes(reader, tmp_path / 'fly007_data_001.h5') == [
         0,
@@ -295,25 +301,84 @@ def test_2id_reader_keeps_line_numbers_across_a_missing_member(tmp_path: Path) -
     ]
 
 
-def test_2id_reader_rejects_a_line_that_reaches_the_stride(tmp_path: Path) -> None:
+def test_2id_reader_rejects_a_line_that_reaches_the_stride(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A longer line would run into the next line's numbers, so it is refused."""
+    monkeypatch.setattr(aps02id_diffraction_file, 'RASTER_LINE_INDEX_STRIDE', 3)
     _write_h5(tmp_path / 'fly007_data_001.h5', 4)
 
-    reader = _aps2id_reader(line_index_stride=3)
-
     with pytest.raises(ValueError, match='reaches the line-major'):
-        reader.read(tmp_path / 'fly007_data_001.h5')
+        _aps2id_reader().read(tmp_path / 'fly007_data_001.h5')
 
 
-def test_2id_reader_rejects_a_series_numbered_from_zero(tmp_path: Path) -> None:
-    """Line zero is member one; a zero counter would make the first line negative."""
+def test_2id_reader_rejects_a_counter_below_its_base(tmp_path: Path) -> None:
+    """A counter below the base would make the first line negative."""
     for frame in (0, 1):
         _write_h5(tmp_path / f'fly007_data_{frame:03d}.h5', 2)
 
-    reader = _aps2id_reader(line_index_stride=RASTER_LINE_INDEX_STRIDE)
+    with pytest.raises(ValueError, match='counted from 1'):
+        _aps2id_reader().read(tmp_path / 'fly007_data_000.h5')
 
-    with pytest.raises(ValueError, match='one-based counter'):
-        reader.read(tmp_path / 'fly007_data_000.h5')
+
+def test_2id_reader_skips_a_member_whose_line_num_disagrees(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The next scan's files, written under this scan's name, restart their line_num at 0."""
+    for frame in range(4):
+        path = _write_h5(tmp_path / f'bnp_fly0005_{frame:06d}.h5', 3)
+
+        with h5py.File(path, 'a') as h5_file:
+            line_num = frame if frame < 2 else frame - 2
+            h5_file['/entry/instrument/meta/scan/line_num'] = numpy.full(3, line_num)
+
+    reader = _aps2id_reader(line_counter_base=0)
+
+    with caplog.at_level('WARNING'):
+        indexes = _indexes(reader, tmp_path / 'bnp_fly0005_000000.h5')
+
+    assert indexes == [
+        0,
+        1,
+        2,
+        RASTER_LINE_INDEX_STRIDE,
+        RASTER_LINE_INDEX_STRIDE + 1,
+        RASTER_LINE_INDEX_STRIDE + 2,
+    ]
+    assert 'counters [2, 3]' in caplog.text
+
+
+def test_2id_reader_skips_members_past_the_rows_of_the_scans_mda(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The next scan's lines can be longer, so they must not set the full line."""
+    (tmp_path / 'mda').mkdir()
+    write_nested_mda(
+        tmp_path / 'mda' / '2xfm_0007.mda', ys=[0.0, 1.0], xs_per_row=[[0.0, 1.0], [0.0, 1.0]]
+    )
+
+    for frame, num_frames in ((1, 2), (2, 2), (3, 5), (4, 5)):
+        _write_h5(tmp_path / 'ptycho' / f'fly007_data_{frame:03d}.h5', num_frames)
+
+    reader = _aps2id_reader(mda_name_templates=('2xfm_{scan:04d}.mda',))
+
+    with caplog.at_level('WARNING'):
+        dataset = reader.read(tmp_path / 'ptycho' / 'fly007_data_001.h5')
+
+    assert list(dataset.get_metadata().num_patterns_per_array) == [2, 2]
+    assert 'past the 2 rows' in caplog.text
+
+
+def test_2id_reader_warns_when_the_scans_mda_is_not_found(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _write_h5(tmp_path / 'fly007_data_001.h5', 2)
+    reader = _aps2id_reader(mda_name_templates=('2xfm_{scan:04d}.mda',))
+
+    with caplog.at_level('WARNING'):
+        reader.read(tmp_path / 'fly007_data_001.h5')
+
+    assert 'No 2xfm_0007.mda' in caplog.text
 
 
 def test_2id_reader_skips_an_unreadable_member(
@@ -325,7 +390,7 @@ def test_2id_reader_skips_an_unreadable_member(
 
     (tmp_path / 'fly007_data_002.h5').write_bytes(b'')
 
-    reader = _aps2id_reader(line_index_stride=RASTER_LINE_INDEX_STRIDE)
+    reader = _aps2id_reader()
 
     with caplog.at_level('WARNING'):
         indexes = _indexes(reader, tmp_path / 'fly007_data_001.h5')
@@ -381,7 +446,7 @@ def test_2id_reader_warns_when_the_detector_dropped_frames(
             data=numpy.array([10, 11, 13, 14], dtype=numpy.int32),
         )
 
-    reader = _aps2id_reader(line_index_stride=RASTER_LINE_INDEX_STRIDE)
+    reader = _aps2id_reader()
 
     with caplog.at_level('WARNING'):
         reader.read(path)
@@ -400,7 +465,7 @@ def test_2id_reader_is_quiet_when_the_frame_counter_is_consecutive(
             data=numpy.array([10, 11, 12, 13], dtype=numpy.int32),
         )
 
-    reader = _aps2id_reader(line_index_stride=RASTER_LINE_INDEX_STRIDE)
+    reader = _aps2id_reader()
 
     with caplog.at_level('WARNING'):
         reader.read(path)

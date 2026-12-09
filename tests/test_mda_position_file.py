@@ -38,6 +38,7 @@ from ptychodus.plugins.mda.mda_position_file import (
     EpicsType,
     MDADetectorChannelPositionFileReader,
     MDAFile,
+    MDAI0Source,
     MDAPositionFileReader,
     read_detector_channel,
 )
@@ -47,6 +48,7 @@ from mda_file_fixtures import (
     write_flat_mda,
     write_nested_channel_mda,
     write_nested_mda,
+    write_spectrum_raster_mda,
 )
 
 MICROMETER_M = 1e-6
@@ -67,15 +69,13 @@ def _mda_reader(
     )
 
 
-def _aps2id_reader(*, line_index_stride: int | None = None) -> APS2IDDiffractionFileReader:
-    return APS2IDDiffractionFileReader(
-        description=_TEST_DESCRIPTION, line_index_stride=line_index_stride
-    )
+def _aps2id_reader() -> APS2IDDiffractionFileReader:
+    return APS2IDDiffractionFileReader(description=_TEST_DESCRIPTION)
 
 
 MILLIMETER_M = 1e-3
 
-MDA_READER_NAMES = frozenset({'MDA', 'APS_2IDD', 'APS_2IDE', 'APS_34IDE', 'CNM_APS_HXN'})
+MDA_READER_NAMES = frozenset({'MDA', 'APS_2IDE', 'APS_34IDE', 'CNM_APS_HXN'})
 
 
 @pytest.fixture
@@ -634,7 +634,7 @@ def test_aps_2ide_registration_numbers_line_major(nested_mda: Path) -> None:
     registry = PluginRegistry.load_plugins()
 
     line_major = registry.probe_position_file_readers.get_strategy_by_name('APS_2IDE')
-    contiguous = registry.probe_position_file_readers.get_strategy_by_name('APS_2IDD')
+    contiguous = registry.probe_position_file_readers.get_strategy_by_name('MDA')
 
     assert [point.index for point in line_major.read(nested_mda)][3] == RASTER_LINE_INDEX_STRIDE
     assert [point.index for point in contiguous.read(nested_mda)] == [0, 1, 2, 3, 4, 5]
@@ -660,7 +660,7 @@ def _write_line_series(directory: Path, frames_per_line: list[int]) -> Path:
 
 def _pair(mda_path: Path, series_path: Path) -> list[tuple[float, float]]:
     """Read both sides the way 2-ID-E is registered and pair them by scan index."""
-    dataset = _aps2id_reader(line_index_stride=RASTER_LINE_INDEX_STRIDE).read(series_path)
+    dataset = _aps2id_reader().read(series_path)
     indexes = numpy.concatenate([array.get_indexes() for array in dataset])
     pixel_geometry = PixelGeometry(width_m=1e-6, height_m=1e-6)
 
@@ -731,8 +731,9 @@ def test_surplus_commanded_points_go_unclaimed(tmp_path: Path) -> None:
     ]
 
 
-def test_a_line_the_detector_cut_short_claims_fewer_points(tmp_path: Path) -> None:
-    """A short line must not shift the lines after it, which a running count would."""
+def test_a_line_the_detector_cut_short_is_dropped(tmp_path: Path) -> None:
+    """Which frames a short line lost is not recorded, so it is left out, and the lines
+    after it keep their positions, which a running count would shift."""
     mda = write_nested_mda(
         tmp_path / 'raster.mda',
         ys=[10.0, 20.0, 30.0],
@@ -744,7 +745,6 @@ def test_a_line_the_detector_cut_short_claims_fewer_points(tmp_path: Path) -> No
         (1.0, 10.0),
         (2.0, 10.0),
         (3.0, 10.0),
-        (1.0, 20.0),
         (1.0, 30.0),
         (2.0, 30.0),
         (3.0, 30.0),
@@ -770,3 +770,135 @@ def test_a_detector_line_past_the_raster_is_dropped(tmp_path: Path) -> None:
         (2.0, 20.0),
         (3.0, 20.0),
     ]
+
+
+# --- I0, tilt and the other scan kinds
+
+
+def _i0_raster(tmp_path: Path) -> Path:
+    """Three rows of three points recording a clock channel and an I0 channel.
+
+    Row 0's last point counted no time, as a positioner's surplus point does; row 1 counted
+    none at all; row 2 counted at every point.
+    """
+    return write_nested_channel_mda(
+        tmp_path / 'i0.mda',
+        outer=[10.0, 20.0, 30.0],
+        channel_names=['clock', 'i0'],
+        rows=[
+            [[10.0, 10.0, 0.0], [5.0, 10.0, 99.0]],
+            [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
+            [[20.0, 20.0, 20.0], [10.0, 20.0, 30.0]],
+        ],
+    )
+
+
+def test_i0_is_a_rate_over_the_elapsed_time(tmp_path: Path) -> None:
+    """A point that counted no time keeps its position and takes its row's nearest rate,
+    and a row that counted none takes the nearest such row's."""
+    reader = MDAPositionFileReader(
+        MICROMETER_M,
+        description=_TEST_DESCRIPTION,
+        i0_sources=[MDAI0Source('i0', 'clock', 10.0)],
+    )
+
+    positions = reader.read(_i0_raster(tmp_path))
+    i0 = positions.get_i0()
+
+    assert len(positions) == 9
+    assert i0 is not None
+    assert i0.tolist() == pytest.approx([5.0, 10.0, 10.0, 5.0, 10.0, 10.0, 5.0, 10.0, 15.0])
+
+
+def test_i0_comes_from_the_first_source_the_file_records(tmp_path: Path) -> None:
+    """Without a clock channel I0 is the count itself."""
+    reader = MDAPositionFileReader(
+        MICROMETER_M,
+        description=_TEST_DESCRIPTION,
+        i0_sources=[MDAI0Source('absent', 'clock', 10.0), MDAI0Source('i0')],
+    )
+
+    i0 = reader.read(_i0_raster(tmp_path)).get_i0()
+
+    assert i0 is not None
+    assert i0.tolist()[:3] == pytest.approx([5.0, 10.0, 99.0])
+
+
+def test_a_file_recording_no_i0_source_gives_positions_without_it(tmp_path: Path) -> None:
+    reader = MDAPositionFileReader(
+        MICROMETER_M, description=_TEST_DESCRIPTION, i0_sources=[MDAI0Source('absent')]
+    )
+
+    positions = reader.read(_i0_raster(tmp_path))
+
+    assert len(positions) == 9
+    assert positions.get_i0() is None
+
+
+def test_x_takes_its_own_scale(nested_mda: Path) -> None:
+    """A sample tilted about the vertical axis foreshortens x by the tilt's cosine."""
+    reader = MDAPositionFileReader(
+        MICROMETER_M, description=_TEST_DESCRIPTION, x_scale_to_meters=0.5 * MICROMETER_M
+    )
+
+    positions = reader.read(nested_mda)
+
+    assert positions[0].x_m == pytest.approx(0.5 * MICROMETER_M)
+    assert positions[0].y_m == pytest.approx(100.0 * MICROMETER_M)
+
+
+def test_a_step_raster_with_a_spectrum_level_is_numbered_by_running_count(tmp_path: Path) -> None:
+    """A step scan triggers one frame per point, so its points are counted, not striped."""
+    mda = write_spectrum_raster_mda(
+        tmp_path / 'step.mda',
+        ys=[10.0, 20.0],
+        xs_per_row=[[1.0, 2.0, 3.0]] * 2,
+        channel_names=['i0'],
+        channels_per_row=[[[5.0, 6.0, 7.0]], [[8.0, 9.0, 10.0]]],
+    )
+    reader = MDAPositionFileReader(
+        MICROMETER_M,
+        description=_TEST_DESCRIPTION,
+        line_index_stride=RASTER_LINE_INDEX_STRIDE,
+        i0_sources=[MDAI0Source('i0')],
+    )
+
+    positions = reader.read(mda)
+
+    assert [point.index for point in positions] == [0, 1, 2, 3, 4, 5]
+    assert [point.x_m for point in positions][3:] == pytest.approx(
+        [v * MICROMETER_M for v in (1.0, 2.0, 3.0)]
+    )
+    i0 = positions.get_i0()
+    assert i0 is not None
+    assert i0.tolist() == pytest.approx([5.0, 6.0, 7.0, 8.0, 9.0, 10.0])
+
+
+def test_a_point_list_reads_both_axes_from_the_named_positioners(tmp_path: Path) -> None:
+    mda = write_flat_mda(tmp_path / 'spiral.mda', xs=[1.0, 2.0, 3.0], ys=[4.0, 5.0, 6.0])
+    reader = MDAPositionFileReader(
+        MICROMETER_M,
+        description=_TEST_DESCRIPTION,
+        point_list_positioners=('positioner0', 'positioner1'),
+        i0_sources=[MDAI0Source('detector0')],
+    )
+
+    positions = reader.read(mda)
+
+    assert [point.index for point in positions] == [0, 1, 2]
+    assert [point.x_m for point in positions] == pytest.approx(
+        [v * MICROMETER_M for v in (1.0, 2.0, 3.0)]
+    )
+    assert [point.y_m for point in positions] == pytest.approx(
+        [v * MICROMETER_M for v in (4.0, 5.0, 6.0)]
+    )
+    i0 = positions.get_i0()
+    assert i0 is not None
+    assert i0.tolist() == pytest.approx([0.0, 1.0, 2.0])
+
+
+def test_a_point_list_is_refused_without_named_positioners(tmp_path: Path) -> None:
+    mda = write_flat_mda(tmp_path / 'spiral.mda', xs=[1.0, 2.0, 3.0], ys=[4.0, 5.0, 6.0])
+
+    with pytest.raises(ProbePositionParseError, match='neither a raster'):
+        _mda_reader(scale_to_meters=MICROMETER_M).read(mda)

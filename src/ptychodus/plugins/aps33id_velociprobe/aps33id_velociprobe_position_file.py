@@ -3,6 +3,7 @@ import math
 from enum import IntEnum
 from pathlib import Path
 import csv
+import logging
 
 import numpy
 
@@ -18,6 +19,8 @@ from .aps33id_velociprobe_diffraction_file import VelociprobeDiffractionFileRead
 __all__ = [
     'VelociprobePositionFileReader',
 ]
+
+logger = logging.getLogger(__name__)
 
 
 class VelociprobePositionFileColumn(IntEnum):
@@ -45,7 +48,7 @@ class VelociprobePositionFileReader(ProbePositionFileReader):
         return cls(
             diffraction_reader,
             VelociprobePositionFileColumn.LASER_INTERFEROMETER_Y,
-            'APS 33-ID-C VelociProbe Files - Laser Interferometer',
+            'APS VelociProbe (2-ID-D, 33-ID-C) Files - Laser Interferometer',
         )
 
     @classmethod
@@ -55,7 +58,7 @@ class VelociprobePositionFileReader(ProbePositionFileReader):
         return cls(
             diffraction_reader,
             VelociprobePositionFileColumn.POSITION_ENCODER_Y,
-            'APS 33-ID-C VelociProbe Files - Position Encoder',
+            'APS VelociProbe (2-ID-D, 33-ID-C) Files - Position Encoder',
         )
 
     def get_file_description(self) -> str:
@@ -111,5 +114,15 @@ class VelociprobePositionFileReader(ProbePositionFileReader):
                 point_list.append(point)
 
         raw_positions = ProbePositionSequence(point_list)
+
+        if self._y_column == VelociprobePositionFileColumn.LASER_INTERFEROMETER_Y and not any(
+            point.y_m for point in raw_positions
+        ):
+            # At 2-ID-D the interferometer column was written but never measured.
+            logger.warning(
+                '"%s" records no laser-interferometer y; read it with the position-encoder'
+                ' reader instead.',
+                file_path,
+            )
 
         return self._apply_transform(raw_positions)

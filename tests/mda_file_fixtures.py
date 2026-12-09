@@ -106,6 +106,7 @@ def _scan(
     readbacks: list[list[float]],
     detectors: list[list[float]],
     *,
+    npts: int | None = None,
     rank: int = 1,
     lower_offsets: list[int] | None = None,
     current_point: int | None = None,
@@ -117,7 +118,7 @@ def _scan(
     That is what the instrument does -- an aborted scan leaves the preallocated
     tail zeroed rather than shortening the file.
     """
-    npts = len(readbacks[0])
+    npts = len(readbacks[0]) if readbacks else (npts or 0)
     cpt = npts if current_point is None else current_point
     offsets = lower_offsets or []
     header = _int(rank) + _int(npts) + _int(cpt) + b''.join(_int(o) for o in offsets)
@@ -307,5 +308,48 @@ def write_nested_channel_mda(
 
     outer_block = _scan(outer_readbacks, outer_detectors, rank=2, lower_offsets=offsets)
     body = outer_block + b''.join(inner_blocks)
+    path.write_bytes(_header(len(dimensions), dimensions, cursor) + body + _extra_pvs())
+    return path
+
+
+def write_spectrum_raster_mda(
+    path: Path,
+    ys: list[float],
+    xs_per_row: list[list[float]],
+    *,
+    channel_names: list[str],
+    channels_per_row: list[list[list[float]]],
+    spectrum_length: int = 4,
+) -> Path:
+    """A rank-3 step scan: the outer readback holds y, each row holds x and the named
+    detector channels, and every point records a fluorescence spectrum that drives nothing.
+
+    ``channels_per_row[i][c]`` holds channel ``c``'s values along row ``i``.
+    """
+    dimensions = [len(ys), len(xs_per_row[0]), spectrum_length]
+    header_len = len(_header(len(dimensions), dimensions, 0))
+    outer_readbacks = [ys]
+    outer_detectors = [[0.0] * len(ys)]
+    placeholder = [0] * len(ys)
+    outer_len = len(_scan(outer_readbacks, outer_detectors, rank=3, lower_offsets=placeholder))
+    spectrum = _scan([], [[1.0] * spectrum_length], npts=spectrum_length)
+    cursor = header_len + outer_len
+    row_offsets: list[int] = []
+    row_blocks: list[bytes] = []
+
+    for xs, channels in zip(xs_per_row, channels_per_row):
+        row_length = len(
+            _scan([xs], channels, rank=2, lower_offsets=[0] * len(xs), detector_names=channel_names)
+        )
+        spectrum_offsets = [cursor + row_length + k * len(spectrum) for k in range(len(xs))]
+        row = _scan(
+            [xs], channels, rank=2, lower_offsets=spectrum_offsets, detector_names=channel_names
+        )
+        row_offsets.append(cursor)
+        row_blocks.append(row + spectrum * len(xs))
+        cursor += len(row_blocks[-1])
+
+    outer = _scan(outer_readbacks, outer_detectors, rank=3, lower_offsets=row_offsets)
+    body = outer + b''.join(row_blocks)
     path.write_bytes(_header(len(dimensions), dimensions, cursor) + body + _extra_pvs())
     return path

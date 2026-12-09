@@ -1,8 +1,11 @@
+import math
+
 from ptychodus.api.plugins import PluginRegistry
 
 from .mda_position_file import (
     RASTER_LINE_INDEX_STRIDE,
     MDADetectorChannelPositionFileReader,
+    MDAI0Source,
     MDAPositionFileReader,
 )
 
@@ -12,20 +15,23 @@ def register_plugins(registry: PluginRegistry) -> None:
         MDAPositionFileReader(scale_to_meters=1.0e-6, description='EPICS MDA Files'),
         simple_name='MDA',
     )
-    registry.probe_position_file_readers.register_plugin(
-        MDAPositionFileReader(scale_to_meters=1.0e-3, description='APS 2-ID-D Microprobe Files'),
-        simple_name='APS_2IDD',
-    )
     # The XFM fly scan drives the positioner over two more points per line than the Eiger
     # records, so numbering positions by running count places them two further along with
     # every line. The count is not stated anywhere in the file -- the MCS scalers stop a
     # point earlier still -- so the positions are numbered line-major and the surplus is
     # left unclaimed by whatever per-line frame count the detector turns out to have.
+    #
+    # The sample faces the beam at 15 degrees, so x is foreshortened by its cosine, as the
+    # beamline's preprocessing applies it. I0 is the upstream ion chamber, MCS channel 2,
+    # over the elapsed time MCS channel 1 counts at 25 MHz: MAPS's US_IC to 1e-7 in every
+    # era from 2022-3 to 2026-3. The surplus points count no time and are left out.
     registry.probe_position_file_readers.register_plugin(
         MDAPositionFileReader(
             scale_to_meters=1.0e-3,
             description='APS 2-ID-E Microprobe Files',
             line_index_stride=RASTER_LINE_INDEX_STRIDE,
+            x_scale_to_meters=1.0e-3 * math.cos(math.radians(15.0)),
+            i0_sources=[MDAI0Source('2xfm:mcs:mca2.VAL', '2xfm:mcs:mca1.VAL', 25.0e6)],
         ),
         simple_name='APS_2IDE',
     )

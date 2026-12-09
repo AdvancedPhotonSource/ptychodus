@@ -52,6 +52,7 @@ def _profiles() -> dict[str, InstrumentProfile]:
     names = (
         '12ide',
         '26idc',
+        '2idd',
         '2ide',
         '34ide',
         'bnp',
@@ -205,7 +206,7 @@ def test_pattern_filters_are_offered_only_where_the_profile_asks() -> None:
     assert polar.drop_leading_patterns == 0
     assert polar.drop_trailing_patterns == 0
 
-    for name in ('12ide', '26idc', '2ide', '34ide', 'bnp', 'isn', 'lamni', 'velociprobe'):
+    for name in ('12ide', '26idc', '2idd', '2ide', '34ide', 'bnp', 'isn', 'lamni', 'velociprobe'):
         args = _defaults(profiles[name])
         for absent in ('dp_mad_k', 'i0_mad_k', 'drop_leading_patterns', 'drop_trailing_patterns'):
             assert not hasattr(args, absent), f'{name}.{absent}'
