@@ -42,12 +42,24 @@ from ptychodus.api.accumulate import (
     IncidentBeamEstimate,
     estimate_incident_beam,
 )
+from ptychodus.api.affine import AffineTransformComponents, estimate_refinement_affine
+from ptychodus.api.analyze import compute_probe_positions_comparison_report
 from ptychodus.api.assemble import (
     AssembledDiffractionData,
     DetectorCorrections,
     DiffractionSummary,
     suggest_crop_region,
     summarize_dataset,
+)
+from ptychodus.api.checkpoint_images import (
+    CheckpointImageRecord,
+    crop_object_for_display,
+    save_affine_history_plot,
+    save_loss_plot,
+    save_object_images,
+    save_probe_images,
+    save_probe_positions_plot,
+    standardize_product_for_display,
 )
 from ptychodus.api.diffraction import (
     BadPixels,
@@ -94,6 +106,7 @@ if TYPE_CHECKING:
     from ptychodus.plugins.ptychi.options import PtyChiOptions
 
 __all__ = [
+    'CheckpointImageWriter',
     'ResolvedReconstruction',
     'add_options_argument',
     'add_print_options_argument',
@@ -1114,6 +1127,93 @@ def save_reconstruct_options(
         options_file.write_text(resolved.dump())
 
 
+class CheckpointImageWriter:
+    """Write the :class:`~ptychodus.api.io.CheckpointImage` previews of a reconstruction's checkpoints.
+
+    Holds what spans checkpoints: the initial product the probe positions are compared
+    against, and the history of the position refinement's affine part, plotted as it grows.
+    The two probe position plots are written only for a checkpoint whose positions moved by
+    more than `min_refinement_px` object pixels, which tells refinement from the round-off a
+    library leaves converting positions to pixels and back. `seed` fixes the affine fits, so
+    the plots are reproducible.
+    """
+
+    def __init__(
+        self,
+        output_directory: Path,
+        initial_product: Product,
+        *,
+        seed: int = 0,
+        min_refinement_px: float = 0.01,
+    ) -> None:
+        self._output_directory = output_directory
+        self._initial_product = initial_product
+        self._rng = numpy.random.default_rng(seed)
+        self._min_refinement_px = min_refinement_px
+        self._affine_progresses: list[int] = []
+        self._affine_components: list[AffineTransformComponents] = []
+
+    def write(self, output: ReconstructOutput) -> None:
+        """Write every image for the checkpoint at `output.progress`."""
+        progress = output.progress
+        standardized = standardize_product_for_display(output.product)
+        records = save_object_images(
+            self._output_directory,
+            progress,
+            crop_object_for_display(standardized),
+            standardized.object_.get_pixel_geometry(),
+        )
+        records += save_probe_images(self._output_directory, progress, standardized.probes)
+        save_loss_plot(self._output_directory, progress, standardized.losses)
+        self._write_probe_position_plots(progress, output.product)
+        _warn_if_nonfinite(progress, records)
+
+    def _write_probe_position_plots(self, progress: int, product: Product) -> None:
+        pixel_geometry = product.object_.get_pixel_geometry()
+        min_refinement_m = self._min_refinement_px * min(
+            pixel_geometry.width_m, pixel_geometry.height_m
+        )
+
+        try:
+            report = compute_probe_positions_comparison_report(self._initial_product, product)
+        except ValueError as exc:
+            logger.debug('No probe position plots: %s', exc)
+            return
+
+        # Written as a negation so that a NaN displacement also counts as no refinement.
+        if not report.scalars.maximum_magnitude_m > min_refinement_m:
+            return
+
+        save_probe_positions_plot(self._output_directory, progress, report)
+        fit = estimate_refinement_affine(
+            self._initial_product.probe_positions,
+            product.probe_positions,
+            min_refinement_m=min_refinement_m,
+            rng=self._rng,
+        )
+
+        if fit is not None:
+            self._affine_progresses.append(progress)
+            self._affine_components.append(fit.components)
+            save_affine_history_plot(
+                self._output_directory, progress, self._affine_progresses, self._affine_components
+            )
+
+
+def _warn_if_nonfinite(progress: int, records: Sequence[CheckpointImageRecord]) -> None:
+    flagged = [
+        f'{record.image.name.lower()} {record.num_nonfinite_pixels}/{record.num_pixels}'
+        + ('' if record.is_written else ' (not written)')
+        for record in records
+        if record.num_nonfinite_pixels > 0
+    ]
+
+    if flagged:
+        logger.warning(
+            'Non-finite pixels at progress %d, left transparent: %s', progress, ', '.join(flagged)
+        )
+
+
 def run_reconstruction(
     logger: logging.Logger,
     resolved: ResolvedReconstruction,
@@ -1123,6 +1223,7 @@ def run_reconstruction(
     cancellation: CancellationToken | None = None,
     on_sync: Callable[[ReconstructOutput, Path | None], None] | None = None,
     published_progress: int | None = None,
+    save_images: bool = False,
 ) -> Product | None:
     """Run `resolved` to completion in this process, and write the outputs.
 
@@ -1146,6 +1247,11 @@ def run_reconstruction(
     only when the request arrived before any output, since there is no product in that
     case; an *uncancelled* run that produces nothing is still an error.
 
+    With `save_images`, each checkpoint is followed by its
+    :class:`~ptychodus.api.io.CheckpointImage` previews in ``images/``, written by a
+    :class:`CheckpointImageWriter`. An image that fails is logged and skipped: the
+    previews are a convenience, and the checkpoint they show is already on disk.
+
     `on_sync` is called at each output with it and the checkpoint path written for it,
     which is `None` where none was written: on a rank that writes nothing, or for an output
     that does not advance the progress. It is how a caller reports progress without
@@ -1153,6 +1259,11 @@ def run_reconstruction(
     """
     main_process = is_main_process()
     product_file = StandardFileLayout.PRODUCT.path(output_directory)
+    image_writer = (
+        CheckpointImageWriter(output_directory, reconstruct_input.product)
+        if save_images and main_process
+        else None
+    )
 
     if published_progress is None:
         save_reconstruct_options(logger, resolved, output_directory)
@@ -1186,6 +1297,16 @@ def run_reconstruction(
             )
             save_product(checkpoint_file, output.product)
             last_written_progress = output.progress
+
+            if image_writer is not None:
+                try:
+                    image_writer.write(output)
+                except Exception:
+                    logger.warning(
+                        'Could not write the images for progress %d.',
+                        output.progress,
+                        exc_info=True,
+                    )
 
         if on_sync is not None:
             on_sync(output, checkpoint_file)

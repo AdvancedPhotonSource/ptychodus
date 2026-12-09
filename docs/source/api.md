@@ -36,6 +36,15 @@
    :show-inheritance:
 ```
 
+## Checkpoint Images
+
+```{eval-rst}
+.. automodule:: ptychodus.api.checkpoint_images
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
 ## Constants
 
 ```{eval-rst}

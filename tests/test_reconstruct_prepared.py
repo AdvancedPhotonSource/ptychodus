@@ -494,6 +494,7 @@ def test_a_stored_dry_run_creates_nothing(monkeypatch: pytest.MonkeyPatch, tmp_p
         'unknown uuid',
         'both inputs',
         'product with -o',
+        'product with --save-images',
         'input without -o',
         'multi-process',
     ],
@@ -515,6 +516,7 @@ def test_a_bad_product_request_is_a_usage_error(
         'unknown uuid': [*root, '--product', str(uuid4())],
         'both inputs': ['-i', str(tmp_path / 'prepared'), '--product', str(product), *output],
         'product with -o': [*root, '--product', str(product), *output],
+        'product with --save-images': [*root, '--product', str(product), '--save-images'],
         'input without -o': ['-i', str(tmp_path / 'prepared')],
         'multi-process': [*root, '--product', str(product)],
     }[case]

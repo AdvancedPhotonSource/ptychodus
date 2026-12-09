@@ -439,6 +439,29 @@ def test_prepare_only_refuses_to_skip_the_patterns(monkeypatch: pytest.MonkeyPat
     assert caught.value.code == 2
 
 
+def test_prepare_only_refuses_to_save_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A prepared directory has no reconstruction to image.
+    monkeypatch.setattr(
+        'sys.argv',
+        [
+            'ptychodus-reconstruct-2ide',
+            '--diffraction-file',
+            'd',
+            '--position-file',
+            'p',
+            '--output-directory',
+            'o',
+            '--prepare-only',
+            '--save-images',
+        ],
+    )
+
+    with pytest.raises(SystemExit) as caught:
+        rs.run_standard_reconstruction(_profiles()['2ide'])
+
+    assert caught.value.code == 2
+
+
 # --- pattern filters ------------------------------------------------------------------
 
 

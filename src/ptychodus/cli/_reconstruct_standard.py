@@ -208,7 +208,8 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         help=(
             'Destination directory, written in the ptychodus standard layout: '
             'diffraction.h5, reconstruct_options.yaml, reconstruct.log, product.NNNNNN.h5 '
-            'checkpoints, and the final product.h5. With --prepare-only, the prepared '
+            'checkpoints, the final product.h5, and with --save-images an images/ folder. '
+            'With --prepare-only, the prepared '
             'directory: diffraction.h5, the initial product.h5 and reconstruct_options.yaml.'
         ),
     )
@@ -217,6 +218,13 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         action='store_true',
         help='Skip diffraction.h5. The assembled patterns can run to several GB. Not allowed '
         'with --prepare-only, whose prepared directory needs it.',
+    )
+    parser.add_argument(
+        '--save-images',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help='Write PNG images of the object, probe, loss and probe positions to images/ at '
+        'each checkpoint. Not allowed with --prepare-only, which reconstructs nothing.',
     )
 
     if profile.conditions_patterns:
@@ -1077,6 +1085,9 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     if args.prepare_only and args.no_save_diffraction:
         parser.error('--prepare-only needs diffraction.h5; drop --no-save-diffraction.')
 
+    if args.prepare_only and args.save_images:
+        parser.error('--prepare-only reconstructs nothing to image; drop --save-images.')
+
     configure_logging(args)
 
     if not args.dry_run:
@@ -1442,6 +1453,10 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
             logger.info('Would write %s', diffraction_file)
 
         logger.info('Would write %s', StandardFileLayout.RECONSTRUCT_OPTIONS.path(output_directory))
+
+        if args.save_images:
+            logger.info('Would write %s', StandardFileLayout.IMAGES.path(output_directory))
+
         logger.info('Nothing written.')
         return ExitCode.SUCCESS
 
@@ -1453,6 +1468,11 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     )
     reconstruct_input = pair_patterns_with_positions(logger, assembled_data, product)
     run_reconstruction(
-        logger, resolved, reconstruct_input, output_directory, cancellation=cancellation
+        logger,
+        resolved,
+        reconstruct_input,
+        output_directory,
+        cancellation=cancellation,
+        save_images=args.save_images,
     )
     return ExitCode.CANCELLED if cancellation.is_cancelled else ExitCode.SUCCESS

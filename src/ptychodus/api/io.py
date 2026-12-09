@@ -25,6 +25,7 @@ from .propagate import ExitWavePropagation
 from .scattering.geometry import ScatteringGeometry
 
 __all__ = [
+    'CheckpointImage',
     'FluorescenceFileKeys',
     'StandardFileLayout',
     'load_diffraction_data',
@@ -96,6 +97,9 @@ class StandardFileLayout(StrEnum):
     TRAIN_LOG = 'train.log'
     ENHANCE_XRF_OPTIONS = 'enhance_xrf_options.yaml'
     ENHANCE_XRF_LOG = 'enhance_xrf.log'
+    # A directory rather than a file: the CheckpointImage previews of a reconstruction,
+    # one per image per checkpoint. Name them with CheckpointImage.checkpoint_path.
+    IMAGES = 'images'
 
     def path(self, directory: Path) -> Path:
         return directory / self.value
@@ -103,8 +107,7 @@ class StandardFileLayout(StrEnum):
     def checkpoint_path(self, directory: Path, progress: int) -> Path:
         # A checkpoint: the result as it stood at one progress value, written beside the
         # final file and never modified afterwards.
-        p = Path(self.value)
-        return directory / f'{p.stem}.{progress:06d}{p.suffix}'
+        return directory / _checkpoint_file_name(self.value, progress)
 
     def rank_path(self, directory: Path, rank: int) -> Path:
         # One file per process of a multi-process launch, so ranks never share one; the
@@ -114,6 +117,34 @@ class StandardFileLayout(StrEnum):
 
         p = Path(self.value)
         return directory / f'{p.stem}.rank{rank:02d}{p.suffix}'
+
+
+class CheckpointImage(StrEnum):
+    """PNG previews of a reconstruction, written to ``StandardFileLayout.IMAGES`` at each checkpoint.
+
+    Each name is ``<subject>_<quantity>``. The images are for viewing only: the
+    checkpoint product written at the same progress holds the values, and each PNG's text
+    metadata states how its values map to gray levels.
+    """
+
+    OBJECT_PHASE = 'object_phase.png'
+    OBJECT_AMPLITUDE = 'object_amplitude.png'
+    PROBE_PHASE = 'probe_phase.png'
+    PROBE_AMPLITUDE = 'probe_amplitude.png'
+    LOSS = 'loss.png'
+    PROBE_POSITIONS = 'probe_positions.png'
+    PROBE_POSITIONS_AFFINE = 'probe_positions_affine.png'
+
+    def checkpoint_path(self, directory: Path, progress: int) -> Path:
+        """Return the image at `progress` under `directory`'s images folder, numbered as
+        :meth:`StandardFileLayout.checkpoint_path` numbers products."""
+        images_directory = StandardFileLayout.IMAGES.path(directory)
+        return images_directory / _checkpoint_file_name(self.value, progress)
+
+
+def _checkpoint_file_name(file_name: str, progress: int) -> str:
+    p = Path(file_name)
+    return f'{p.stem}.{progress:06d}{p.suffix}'
 
 
 class DiffractionFileKeys(StrEnum):

@@ -49,7 +49,7 @@ from ptychodus.api.object import Object, ObjectCenter
 from ptychodus.api.defocus import AutofocusEstimate, ParallaxEstimate
 from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
-from ptychodus.api.product import Product, ProductMetadata
+from ptychodus.api.product import LossValue, Product, ProductMetadata
 from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.reconstruct import (
@@ -66,6 +66,7 @@ from ptychodus.cli import CancellationToken, install_signal_handlers  # noqa: E4
 from ptychodus.cli import _reconstruct_common  # noqa: E402
 from ptychodus.cli._reconstruct_common import resolve_crop_region  # noqa: E402
 from ptychodus.cli._reconstruct_common import (  # noqa: E402
+    CheckpointImageWriter,
     default_reconstruction,
     estimate_focus_object_distance_m,
     estimate_incident_beam_from_assembled_data,
@@ -1537,3 +1538,135 @@ def test_an_nccl_flag_lives_on_the_ranks_default_device(monkeypatch: pytest.Monk
 
     assert not _reconstruct_common._agree_on_cancellation(CancellationToken())
     assert devices == [torch.device('cuda', 1)]
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint images
+# ---------------------------------------------------------------------------
+
+
+def _image_names(directory: Path) -> list[str]:
+    return sorted(path.name for path in (directory / 'images').glob('*.png'))
+
+
+def test_save_images_writes_the_images_of_every_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The stub returns its input product, so nothing moved and there is no loss to plot.
+    _set_rank(monkeypatch, 0, rank_variable=None)
+
+    run_reconstruction(
+        logging.getLogger('test'),
+        _resolved(_FakeReconstructor()),
+        _make_reconstruct_input(),
+        tmp_path,
+        save_images=True,
+    )
+
+    assert _image_names(tmp_path) == sorted(
+        f'{name}.{progress:06d}.png'
+        for name in ('object_amplitude', 'object_phase', 'probe_amplitude', 'probe_phase')
+        for progress in (2, 4)
+    )
+
+
+def test_images_follow_only_checkpoints_the_main_process_writes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    written: list[int] = []
+    monkeypatch.setattr(
+        CheckpointImageWriter, 'write', lambda self, output: written.append(output.progress)
+    )
+
+    # Off unless asked for.
+    _run_with_progress(monkeypatch, tmp_path, [2, 2, 4])
+    assert written == []
+
+    for name in ('main', 'secondary'):
+        (tmp_path / name).mkdir()
+
+    _set_rank(monkeypatch, 0, rank_variable=None)
+    run_reconstruction(
+        logging.getLogger('test'),
+        _resolved(_FakeReconstructor(progress_values=[2, 2, 4])),
+        _make_reconstruct_input(),
+        tmp_path / 'main',
+        save_images=True,
+    )
+    assert written == [2, 4]
+
+    _set_rank(monkeypatch, 1, rank_variable=None)
+    run_reconstruction(
+        logging.getLogger('test'),
+        _resolved(_FakeReconstructor()),
+        _make_reconstruct_input(),
+        tmp_path / 'secondary',
+        save_images=True,
+    )
+    assert written == [2, 4]
+
+
+def test_an_image_failure_does_not_stop_the_reconstruction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fail(self: CheckpointImageWriter, output: ReconstructOutput) -> None:
+        raise RuntimeError('rendering failed')
+
+    monkeypatch.setattr(CheckpointImageWriter, 'write', fail)
+    _set_rank(monkeypatch, 0, rank_variable=None)
+
+    product = run_reconstruction(
+        logging.getLogger('test'),
+        _resolved(_FakeReconstructor()),
+        _make_reconstruct_input(),
+        tmp_path,
+        save_images=True,
+    )
+
+    assert product is not None
+    assert (tmp_path / 'product.h5').is_file()
+
+
+def _grid_product(product: Product, *, scale: float) -> Product:
+    """`product` with a 5 x 5 grid of positions, 2 px apart, magnified by `scale`."""
+    offsets_px = numpy.arange(-2, 3) * 2.0
+    positions = ProbePositionSequence(
+        [
+            ProbePosition(index=iy * 5 + ix, x_m=scale * ox * PIXEL_M, y_m=scale * oy * PIXEL_M)
+            for iy, oy in enumerate(offsets_px)
+            for ix, ox in enumerate(offsets_px)
+        ]
+    )
+    losses = [LossValue(epoch=epoch, value=1.0 / epoch) for epoch in range(1, 5)]
+    return replace(product, probe_positions=positions, losses=losses)
+
+
+def test_the_writer_plots_positions_only_once_they_are_refined(tmp_path: Path) -> None:
+    initial = _grid_product(_make_reconstruct_input().product, scale=1.0)
+    writer = CheckpointImageWriter(tmp_path, initial)
+
+    # Round-off far below a hundredth of a pixel, as a pixel round trip leaves.
+    writer.write(
+        ReconstructOutput(
+            product=_grid_product(initial, scale=1.0 + 1e-9), progress=2, progress_goal=6
+        )
+    )
+    assert _image_names(tmp_path) == [
+        'loss.000002.png',
+        'object_amplitude.000002.png',
+        'object_phase.000002.png',
+        'probe_amplitude.000002.png',
+        'probe_phase.000002.png',
+    ]
+
+    for progress, scale in ((4, 1.02), (6, 1.03)):
+        writer.write(
+            ReconstructOutput(
+                product=_grid_product(initial, scale=scale), progress=progress, progress_goal=6
+            )
+        )
+
+    names = _image_names(tmp_path)
+    assert 'probe_positions.000002.png' not in names
+    assert {'probe_positions.000004.png', 'probe_positions.000006.png'} <= set(names)
+    assert {'probe_positions_affine.000004.png', 'probe_positions_affine.000006.png'} <= set(names)

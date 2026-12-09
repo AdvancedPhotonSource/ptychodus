@@ -833,6 +833,26 @@ def _layer_depths_m(layer_spacing_m: Sequence[float]) -> RealArrayType:
     return numpy.concatenate(([0.0], numpy.cumsum(numpy.asarray(layer_spacing_m, dtype=float))))
 
 
+def unwrap_finite_phase_rad(phase_rad: RealArrayType) -> RealArrayType:
+    """Unwrap a 2D phase spatially, leaving every non-finite pixel NaN.
+
+    Non-finite pixels are masked out of the unwrapping rather than passed to it:
+    :func:`skimage.restoration.unwrap_phase` does not return on a NaN, even one under a
+    mask, so masked pixels are given a finite placeholder first.
+    """
+    phase = numpy.asarray(phase_rad)
+    finite = numpy.isfinite(phase)
+
+    if finite.all():
+        return unwrap_phase(phase)
+
+    if not finite.any():
+        return numpy.full_like(phase, numpy.nan)
+
+    masked = numpy.ma.array(numpy.where(finite, phase, 0.0), mask=numpy.logical_not(finite))
+    return numpy.ma.filled(unwrap_phase(masked).astype(phase.dtype), numpy.nan)
+
+
 def _warn_if_phase_appears_wrapped(phase_rad: RealArrayType, *, jump_fraction: float) -> None:
     """Warn when a layer's phase looks wrapped, which invalidates its principal logarithm.
 
@@ -889,7 +909,7 @@ def _layer_log_transmission(
     magnitude = numpy.maximum(numpy.abs(array), amplitude_floor)
 
     if unwrap_phase_rad:
-        phase_rad = numpy.stack([unwrap_phase(numpy.angle(layer)) for layer in array])
+        phase_rad = numpy.stack([unwrap_finite_phase_rad(numpy.angle(layer)) for layer in array])
     else:
         phase_rad = numpy.angle(array)
         _warn_if_phase_appears_wrapped(phase_rad, jump_fraction=wrapped_phase_jump_fraction)
@@ -1069,7 +1089,7 @@ def scale_object_phase(
     array = obj.get_array()
 
     if unwrap_phase_rad:
-        phase_rad = numpy.stack([unwrap_phase(numpy.angle(layer)) for layer in array])
+        phase_rad = numpy.stack([unwrap_finite_phase_rad(numpy.angle(layer)) for layer in array])
     else:
         phase_rad = numpy.angle(array)
 

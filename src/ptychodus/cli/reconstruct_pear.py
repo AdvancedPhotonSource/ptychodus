@@ -15,8 +15,9 @@ Scope and limitations
   convention derived from ``data_directory``, and an argument could only override it.
 - That directory is filled in the ptychodus standard layout -- ``diffraction.h5``,
   ``reconstruct_options.yaml``, ``reconstruct.log``, ``product.NNNNNN.h5`` checkpoints, and the final
-  ``product.h5``. The per-iteration TIFF stacks and plots of the original workflow are
-  still not written.
+  ``product.h5``. In place of the original workflow's per-iteration TIFF stacks and plots,
+  each checkpoint writes PNG images of the object, probe, loss and probe positions to
+  ``images/``; ``--no-save-images`` turns them off.
 - One reconstruction only: no batch queue, no multi-scan shared-object mode, no
   affine-calibration loop.
 - No GPU selection, ``CUDA_VISIBLE_DEVICES``, thread-count, or default-device side
@@ -769,6 +770,13 @@ def main() -> ExitCode:
         help='Skip diffraction.h5. The assembled patterns can run to several GB.',
     )
     parser.add_argument(
+        '--save-images',
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help='Write PNG images of the object, probe, loss and probe positions to images/ at '
+        'each checkpoint (the default).',
+    )
+    parser.add_argument(
         '--num-sync-epochs',
         type=int,
         default=None,
@@ -1148,6 +1156,10 @@ def main() -> ExitCode:
             logger.info('Would write %s', diffraction_file)
 
         logger.info('Would write %s', StandardFileLayout.RECONSTRUCT_OPTIONS.path(output_directory))
+
+        if args.save_images:
+            logger.info('Would write %s', StandardFileLayout.IMAGES.path(output_directory))
+
         logger.info(
             'Resolved options: %d epochs, batch %d (%s), %s noise, probe %s, object %s',
             task_options.reconstructor_options.num_epochs,
@@ -1167,7 +1179,12 @@ def main() -> ExitCode:
 
     reconstruct_input = prepare_reconstruct_input(assembled_data, product)
     run_reconstruction(
-        logger, resolved, reconstruct_input, output_directory, cancellation=cancellation
+        logger,
+        resolved,
+        reconstruct_input,
+        output_directory,
+        cancellation=cancellation,
+        save_images=args.save_images,
     )
     return ExitCode.CANCELLED if cancellation.is_cancelled else ExitCode.SUCCESS
 

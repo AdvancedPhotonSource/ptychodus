@@ -6,7 +6,11 @@ import math
 import numpy
 import pytest
 
-from ptychodus.api.affine import estimate_affine_transform, transform_probe_positions
+from ptychodus.api.affine import (
+    estimate_affine_transform,
+    estimate_refinement_affine,
+    transform_probe_positions,
+)
 from ptychodus.api.affine import AffineTransform, AffineTransformComponents
 from ptychodus.api.object import Object, ObjectGeometry, compute_object_geometry
 from ptychodus.api.probe import ProbeGeometry, ProbeEnsemble
@@ -1436,3 +1440,60 @@ def test_the_determinant_is_that_of_the_linear_part(transform: AffineTransform) 
     assert transform.determinant == pytest.approx(
         float(numpy.linalg.det(transform.get_linear_matrix())), abs=1e-15
     )
+
+
+# ---------------------------------------------------------------------------
+# estimate_refinement_affine: the guarded single-scan fit
+# ---------------------------------------------------------------------------
+
+
+def test_refinement_affine_recovers_the_refinement() -> None:
+    measured = _grid_positions(10, 1.0e-6, (0.0, 0.0))
+    refined = _apply(measured, AffineTransform.from_components(_CALIBRATION_COMPONENTS))
+
+    result = estimate_refinement_affine(
+        measured, refined, min_refinement_m=1.0e-12, rng=numpy.random.default_rng(0)
+    )
+
+    assert result is not None
+    numpy.testing.assert_allclose(
+        _components(result.components), _components(_CALIBRATION_COMPONENTS), atol=1e-12
+    )
+
+
+def test_refinement_affine_pairs_by_index_not_array_order() -> None:
+    # The same positions stored in reverse order were not refined; pairing by array order
+    # would see every point displaced and fit a transform that was never applied.
+    measured = _grid_positions(10, 1.0e-6, (0.0, 0.0))
+    reversed_positions = ProbePositionSequence(list(measured)[::-1])
+
+    assert (
+        estimate_refinement_affine(measured, reversed_positions, min_refinement_m=1.0e-12) is None
+    )
+
+
+def test_refinement_affine_ignores_displacements_up_to_the_threshold() -> None:
+    # A library that converts positions to float32 pixels and back leaves displacements like
+    # these without any refinement having happened.
+    measured = _grid_positions(10, 1.0e-6, (0.0, 0.0))
+    rounded = _apply(measured, AffineTransform.create_identity(), noise_m=1.0e-13)
+
+    assert estimate_refinement_affine(measured, rounded, min_refinement_m=1.0e-10) is None
+
+
+def test_refinement_affine_returns_none_when_the_fit_refuses() -> None:
+    measured = ProbePositionSequence(
+        [ProbePosition(index=i, x_m=i * 1.0e-6, y_m=0.0) for i in range(20)]
+    )
+    refined = _apply(measured, AffineTransform.from_components(_CALIBRATION_COMPONENTS))
+
+    assert estimate_refinement_affine(measured, refined, min_refinement_m=1.0e-12) is None
+
+
+def test_refinement_affine_returns_none_for_non_finite_positions() -> None:
+    measured = _grid_positions(10, 1.0e-6, (0.0, 0.0))
+    diverged = ProbePositionSequence(
+        [replace(point, x_m=math.nan) if point.index == 3 else point for point in measured]
+    )
+
+    assert estimate_refinement_affine(measured, diverged, min_refinement_m=1.0e-12) is None

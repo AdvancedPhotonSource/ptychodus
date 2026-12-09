@@ -70,7 +70,7 @@ The remaining arguments fall into four groups.
 `--defocus-estimate`
 : `autofocus` (the default) refines a resolved parallax defocus by autofocus, which keeps the parallax value near focus (see [Measuring the Defocus](initial_guesses.md#measuring-the-defocus)); `parallax` applies the parallax estimate alone.
 
-Five more control the run itself: `--options` chooses the reconstruction algorithm and its options, `--num-sync-epochs` overrides how often the run checkpoints and reports progress, `--dry-run` reports the resolved configuration without reconstructing, `--prepare-only` writes a prepared directory and stops (see [Preparing and reconstructing separately](#preparing-and-reconstructing-separately)), and `--log-level` takes a Python logging level as an integer (`10` for DEBUG, `20` for INFO).
+Six more control the run itself: `--options` chooses the reconstruction algorithm and its options, `--num-sync-epochs` overrides how often the run checkpoints and reports progress, `--save-images` writes PNG images at each checkpoint (see [Checkpoint images](#checkpoint-images)), `--dry-run` reports the resolved configuration without reconstructing, `--prepare-only` writes a prepared directory and stops (see [Preparing and reconstructing separately](#preparing-and-reconstructing-separately)), and `--log-level` takes a Python logging level as an integer (`10` for DEBUG, `20` for INFO).
 
 ```{note}
 A profile can add or remove arguments. `ptychodus-reconstruct-foldslice` has no cropping, bad-pixel, background or flat-field options, because it reads patterns that are already prepared. `ptychodus-reconstruct-polar` adds statistical pattern filters. Run any command with `--help` for the list it actually accepts.
@@ -87,6 +87,7 @@ fly054/
   product.000100.h5      # a checkpoint every num_sync_epochs epochs
   reconstruct_options.yaml  # the options the run was given
   reconstruct.log        # every log record the run wrote
+  images/                # with --save-images, PNG images at each checkpoint
 ```
 
 `product.h5` is the reconstructed product: it carries the object, the probe, the refined probe positions, and the metadata the reconstruction used. It opens in the GUI and reads back through the Python API. `ptychodus-enhance-xrf` takes it with a fluorescence dataset from the same scan, as {doc}`fluorescence` describes.
@@ -96,6 +97,24 @@ fly054/
 `diffraction.h5` is written before the reconstruction starts, so an interrupted run still leaves the one file that cannot be rebuilt without the raw files. It can run to several gigabytes; `--no-save-diffraction` skips it.
 
 `ptychodus-reconstruct-batch-lamni` writes one such directory per scan, and adds `batch_settings.yaml` and `affine_fit.yaml` to each. The fit's `scale`, `asymmetry`, `rotation_deg` and `shear_deg` follow pty-chi's convention for the same transform, in `(x, y)`: a positive rotation turns x towards y, a positive asymmetry magnifies y relative to x, and a positive shear moves x in proportion to y. `linear_transform` holds the matrix itself.
+
+### Checkpoint images
+
+With `--save-images`, each checkpoint is followed by PNG images of it in `images/`, numbered by progress like the products: `images/object_phase.000100.png` shows `product.000100.h5`. They are for a quick look at a run in progress; the checkpoint product holds the values. `ptychodus-reconstruct-pear` and `ptychodus-reconstruct-batch-lamni` write them by default (`--no-save-images`, or `misc.save_images: false` in batch settings, turns them off); every other driver writes them only when asked.
+
+| Image | Shows | Colormap | Color range |
+|---|---|---|---|
+| `object_phase` | unwrapped phase of the object, in radians | `gray` | 1st to 99th percentile, clipped |
+| `object_amplitude` | amplitude of the object | `gray` | 1st to 99th percentile, clipped |
+| `probe_phase` | wrapped phase of the probe, in radians | `cyclic_grey_15_85_c0_s25` | −π to π |
+| `probe_amplitude` | amplitude of the probe | `gray` | 0 to the maximum |
+| `loss` | loss against epoch, on a log scale | | |
+| `probe_positions` | initial and refined probe positions | | |
+| `probe_positions_affine` | scale, asymmetry, rotation and shear of the position refinement, across checkpoints | | |
+
+The object images show the object's phase offset and linear phase ramp removed, estimated over the region the scan illuminated, and are cropped to the bounding box of the probe positions. A multislice object is shown as the product of its layers. The probe images show the probe that stands for the whole scan, its incoherent modes side by side on one scale; its phase is left wrapped, since outside the probe it is noise, and the cyclic colormap shows phase 0 brightest and ±π darkest, so a wrap is a dark band with no edge. Object and probe images have one PNG pixel per array pixel and no colorbar, so each records its mapping as PNG text — `Colormap`, `ColorRange`, `PixelSize`, `Progress` and `NonFinitePixels` — which ImageJ, exiftool and PIL display.
+
+A NaN or infinite value, as a diverging reconstruction produces, becomes a fully transparent pixel and is left out of every color range, and the log warns once per checkpoint with the count. The two probe position plots appear only once some position has moved by more than a hundredth of an object pixel, which tells position correction from round-off.
 
 A driver run with `--prepare-only` writes a smaller directory, which holds the initial guesses rather than what a reconstruction produced:
 
@@ -253,7 +272,7 @@ $ ptychodus-reconstruct -i ./fly054-prepared -o ./fly054
 
 The split lets the preparation run where the raw data are, on a beamline workstation, and the reconstruction run where the GPUs are. It also lets one scan be reconstructed several times with different options without assembling the raw data again, which for a large scan is most of the wall-clock time. Every argument that shapes the data or the initial guesses — cropping, filtering, geometry, `--seed`, the probe options, `--options` and `--num-sync-epochs` — takes effect at preparation, and the options are carried into the prepared directory.
 
-`ptychodus-reconstruct` reads no raw beamline files and knows nothing about any instrument. It takes its options from the prepared directory's `reconstruct_options.yaml` unless `--options` names another document, and falls back to stock pty-chi LSQML, or BH for an angular-spectrum (near-field) product, when there is neither. The document names the library, so the same prepared directory reconstructs with any installed library — `--print-options cdtools` writes cdtools' defaults, for one — and a trainable reconstructor loads the `model` file the directory holds. The input directory is never modified, and the output must be a different directory, since the final `product.h5` would otherwise overwrite the initial one. `--dry-run` loads and pairs the inputs and reports what would run.
+`ptychodus-reconstruct` reads no raw beamline files and knows nothing about any instrument. It takes its options from the prepared directory's `reconstruct_options.yaml` unless `--options` names another document, and falls back to stock pty-chi LSQML, or BH for an angular-spectrum (near-field) product, when there is neither. The document names the library, so the same prepared directory reconstructs with any installed library — `--print-options cdtools` writes cdtools' defaults, for one — and a trainable reconstructor loads the `model` file the directory holds. The input directory is never modified, and the output must be a different directory, since the final `product.h5` would otherwise overwrite the initial one. `--dry-run` loads and pairs the inputs and reports what would run, and `--save-images` writes the [checkpoint images](#checkpoint-images) into the output directory; a run into the storage root with `--product` does not take it.
 
 `ptychodus-reconstruct-subprocess` reconstructs the same input for a launching process. It reports progress as newline-delimited JSON — one object per line: `started`, naming the `library` and `algorithm`; `epoch`, for each product it yields with its `num_epochs` goal; `checkpoint`; `finished` — which makes it usable as a child process of a launcher that wants to follow a reconstruction. Use `--event-file` to send that stream to a file and leave standard output alone.
 
@@ -265,7 +284,7 @@ The split lets the preparation run where the raw data are, on a beamline worksta
 $ ptychodus-reconstruct-pear --params ./scan0054_params.json --dry-run
 ```
 
-The output directory is derived from the parameter file, following the same convention PEAR uses, so results land where that workflow expects them.
+The output directory is derived from the parameter file, following the same convention PEAR uses, so results land where that workflow expects them. In place of PEAR's per-iteration TIFF stacks and plots it writes the [checkpoint images](#checkpoint-images), unless `--no-save-images` is given.
 
 ## Training a reconstructor
 

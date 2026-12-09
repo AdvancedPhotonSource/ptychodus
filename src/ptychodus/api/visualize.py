@@ -9,7 +9,6 @@ import logging
 
 from matplotlib.colors import Colormap, hsv_to_rgb
 from scipy.stats import gaussian_kde
-from skimage.restoration import unwrap_phase
 import colorcet
 import matplotlib
 import numpy
@@ -17,6 +16,7 @@ import numpy
 from .typing import ComplexArrayType, NumberArrayType, RealArrayType
 from .geometry import Box2D, Interval, Line2D, PixelGeometry
 from .constants import PI, TWO_PI
+from .object import unwrap_finite_phase_rad
 
 logger = logging.getLogger(__name__)
 
@@ -337,7 +337,7 @@ class ComplexComponent(Enum):
                 return numpy.angle(array).astype(dtype)
             case ComplexComponent.UNWRAPPED_PHASE_RAD:
                 phase_rad = numpy.angle(array).astype(dtype)
-                return unwrap_phase(phase_rad)
+                return unwrap_finite_phase_rad(phase_rad)
 
 
 class ScalarTransformation(Enum):

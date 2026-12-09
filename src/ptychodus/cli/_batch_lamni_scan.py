@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy
 import yaml
 
-from ptychodus.api.affine import AffineFitResult, estimate_affine_transform
+from ptychodus.api.affine import AffineFitResult, estimate_refinement_affine
 from ptychodus.api.accumulate import AssemblyMomentAccumulator
 from ptychodus.api.assemble import AssembledDiffractionData, assemble_dataset
 from ptychodus.api.constants import energy_eV_to_wavelength_m
@@ -120,7 +120,9 @@ def _estimate_and_write_affine_fit(
     measured: ProbePositionSequence,
     reconstructed: ProbePositionSequence,
     *,
+    object_pixel_size_m: float,
     seed: int,
+    min_refinement_px: float = 0.01,
 ) -> None:
     """Fit this scan's own affine transform, if its positions were refined at all.
 
@@ -130,29 +132,17 @@ def _estimate_and_write_affine_fit(
     scanner calibration on their own.
 
     A failure here must not cost a finished reconstruction, so every way the fit can
-    refuse -- too few matched points, collinear geometry, no consensus model -- is logged
-    and dropped. ``product.h5`` is already on disk by this point.
+    refuse is dropped, and ``product.h5`` is already on disk by this point. Displacements
+    up to `min_refinement_px` object pixels count as no refinement.
     """
-    displacement_m = numpy.hypot(
-        numpy.asarray(reconstructed.get_coordinates_x_m())
-        - numpy.asarray(measured.get_coordinates_x_m()),
-        numpy.asarray(reconstructed.get_coordinates_y_m())
-        - numpy.asarray(measured.get_coordinates_y_m()),
+    fit = estimate_refinement_affine(
+        measured,
+        reconstructed,
+        min_refinement_m=min_refinement_px * object_pixel_size_m,
+        rng=numpy.random.default_rng(seed),
     )
 
-    if not numpy.any(displacement_m > 0.0):
-        # Position correction was off, so the refined positions are the measured ones and
-        # the fit could only return the identity. Writing that would assert a calibration
-        # this scan never measured.
-        logger.debug('Positions were not refined; skipping the affine fit.')
-        return
-
-    try:
-        fit = estimate_affine_transform(
-            [(measured, reconstructed)], rng=numpy.random.default_rng(seed)
-        )
-    except (ValueError, RuntimeError) as exc:
-        logger.warning('No affine fit for this scan: %s', exc)
+    if fit is None:
         return
 
     affine_file = output_directory / 'affine_fit.yaml'
@@ -535,7 +525,12 @@ def reconstruct_one_scan(
     settings_file.write_text(settings_text)
 
     final_product = run_reconstruction(
-        logger, resolved, reconstruct_input, output_directory, cancellation=cancellation
+        logger,
+        resolved,
+        reconstruct_input,
+        output_directory,
+        cancellation=cancellation,
+        save_images=settings.misc.save_images,
     )
 
     if final_product is None:
@@ -547,6 +542,10 @@ def reconstruct_one_scan(
         # index-match the refined positions coming back out.
         reconstruct_input.product.probe_positions,
         final_product.probe_positions,
+        object_pixel_size_m=min(
+            final_product.object_.get_pixel_geometry().width_m,
+            final_product.object_.get_pixel_geometry().height_m,
+        ),
         seed=settings.misc.seed,
     )
     return True

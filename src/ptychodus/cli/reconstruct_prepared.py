@@ -118,8 +118,9 @@ def _build_parser() -> argparse.ArgumentParser:
         type=DirectoryType(must_exist=False),
         help=(
             'Destination directory for -i, written in the ptychodus standard layout: '
-            'reconstruct_options.yaml, reconstruct.log, product.NNNNNN.h5 checkpoints, and '
-            'the final product.h5. Must differ from INPUT_DIR. Not taken with --product, '
+            'reconstruct_options.yaml, reconstruct.log, product.NNNNNN.h5 checkpoints, '
+            'the final product.h5, and with --save-images an images/ folder. Must differ from '
+            'INPUT_DIR. Not taken with --product, '
             'whose result is a new product resource in the storage root.'
         ),
     )
@@ -142,6 +143,13 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar='MMAP_FILE',
         type=Path,
         help='Stage diffraction patterns into this memmap instead of loading into RAM.',
+    )
+    parser.add_argument(
+        '--save-images',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help='Write PNG images of the object, probe, loss and probe positions to images/ at '
+        'each checkpoint. Not taken with --product, whose resource manifest names its files.',
     )
     parser.add_argument(
         '--dry-run',
@@ -258,6 +266,11 @@ def main() -> ExitCode:
         if output_directory is not None:
             parser.error('--product writes into a new product resource; drop -o.')
 
+        if args.save_images:
+            parser.error(
+                '--product writes a resource whose manifest names its files; drop --save-images.'
+            )
+
         if environment_world_size() > 1:
             parser.error(
                 '--product cannot run under a multi-process launch: its ranks could not agree '
@@ -356,6 +369,9 @@ def main() -> ExitCode:
             logger.info(
                 'Would write %s', StandardFileLayout.RECONSTRUCT_OPTIONS.path(output_directory)
             )
+
+            if args.save_images:
+                logger.info('Would write %s', StandardFileLayout.IMAGES.path(output_directory))
         else:
             logger.info(
                 'Would create a product resource in %s derived from diffraction %s and product %s.',
@@ -376,7 +392,12 @@ def main() -> ExitCode:
     load_trained_model(logger, resolved.reconstructor, input_directory)
     output_directory.mkdir(parents=True, exist_ok=True)
     run_reconstruction(
-        logger, resolved, reconstruct_input, output_directory, cancellation=cancellation
+        logger,
+        resolved,
+        reconstruct_input,
+        output_directory,
+        cancellation=cancellation,
+        save_images=args.save_images,
     )
     return ExitCode.CANCELLED if cancellation.is_cancelled else ExitCode.SUCCESS
 

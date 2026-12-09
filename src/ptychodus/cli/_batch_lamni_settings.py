@@ -202,6 +202,7 @@ class Misc(_Section):
     seed: int = 0
     num_sync_epochs: int = Field(default=100, ge=1)
     save_diffraction: bool = True
+    save_images: bool = True
     save_input_product: bool = False
     continue_on_error: bool = False
     log_level: int = logging.INFO

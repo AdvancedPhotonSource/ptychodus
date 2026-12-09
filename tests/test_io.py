@@ -14,6 +14,7 @@ import pytest
 from ptychodus.api.diffraction import Polarization
 from ptychodus.api.geometry import PixelGeometry
 from ptychodus.api.io import (
+    CheckpointImage,
     ProductFileKeys,
     StandardFileLayout,
     load_diffraction_data,
@@ -177,6 +178,14 @@ class TestStandardFileLayout:
         )
         assert StandardFileLayout.FLUORESCENCE.checkpoint_path(Path('/x'), 42) == Path(
             '/x/fluorescence.000042.h5'
+        )
+
+    def test_checkpoint_images_are_numbered_like_products_in_the_images_folder(self) -> None:
+        assert CheckpointImage.OBJECT_PHASE.checkpoint_path(Path('/x'), 200) == Path(
+            '/x/images/object_phase.000200.png'
+        )
+        assert CheckpointImage.PROBE_POSITIONS_AFFINE.checkpoint_path(Path('/x'), 7) == Path(
+            '/x/images/probe_positions_affine.000007.png'
         )
 
 
