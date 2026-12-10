@@ -29,13 +29,12 @@ from ptychodus.api.geometry import PixelGeometry
 from ptychodus.api.io import StandardFileLayout, save_product
 from ptychodus.api.propagate import ExitWavePropagation, compute_magnification
 from ptychodus.api.object import (
-    LayerFillMode,
     Object,
     ObjectGeometry,
     compute_object_geometry,
     compute_uniform_layer_spacing_m,
+    resample_object_layers,
     resample_object_to_pixel_size,
-    resize_object_layers,
 )
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.preprocess.diffraction import DiffractionPrepPipeline, FilterValuesStep
@@ -43,7 +42,7 @@ from ptychodus.api.probe import ProbeGeometry, ProbeEnsemble, resample_probe_ens
 from ptychodus.api.probe_positions import ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
 from ptychodus.api.reconstruct import prepare_reconstruct_input
-from ptychodus.api.simulate.object import generate_uniform_object
+from ptychodus.api.simulate.object import generate_layers, generate_uniform_object
 from ptychodus.api.simulate.probe import (
     generate_coherent_probe_modes,
     generate_fresnel_zone_plate_probe,
@@ -234,26 +233,22 @@ def _build_initial_object(
     object_geometry: ObjectGeometry,
     mean_amplitude_transmission: float,
 ) -> Object:
-    """The starting object: uniformly absorbing, or one file shared by every scan."""
+    """The starting object: uniformly absorbing, or one file shared by every scan.
+
+    Either is resliced onto the requested layers with the layer product preserved, so the
+    whole stack transmits what the patterns imply, or what the warm start was
+    reconstructed with, however many layers it is split into.
+    """
     initial = settings.initial_object
-    num_slices = initial.num_slices
-    thickness_m = initial.object_thickness_m or 0.0
-    layer_spacing_m = compute_uniform_layer_spacing_m(thickness_m, num_slices)
+    layer_spacing_m = compute_uniform_layer_spacing_m(
+        initial.total_thickness_m or 0.0, initial.num_layers
+    )
 
     if initial.object_source == 'simulated':
         # Uniform and zero phase: a guess that asserts no structure, but carries the
         # mean transmission the patterns imply so the exit wave predicts their detector sums.
-        object_ = generate_uniform_object(object_geometry, amplitude=mean_amplitude_transmission)
-
-        if num_slices > 1:
-            object_ = resize_object_layers(
-                object_,
-                num_slices,
-                fill_mode=LayerFillMode.EDGE,
-                layer_spacing_m=layer_spacing_m,
-            )
-
-        return object_
+        uniform = generate_uniform_object(object_geometry, amplitude=mean_amplitude_transmission)
+        return generate_layers(uniform, layer_spacing_m)
 
     file_path = initial.object_from_file.file_path
     assert file_path is not None  # the settings model requires it for "file"
@@ -261,8 +256,9 @@ def _build_initial_object(
     reader = registry.object_file_readers.get_strategy_by_name(initial.object_from_file.file_type)
     source = reader.read(file_path)
 
-    # A file recording its own sampling and center keeps them, so the pixel size can be
-    # reconciled below; one recording neither is taken to be sampled the way this scan is.
+    # A file recording its own sampling, center and depths keeps them, so each can be
+    # reconciled below; one recording none is taken to be sampled the way this scan is,
+    # its layers spread over the depth this run asked for.
     try:
         source_pixel_geometry = source.get_pixel_geometry()
     except ValueError:
@@ -273,24 +269,24 @@ def _build_initial_object(
     except ValueError:
         source_center = object_geometry.get_center()
 
+    source_layer_spacing_m = (
+        list(source.layer_spacing_m)
+        if source.get_total_thickness_m() > 0.0
+        else compute_uniform_layer_spacing_m(initial.total_thickness_m or 0.0, source.num_layers)
+    )
+
     object_ = Object(
         array=source.get_array(),
         pixel_geometry=source_pixel_geometry,
         center=source_center,
-        # The file's own layer count, spread over the depth this run asked for.
-        layer_spacing_m=compute_uniform_layer_spacing_m(thickness_m, source.num_layers),
+        layer_spacing_m=source_layer_spacing_m,
     )
     object_ = resample_object_to_pixel_size(object_, object_geometry.get_pixel_geometry())
 
-    # VACUUM, not EDGE: it is the only fill leaving the layer product unchanged, so a
-    # warm start keeps the total transmission it was reconstructed with when that is
-    # spread across more slices than it arrived with.
-    return resize_object_layers(
-        object_,
-        num_slices,
-        fill_mode=LayerFillMode.VACUUM,
-        layer_spacing_m=layer_spacing_m,
-    )
+    # Unwrapped, since a reconstructed phase may wrap and dividing a wrapped phase among
+    # new layers would hand each a fraction of every 2 pi jump. A file already on the
+    # requested grid is returned as it is.
+    return resample_object_layers(object_, layer_spacing_m, unwrap_phase_rad=True)
 
 
 def reconstruct_one_scan(

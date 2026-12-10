@@ -14,11 +14,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import StrEnum
-from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 import getpass
 
 from pydantic import BaseModel, ConfigDict
+
+from ptychodus import __version__
 
 __all__ = [
     'RunRecord',
@@ -80,13 +81,6 @@ class RunRecord(BaseModel):
         return RunRecord.model_validate(fields)
 
 
-def _ptychodus_version() -> str:
-    try:
-        return version('ptychodus')
-    except PackageNotFoundError:
-        return 'unknown'
-
-
 def create_run_record(
     state: RunState,
     *,
@@ -103,7 +97,7 @@ def create_run_record(
         progress=progress,
         progress_goal=progress_goal,
         command=command,
-        ptychodus_version=_ptychodus_version(),
+        ptychodus_version=__version__,
         user=getpass.getuser(),
         options=options,
         updated_at=datetime.now(timezone.utc),

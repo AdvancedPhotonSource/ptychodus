@@ -126,21 +126,38 @@ class InitialObject(_Section):
     object_source: Literal['simulated', 'file'] = 'simulated'
     object_from_file: ObjectFromFile = Field(default_factory=ObjectFromFile)
     object_padding_px: int = Field(default=512, ge=0)
-    num_slices: int = Field(default=1, ge=1)
-    object_thickness_m: float | None = None
+    num_layers: int = Field(default=1, ge=1)
+    total_thickness_m: float | None = None
+
+    @model_validator(mode='before')
+    @classmethod
+    def _refuse_retired_keys(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            for retired, replacement in (
+                ('num_slices', 'num_layers'),
+                ('object_thickness_m', 'total_thickness_m'),
+            ):
+                if retired in data:
+                    raise ValueError(f'initial_object.{retired} is now {replacement}.')
+
+        return data
 
     @model_validator(mode='after')
     def _check_source_and_thickness(self) -> InitialObject:
         if self.object_source == 'file' and self.object_from_file.file_path is None:
             raise ValueError('initial_object.object_from_file.file_path is required for "file".')
 
-        if self.num_slices > 1 and not (self.object_thickness_m or 0.0) > 0.0:
+        if self.num_layers > 1 and not (self.total_thickness_m or 0.0) > 0.0:
             # Zero thickness yields the right number of zero-width gaps, so the object is
-            # legal and every slice sits at the same depth: multislice in name, with no
-            # propagation between slices. Nothing downstream can detect that, so refuse.
+            # legal and every layer sits at the same depth: multislice in name, with no
+            # propagation between layers. Nothing downstream can detect that, so refuse.
             raise ValueError(
-                'initial_object.object_thickness_m must be positive when num_slices > 1.'
+                'initial_object.total_thickness_m must be positive when num_layers > 1.'
             )
+
+        if self.num_layers == 1 and self.total_thickness_m is not None:
+            # One layer has no depth to span, so a thickness would be silently ignored.
+            raise ValueError('initial_object.total_thickness_m needs num_layers > 1.')
 
         return self
 

@@ -1670,3 +1670,32 @@ def test_the_writer_plots_positions_only_once_they_are_refined(tmp_path: Path) -
     assert 'probe_positions.000002.png' not in names
     assert {'probe_positions.000004.png', 'probe_positions.000006.png'} <= set(names)
     assert {'probe_positions_affine.000004.png', 'probe_positions_affine.000006.png'} <= set(names)
+
+
+def test_the_writer_adds_layer_images_for_a_multislice_product(tmp_path: Path) -> None:
+    single = _grid_product(_make_reconstruct_input().product, scale=1.0)
+    rng = numpy.random.default_rng(5)
+    layers = numpy.exp(1j * rng.uniform(-0.2, 0.2, (3, OBJ_HEIGHT_PX, OBJ_WIDTH_PX)))
+    multislice = replace(
+        single,
+        object_=Object(
+            array=layers.astype(numpy.complex64),
+            pixel_geometry=single.object_.get_pixel_geometry(),
+            center=single.object_.get_center(),
+            layer_spacing_m=[1.0e-6, 1.0e-6],
+        ),
+    )
+
+    CheckpointImageWriter(tmp_path / 'single', single).write(
+        ReconstructOutput(product=single, progress=2, progress_goal=2)
+    )
+    CheckpointImageWriter(tmp_path / 'multi', multislice).write(
+        ReconstructOutput(product=multislice, progress=2, progress_goal=2)
+    )
+
+    assert not [name for name in _image_names(tmp_path / 'single') if 'layer' in name]
+    assert [name for name in _image_names(tmp_path / 'multi') if 'layer' in name] == sorted(
+        f'object_layer{number:02d}_{quantity}.000002.png'
+        for number in range(3)
+        for quantity in ('amplitude', 'phase')
+    )

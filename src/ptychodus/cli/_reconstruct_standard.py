@@ -86,6 +86,7 @@ from ptychodus.cli import (
     DirectoryType,
     add_detector_map_arguments,
     add_log_level_argument,
+    add_version_argument,
     configure_logging,
     crop_extent_px,
     open_action_log,
@@ -458,6 +459,7 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         ),
     )
     add_log_level_argument(parser)
+    add_version_argument(parser)
     return parser
 
 

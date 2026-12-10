@@ -20,6 +20,8 @@ import sys
 import threading
 from pathlib import Path
 
+from ptychodus import __version__
+
 if TYPE_CHECKING:
     from ptychodus.api.assemble import DetectorCorrections
     from ptychodus.api.diffraction import DiffractionDataset
@@ -33,6 +35,7 @@ __all__ = [
     'DirectoryType',
     'add_detector_map_arguments',
     'add_log_level_argument',
+    'add_version_argument',
     'configure_logging',
     'crop_extent_px',
     'install_signal_handlers',
@@ -96,6 +99,16 @@ def add_log_level_argument(parser: argparse.ArgumentParser) -> None:
         default=logging.INFO,
         type=int,
         help='Python logging level.',
+    )
+
+
+def add_version_argument(parser: argparse.ArgumentParser) -> None:
+    """Add ``-v/--version``, printing the command's own name and the ptychodus version."""
+    parser.add_argument(
+        '-v',
+        '--version',
+        action='version',
+        version=f'%(prog)s {__version__}',
     )
 
 

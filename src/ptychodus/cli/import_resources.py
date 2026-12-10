@@ -32,7 +32,6 @@ from functools import partial
 from pathlib import Path
 from uuid import UUID
 
-import ptychodus
 from ptychodus.api.diffraction import Polarization
 from ptychodus.api.exit_codes import ExitCode
 from ptychodus.api.fluorescence import FluorescenceFileReader
@@ -53,6 +52,7 @@ from ptychodus.api.storage import (
 from ptychodus.cli import (
     DirectoryType,
     add_log_level_argument,
+    add_version_argument,
     configure_logging,
     report_resource,
 )
@@ -80,7 +80,7 @@ def _build_parser(registry: PluginRegistry) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description='Import prepared data into a storage root as resources carrying no run.',
     )
-    parser.add_argument('-v', '--version', action='version', version=ptychodus.VERSION_STRING)
+    add_version_argument(parser)
     subparsers = parser.add_subparsers(dest='kind', metavar='KIND', required=True)
 
     prepared = subparsers.add_parser(

@@ -121,6 +121,7 @@ from ptychodus.api.simulate.probe import (
 )
 from ptychodus.cli import (
     add_log_level_argument,
+    add_version_argument,
     configure_logging,
     install_signal_handlers,
     open_action_log,
@@ -788,6 +789,7 @@ def main() -> ExitCode:
         help='Build everything and report the resolved configuration without reconstructing.',
     )
     add_log_level_argument(parser)
+    add_version_argument(parser)
     args = parser.parse_args()
     configure_logging(args)
 

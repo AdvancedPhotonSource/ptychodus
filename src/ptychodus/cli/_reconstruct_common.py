@@ -30,7 +30,7 @@ import argparse
 import logging
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, Final, Literal, TypeVar
 
@@ -54,11 +54,14 @@ from ptychodus.api.assemble import (
 from ptychodus.api.checkpoint_images import (
     CheckpointImageRecord,
     crop_object_for_display,
+    crop_object_layers_for_display,
     save_affine_history_plot,
     save_loss_plot,
     save_object_images,
+    save_object_layer_images,
     save_probe_images,
     save_probe_positions_plot,
+    standardize_layers_for_display,
     standardize_product_for_display,
 )
 from ptychodus.api.diffraction import (
@@ -1164,6 +1167,20 @@ class CheckpointImageWriter:
             standardized.object_.get_pixel_geometry(),
         )
         records += save_probe_images(self._output_directory, progress, standardized.probes)
+
+        if output.product.object_.num_layers > 1:
+            # Each layer is standardized on its own, since the layer product's correction
+            # lands on the first layer alone.
+            layered = replace(
+                output.product, object_=standardize_layers_for_display(output.product)
+            )
+            records += save_object_layer_images(
+                self._output_directory,
+                progress,
+                crop_object_layers_for_display(layered),
+                layered.object_.get_pixel_geometry(),
+            )
+
         save_loss_plot(self._output_directory, progress, standardized.losses)
         self._write_probe_position_plots(progress, output.product)
         _warn_if_nonfinite(progress, records)
@@ -1202,7 +1219,7 @@ class CheckpointImageWriter:
 
 def _warn_if_nonfinite(progress: int, records: Sequence[CheckpointImageRecord]) -> None:
     flagged = [
-        f'{record.image.name.lower()} {record.num_nonfinite_pixels}/{record.num_pixels}'
+        f'{record.label} {record.num_nonfinite_pixels}/{record.num_pixels}'
         + ('' if record.is_written else ' (not written)')
         for record in records
         if record.num_nonfinite_pixels > 0

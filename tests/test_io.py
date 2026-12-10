@@ -188,6 +188,18 @@ class TestStandardFileLayout:
             '/x/images/probe_positions_affine.000007.png'
         )
 
+    def test_per_layer_images_are_numbered_by_layer(self) -> None:
+        assert CheckpointImage.OBJECT_LAYER_PHASE.checkpoint_path(
+            Path('/x'), 100, layer_number=2
+        ) == Path('/x/images/object_layer02_phase.000100.png')
+
+    def test_a_layer_number_belongs_to_per_layer_images_only(self) -> None:
+        with pytest.raises(ValueError):
+            CheckpointImage.OBJECT_LAYER_AMPLITUDE.checkpoint_path(Path('/x'), 100)
+
+        with pytest.raises(ValueError):
+            CheckpointImage.OBJECT_PHASE.checkpoint_path(Path('/x'), 100, layer_number=0)
+
 
 # ---------------------------------------------------------------------------
 # Diffraction data round-trip

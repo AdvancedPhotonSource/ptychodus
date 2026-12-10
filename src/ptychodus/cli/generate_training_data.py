@@ -39,7 +39,6 @@ import sys
 import numpy
 from pydantic import BaseModel
 
-import ptychodus
 from ptychodus.api.assemble import AssembledDiffractionData
 from ptychodus.api.accumulate import DiffractionMoments
 from ptychodus.api.exit_codes import ExitCode
@@ -64,7 +63,13 @@ from ptychodus.api.storage import (
     StorageLayout,
     resolve_storage_inputs,
 )
-from ptychodus.cli import DirectoryType, add_log_level_argument, configure_logging, positive_int
+from ptychodus.cli import (
+    DirectoryType,
+    add_log_level_argument,
+    add_version_argument,
+    configure_logging,
+    positive_int,
+)
 from ptychodus.api.options import OptionsError, apply_options_document, read_options_document
 from ptychodus.cli._options import format_options_document
 
@@ -362,12 +367,7 @@ def _build_parser(registry: PluginRegistry) -> argparse.ArgumentParser:
         help='Print the default options of a synthetic generator as YAML and exit.',
     )
     add_log_level_argument(parser)
-    parser.add_argument(
-        '-v',
-        '--version',
-        action='version',
-        version=ptychodus.VERSION_STRING,
-    )
+    add_version_argument(parser)
     return parser
 
 

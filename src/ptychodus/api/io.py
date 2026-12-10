@@ -129,17 +129,44 @@ class CheckpointImage(StrEnum):
 
     OBJECT_PHASE = 'object_phase.png'
     OBJECT_AMPLITUDE = 'object_amplitude.png'
+    # One image per layer of a multislice object, numbered from the entrance layer.
+    OBJECT_LAYER_PHASE = 'object_layer_phase.png'
+    OBJECT_LAYER_AMPLITUDE = 'object_layer_amplitude.png'
     PROBE_PHASE = 'probe_phase.png'
     PROBE_AMPLITUDE = 'probe_amplitude.png'
     LOSS = 'loss.png'
     PROBE_POSITIONS = 'probe_positions.png'
     PROBE_POSITIONS_AFFINE = 'probe_positions_affine.png'
 
-    def checkpoint_path(self, directory: Path, progress: int) -> Path:
+    @property
+    def is_per_layer(self) -> bool:
+        return self in (CheckpointImage.OBJECT_LAYER_PHASE, CheckpointImage.OBJECT_LAYER_AMPLITUDE)
+
+    def checkpoint_path(
+        self, directory: Path, progress: int, *, layer_number: int | None = None
+    ) -> Path:
         """Return the image at `progress` under `directory`'s images folder, numbered as
-        :meth:`StandardFileLayout.checkpoint_path` numbers products."""
+        :meth:`StandardFileLayout.checkpoint_path` numbers products.
+
+        A per-layer image takes the `layer_number` it shows, written after ``layer``:
+        ``object_layer00_phase.000100.png``.
+
+        Raises:
+            ValueError: If `layer_number` is missing for a per-layer image, or given for
+                any other.
+        """
+        file_name = self.value
+
+        if self.is_per_layer:
+            if layer_number is None:
+                raise ValueError(f'{self.name} needs a layer number.')
+
+            file_name = file_name.replace('_layer_', f'_layer{layer_number:02d}_', 1)
+        elif layer_number is not None:
+            raise ValueError(f'{self.name} shows no single layer.')
+
         images_directory = StandardFileLayout.IMAGES.path(directory)
-        return images_directory / _checkpoint_file_name(self.value, progress)
+        return images_directory / _checkpoint_file_name(file_name, progress)
 
 
 def _checkpoint_file_name(file_name: str, progress: int) -> str:

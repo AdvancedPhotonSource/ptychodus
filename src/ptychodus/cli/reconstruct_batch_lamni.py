@@ -106,7 +106,7 @@ from ptychodus.cli._batch_lamni_settings import (
     select_label,
     select_records,
 )
-from ptychodus.cli import CancellationToken, install_signal_handlers
+from ptychodus.cli import CancellationToken, add_version_argument, install_signal_handlers
 from ptychodus.cli._reconstruct_common import (
     add_options_argument,
     add_print_options_argument,
@@ -316,6 +316,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         help='Python logging level, overriding misc.log_level in the settings file.',
     )
+    add_version_argument(parser)
     return parser
 
 

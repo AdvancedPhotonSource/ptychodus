@@ -11,7 +11,6 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import IntFlag, StrEnum
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import cast, TypeVar
 import logging
@@ -20,6 +19,8 @@ import warnings
 
 import h5py
 import numpy
+
+from ptychodus import PROGRAM_NAME, __version__
 
 from .constants import (
     ELECTRON_VOLT_J,
@@ -1183,14 +1184,9 @@ def _write_cxi_diffraction(
 
 
 def _write_cxi_process(group: h5py.Group) -> h5py.Group:
-    try:
-        ptychodus_version = version('ptychodus')
-    except PackageNotFoundError:
-        ptychodus_version = 'unknown'
-
     process = group.require_group(CXIFileKeys.IMAGE_PROCESS)
-    process.create_dataset(CXIFileKeys.PROCESS_PROGRAM, data='ptychodus')
-    process.create_dataset(CXIFileKeys.PROCESS_VERSION, data=ptychodus_version)
+    process.create_dataset(CXIFileKeys.PROCESS_PROGRAM, data=PROGRAM_NAME)
+    process.create_dataset(CXIFileKeys.PROCESS_VERSION, data=__version__)
     process.create_dataset(
         CXIFileKeys.PROCESS_DATE, data=datetime.now(timezone.utc).isoformat(timespec='seconds')
     )
@@ -1415,7 +1411,7 @@ def _write_cxi_file(
         h5_file.create_dataset(CXIFileKeys.CXI_VERSION, data=160)
         h5_file.create_dataset(CXIFileKeys.NUMBER_OF_ENTRIES, data=1)
         entry = h5_file.create_group('entry_1')
-        entry.create_dataset(CXIFileKeys.PROGRAM_NAME, data='ptychodus')
+        entry.create_dataset(CXIFileKeys.PROGRAM_NAME, data=PROGRAM_NAME)
         extension = entry.create_group(CXIFileKeys.PTYCHODUS)
         extension.attrs[CXIFileKeys.LAYOUT_VERSION] = 1
         extension.attrs[CXIFileKeys.VARIANT] = str(variant)

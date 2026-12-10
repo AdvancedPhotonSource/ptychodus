@@ -12,9 +12,12 @@ from PIL import Image
 from ptychodus.api.checkpoint_images import (
     compute_probe_position_region,
     crop_object_for_display,
+    crop_object_layers_for_display,
     save_loss_plot,
     save_object_images,
+    save_object_layer_images,
     save_probe_images,
+    standardize_layers_for_display,
     standardize_product_for_display,
 )
 from ptychodus.api.constants import PI
@@ -268,3 +271,72 @@ def test_a_standardized_product_keeps_its_positions_and_losses() -> None:
 
     assert standardized.probe_positions is product.probe_positions
     assert standardized.losses == product.losses
+
+
+def test_layers_are_cropped_like_the_layer_product() -> None:
+    rng = numpy.random.default_rng(3)
+    layers = numpy.exp(1j * rng.uniform(-0.3, 0.3, (3, OBJECT_HEIGHT_PX, OBJECT_WIDTH_PX)))
+    product = _product(layers)
+
+    cropped = crop_object_layers_for_display(product)
+
+    assert cropped.shape == (3, *crop_object_for_display(product).shape)
+
+
+def test_each_layer_loses_its_own_ramp() -> None:
+    sample_rad = _sample_phase_rad()
+    y, x = numpy.mgrid[:OBJECT_HEIGHT_PX, :OBJECT_WIDTH_PX]
+    tilts_rad = [0.3 * x, -0.2 * y, 0.1 * x + 0.15 * y]
+    layers = numpy.stack([numpy.exp(1j * (sample_rad + tilt)) for tilt in tilts_rad])
+    product = _product(layers)
+    region = compute_probe_position_region(product.object_, product.probe_positions)
+
+    standardized = standardize_layers_for_display(product)
+
+    for number in range(3):
+        residual_rad = numpy.angle(region.crop(standardized.get_layer(number))) - region.crop(
+            sample_rad
+        )
+        assert numpy.ptp(residual_rad - residual_rad.mean()) < 0.05
+
+    assert list(standardized.layer_spacing_m) == list(product.object_.layer_spacing_m)
+
+
+def test_a_non_finite_layer_is_left_as_reconstructed() -> None:
+    layers = numpy.ones((2, OBJECT_HEIGHT_PX, OBJECT_WIDTH_PX), dtype=complex)
+    layers[1, 30, 40] = numpy.nan
+    product = _product(layers)
+
+    standardized = standardize_layers_for_display(product)
+
+    numpy.testing.assert_array_equal(standardized.get_layer(1), product.object_.get_layer(1))
+
+
+def test_layer_images_share_one_color_range(tmp_path: Path) -> None:
+    rng = numpy.random.default_rng(4)
+    cropped_layers = rng.uniform(0.5, 1.0, (3, 20, 30)) * numpy.exp(
+        1j * rng.uniform(-1.0, 1.0, (3, 20, 30))
+    )
+    cropped_layers[1, 2, 3] = numpy.nan
+
+    records = save_object_layer_images(
+        tmp_path, PROGRESS, cropped_layers, PixelGeometry(width_m=PIXEL_M, height_m=PIXEL_M)
+    )
+
+    names = sorted(path.name for path in (tmp_path / 'images').glob('*.png'))
+    assert names == sorted(
+        f'object_layer{number:02d}_{quantity}.000200.png'
+        for number in range(3)
+        for quantity in ('phase', 'amplitude')
+    )
+    finite_amplitudes = numpy.abs(cropped_layers)[numpy.isfinite(cropped_layers)]
+    expected = numpy.percentile(finite_amplitudes, [1.0, 99.0])
+
+    for number in range(3):
+        _, text = _read_png(tmp_path / 'images' / f'object_layer{number:02d}_amplitude.000200.png')
+        numpy.testing.assert_allclose(_color_range(text), expected, rtol=1e-6)
+        assert text['Title'] == f'object_layer{number:02d}_amplitude'
+
+    counts = {record.label: record.num_nonfinite_pixels for record in records}
+    assert counts['object_layer01_amplitude'] == 1
+    assert counts['object_layer00_amplitude'] == 0

@@ -106,13 +106,15 @@ With `--save-images`, each checkpoint is followed by PNG images of it in `images
 |---|---|---|---|
 | `object_phase` | unwrapped phase of the object, in radians | `gray` | 1st to 99th percentile, clipped |
 | `object_amplitude` | amplitude of the object | `gray` | 1st to 99th percentile, clipped |
+| `object_layerNN_phase` | unwrapped phase of layer NN of a multislice object, in radians | `gray` | 1st to 99th percentile of all layers, clipped |
+| `object_layerNN_amplitude` | amplitude of layer NN of a multislice object | `gray` | 1st to 99th percentile of all layers, clipped |
 | `probe_phase` | wrapped phase of the probe, in radians | `cyclic_grey_15_85_c0_s25` | −π to π |
 | `probe_amplitude` | amplitude of the probe | `gray` | 0 to the maximum |
 | `loss` | loss against epoch, on a log scale | | |
 | `probe_positions` | initial and refined probe positions | | |
 | `probe_positions_affine` | scale, asymmetry, rotation and shear of the position refinement, across checkpoints | | |
 
-The object images show the object's phase offset and linear phase ramp removed, estimated over the region the scan illuminated, and are cropped to the bounding box of the probe positions. A multislice object is shown as the product of its layers. The probe images show the probe that stands for the whole scan, its incoherent modes side by side on one scale; its phase is left wrapped, since outside the probe it is noise, and the cyclic colormap shows phase 0 brightest and ±π darkest, so a wrap is a dark band with no edge. Object and probe images have one PNG pixel per array pixel and no colorbar, so each records its mapping as PNG text — `Colormap`, `ColorRange`, `PixelSize`, `Progress` and `NonFinitePixels` — which ImageJ, exiftool and PIL display.
+The object images show the object's phase offset and linear phase ramp removed, estimated over the region the scan illuminated, and are cropped to the bounding box of the probe positions. A multislice object is shown as the product of its layers, and each layer is shown on its own as well, numbered from 00 at the entrance, with its own phase offset and ramp removed and one color range shared by all layers, so equal gray levels mean equal values from layer to layer. The probe images show the probe that stands for the whole scan, its incoherent modes side by side on one scale; its phase is left wrapped, since outside the probe it is noise, and the cyclic colormap shows phase 0 brightest and ±π darkest, so a wrap is a dark band with no edge. Object and probe images have one PNG pixel per array pixel and no colorbar, so each records its mapping as PNG text — `Colormap`, `ColorRange`, `PixelSize`, `Progress` and `NonFinitePixels` — which ImageJ, exiftool and PIL display.
 
 A NaN or infinite value, as a diverging reconstruction produces, becomes a fully transparent pixel and is left out of every color range, and the log warns once per checkpoint with the count. The two probe position plots appear only once some position has moved by more than a hundredth of an object pixel, which tells position correction from round-off.
 
@@ -180,6 +182,8 @@ diffraction:
 initial_object:
   object_padding_px: 512
 ```
+
+`initial_object.num_layers` and `initial_object.total_thickness_m` make the reconstruction multislice: the object becomes `num_layers` layers evenly spaced over the thickness, from the first layer to the last, which needs `num_layers` above one and a positive thickness. A generated initial object spreads the measured transmission across the layers, so the whole stack still transmits what the patterns imply. A warm start from `initial_object.object_from_file` keeps the depths its file records, or spreads its layers over the thickness when it records none, and is then resliced onto the requested layers with its layer product, and so its total transmission, preserved; its phase is unwrapped first, so a wrapped phase is divided cleanly. Multislice regularization and the layer that position correction uses are pty-chi options, set in the options document.
 
 `initial_probe.probe_source` chooses the initial probe: `average_pattern` (the default) generates it from each scan's mean pattern, `simulated` from the `initial_probe.simulated_probe.fzp_preset` zone plate, and `file` reads `initial_probe.probe_from_file`.
 

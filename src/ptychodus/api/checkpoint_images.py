@@ -12,8 +12,7 @@ global registry a long reconstruction loop would otherwise have to clear after e
 
 from __future__ import annotations
 from collections.abc import Sequence
-from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError, version
+from dataclasses import dataclass, replace
 from pathlib import Path
 import logging
 import math
@@ -23,6 +22,8 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 import matplotlib.image
 import numpy
+
+from ptychodus import VERSION_STRING
 
 from .affine import AffineTransformComponents
 from .analyze import ProbePositionsComparisonReport
@@ -45,11 +46,14 @@ __all__ = [
     'CheckpointImageRecord',
     'compute_probe_position_region',
     'crop_object_for_display',
+    'crop_object_layers_for_display',
     'save_affine_history_plot',
     'save_loss_plot',
     'save_object_images',
+    'save_object_layer_images',
     'save_probe_images',
     'save_probe_positions_plot',
+    'standardize_layers_for_display',
     'standardize_product_for_display',
 ]
 
@@ -66,10 +70,17 @@ class CheckpointImageRecord:
     image: CheckpointImage
     num_pixels: int
     num_nonfinite_pixels: int
+    layer_number: int | None = None
 
     @property
     def is_written(self) -> bool:
         return self.num_nonfinite_pixels < self.num_pixels
+
+    @property
+    def label(self) -> str:
+        """The image's file name without progress or extension, e.g. ``object_layer01_phase``."""
+        path = self.image.checkpoint_path(Path(), 0, layer_number=self.layer_number)
+        return path.name.partition('.')[0]
 
 
 def compute_probe_position_region(
@@ -154,6 +165,76 @@ def crop_object_for_display(product: Product) -> ComplexArrayType:
     return region.crop(flattened)
 
 
+def standardize_layers_for_display(product: Product, *, erosion_divisor: int = 8) -> Object:
+    """Remove each layer's own phase offset and linear phase ramp, for showing layers apart.
+
+    :func:`standardize_product_for_display` corrects the layer product through layer 0
+    alone, which is exact for the product but leaves any ramp the other layers carry. Each
+    layer is instead estimated and corrected as a one-layer object over the same converged
+    region. A layer with no finite estimate is left as reconstructed, as is every layer
+    when the product has no converged region.
+
+    Args:
+        product: The product whose layers are standardized.
+        erosion_divisor: See :func:`~ptychodus.api.metrics.compute_product_scoring_region`.
+    """
+    obj = product.object_
+
+    try:
+        weights = compute_product_scoring_region(
+            product, (obj.height_px, obj.width_px), erosion_divisor=erosion_divisor
+        ).get_array_weights()
+    except ValueError as exc:
+        logger.debug('Showing the layers unstandardized: %s', exc)
+        return obj
+
+    layers: list[ComplexArrayType] = []
+
+    for number in range(obj.num_layers):
+        layer_product = replace(
+            product,
+            object_=Object(
+                array=obj.get_layer(number),
+                pixel_geometry=obj.get_pixel_geometry(),
+                center=obj.get_center(),
+            ),
+        )
+
+        try:
+            ambiguities = estimate_reconstruction_ambiguities(layer_product, weights=weights)
+        except ValueError as exc:
+            logger.debug('Showing layer %d unstandardized: %s', number, exc)
+            layers.append(obj.get_layer(number))
+        else:
+            standardized = ambiguities.standardize_product(layer_product)
+            layers.append(standardized.object_.get_layer(0))
+
+    return Object(
+        array=numpy.stack(layers),
+        pixel_geometry=obj.get_pixel_geometry(),
+        center=obj.get_center(),
+        layer_spacing_m=list(obj.layer_spacing_m),
+    )
+
+
+def crop_object_layers_for_display(product: Product) -> ComplexArrayType:
+    """Return every layer of the object, cropped to :func:`compute_probe_position_region`.
+
+    The result is ``(layers, height, width)``, the crop :func:`crop_object_for_display`
+    takes of the layer product. When the probe positions bound no region, the whole
+    arrays are returned.
+    """
+    array = product.object_.get_array()
+
+    try:
+        region = compute_probe_position_region(product.object_, product.probe_positions)
+    except ValueError as exc:
+        logger.debug('Showing the whole object arrays: %s', exc)
+        return array
+
+    return region.crop(array)
+
+
 def save_object_images(
     directory: Path,
     progress: int,
@@ -186,17 +267,7 @@ def save_object_images(
         (CheckpointImage.OBJECT_AMPLITUDE, ComplexComponent.AMPLITUDE, 'dimensionless'),
     ):
         values = component.extract_component(valid)
-        finite_values = values[numpy.isfinite(values)]
-
-        if finite_values.size > 0:
-            value_low, value_high = numpy.percentile(
-                finite_values, [percentile_low, percentile_high]
-            )
-            value_min: float | None = float(value_low)
-            value_max: float | None = float(value_high)
-        else:
-            value_min = value_max = None
-
+        value_min, value_max = _compute_percentile_range(values, percentile_low, percentile_high)
         records.append(
             _save_component_image(
                 image.checkpoint_path(directory, progress),
@@ -211,6 +282,63 @@ def save_object_images(
                 progress=progress,
             )
         )
+
+    return records
+
+
+def save_object_layer_images(
+    directory: Path,
+    progress: int,
+    cropped_layers: ComplexArrayType,
+    pixel_geometry: PixelGeometry,
+    *,
+    colormap: str = 'gray',
+    percentile_low: float = 1.0,
+    percentile_high: float = 99.0,
+) -> list[CheckpointImageRecord]:
+    """Write the unwrapped phase and the amplitude of each layer as checkpoint images.
+
+    Each quantity's color range is taken over the finite values of every layer together,
+    so equal gray levels mean equal values from one layer to the next. Layer 00 is the
+    entrance layer.
+
+    Args:
+        directory: The reconstruction's output directory.
+        progress: The checkpoint's progress, which numbers the files.
+        cropped_layers: The ``(layers, height, width)`` object to show, as
+            :func:`crop_object_layers_for_display` returns it.
+        pixel_geometry: The object's pixel size.
+        colormap: Colormap for every image.
+        percentile_low: Percentile mapped to black.
+        percentile_high: Percentile mapped to white.
+    """
+    records: list[CheckpointImageRecord] = []
+    valid = _invalidate_nonfinite(cropped_layers)
+
+    for image, component, units in (
+        (CheckpointImage.OBJECT_LAYER_PHASE, ComplexComponent.UNWRAPPED_PHASE_RAD, 'rad'),
+        (CheckpointImage.OBJECT_LAYER_AMPLITUDE, ComplexComponent.AMPLITUDE, 'dimensionless'),
+    ):
+        # Unwrapping is spatial, so each layer is extracted on its own.
+        values = numpy.stack([component.extract_component(layer) for layer in valid])
+        value_min, value_max = _compute_percentile_range(values, percentile_low, percentile_high)
+
+        for number, layer_values in enumerate(values):
+            records.append(
+                _save_component_image(
+                    image.checkpoint_path(directory, progress, layer_number=number),
+                    image,
+                    component,
+                    layer_values,
+                    pixel_geometry,
+                    units=units,
+                    colormap=colormap,
+                    value_min=value_min,
+                    value_max=value_max,
+                    progress=progress,
+                    layer_number=number,
+                )
+            )
 
     return records
 
@@ -366,12 +494,14 @@ def _save_component_image(
     value_min: float | None,
     value_max: float | None,
     progress: int,
+    layer_number: int | None = None,
 ) -> CheckpointImageRecord:
     finite = numpy.isfinite(values)
     record = CheckpointImageRecord(
         image=image,
         num_pixels=int(values.size),
         num_nonfinite_pixels=int(values.size - numpy.count_nonzero(finite)),
+        layer_number=layer_number,
     )
 
     if not record.is_written:
@@ -399,8 +529,8 @@ def _save_component_image(
         rgba,
         format='png',
         metadata={
-            'Software': _get_software(),
-            'Title': image.name.lower(),
+            'Software': VERSION_STRING,
+            'Title': record.label,
             'Description': f'{component.display_name} [{units}], colormap {colormap}',
             'Colormap': colormap,
             'ColorRange': f'{color_range.lower:.9g} {color_range.upper:.9g}',
@@ -410,6 +540,18 @@ def _save_component_image(
         },
     )
     return record
+
+
+def _compute_percentile_range(
+    values: RealArrayType, percentile_low: float, percentile_high: float
+) -> tuple[float | None, float | None]:
+    finite_values = values[numpy.isfinite(values)]
+
+    if finite_values.size == 0:
+        return None, None
+
+    value_low, value_high = numpy.percentile(finite_values, [percentile_low, percentile_high])
+    return float(value_low), float(value_high)
 
 
 def _invalidate_nonfinite(array: ComplexArrayType) -> ComplexArrayType:
@@ -431,15 +573,8 @@ def _save_figure(figure: Figure, image: CheckpointImage, directory: Path, progre
         path,
         format='png',
         metadata={
-            'Software': _get_software(),
+            'Software': VERSION_STRING,
             'Title': image.name.lower(),
             'Progress': str(progress),
         },
     )
-
-
-def _get_software() -> str:
-    try:
-        return f'ptychodus {version("ptychodus")}'
-    except PackageNotFoundError:
-        return 'ptychodus'

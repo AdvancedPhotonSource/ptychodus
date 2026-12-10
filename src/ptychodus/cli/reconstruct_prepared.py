@@ -39,7 +39,6 @@ import sys
 from pathlib import Path
 from uuid import UUID
 
-import ptychodus
 from ptychodus.api.exit_codes import ExitCode
 from ptychodus.api.io import StandardFileLayout, load_diffraction_data, load_product
 from ptychodus.api.processing import RunRecord, RunState, create_run_record
@@ -61,6 +60,7 @@ from ptychodus.cli import (
     CancellationToken,
     DirectoryType,
     add_log_level_argument,
+    add_version_argument,
     configure_logging,
     install_signal_handlers,
     open_action_log,
@@ -157,12 +157,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help='Load and pair the inputs and report the configuration without reconstructing.',
     )
     add_log_level_argument(parser)
-    parser.add_argument(
-        '-v',
-        '--version',
-        action='version',
-        version=ptychodus.VERSION_STRING,
-    )
+    add_version_argument(parser)
     return parser
 
 
