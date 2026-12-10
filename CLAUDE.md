@@ -70,7 +70,7 @@ A library subclasses the `*ReconstructorLibrary` base in [api/reconstruct.py](sr
 
 **Process isolation is the application's.** A reconstructor or enhancer is a plain picklable object whose `reconstruct`, `train` or `enhance` is a generator that leaves `self` unchanged and imports its framework inside. The GUI runs it through `api/spawn.py::iterate_in_subprocess`, so the GUI process never holds a GPU context; the CLIs call it in-process. Training reports the trained model it wrote in `TrainOutput.trained_model`, and the caller loads it. A declared options model must survive an options document and pickling, forbidding undeclared fields ([tests/test_options_round_trip.py](tests/test_options_round_trip.py)).
 
-**A library reconciles conventions at its boundary.** A probe is in photons per pixel (`sum|P|^2` photons per exposure) and positions are in meters; a library that converts on the way in applies the inverse to every yielded output. Measure the scale against the library's own forward model, as pty-chi's differs between far and near field.
+**A library reconciles conventions at its boundary.** A probe is in photons per pixel (`sum|P|^2` photons per exposure) and positions are in meters; a library that converts on the way in applies the inverse to every yielded output.
 
 ### Remote compute
 

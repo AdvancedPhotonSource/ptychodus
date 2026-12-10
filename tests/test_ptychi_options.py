@@ -42,7 +42,9 @@ from ptychi.api import (
     RECONSTRUCTOR_OPTIONS_MAP,
     LSQMLOptions,
     LSQMLReconstructorOptions,
+    NearFieldPropagators,
     ObjectPosOriginCoordsMethods,
+    ObjProbeJointStepSizeMethods,
     Reconstructors,
 )
 from ptychi.api.options.data import PtychographyDataOptions
@@ -72,11 +74,8 @@ from ptychodus.cli._reconstruct_common import (  # noqa: E402
 from ptychodus.plugins.ptychi.options import _DATA_DERIVED_TASK_FIELDS  # noqa: E402
 from ptychodus.plugins.ptychi.algorithms import task_options_classes  # noqa: E402
 from ptychodus.plugins.ptychi.task import (  # noqa: E402
-    _build_ptychi_propagator,
     _initial_opr_mode_weights,
-    align_probe_gauge_with_ptychi,
     align_task_options_with_product,
-    apply_probe_gauge_to_options,
     dump_task_options,
     dump_task_options_yaml,
     load_task_options,
@@ -211,6 +210,23 @@ def test_default_settings_build_valid_options() -> None:
 
     classes = task_options_classes()
     assert [type(task) for task in options] == [classes[name] for name in harness.names]
+
+
+def test_lsqml_settings_default_to_real_least_squares_step_sizes() -> None:
+    """ptychodus takes the joint step-size method pty-chi announces for 2.7.0, and leaves
+    the first-epoch probe rescale at pty-chi's own default, which matches a probe to its
+    data."""
+    options = _Harness().task_options('LSQML', _make_reconstruct_input().product)
+
+    reconstructor_options = options.reconstructor_options
+    assert isinstance(reconstructor_options, LSQMLReconstructorOptions)
+    assert reconstructor_options.obj_prb_joint_step_size_method is (
+        ObjProbeJointStepSizeMethods.REAL_LSQ
+    )
+    assert (
+        reconstructor_options.rescale_probe_intensity_in_first_epoch
+        == LSQMLReconstructorOptions().rescale_probe_intensity_in_first_epoch
+    )
 
 
 def test_boundary_values_build_valid_options() -> None:
@@ -348,7 +364,9 @@ def test_no_setting_selects_the_propagation_mode() -> None:
     """
     harness = _Harness()
 
-    assert 'UseFarFieldPropagation' not in harness.registry['PtyChi'].parameters()
+    parameters = harness.registry['PtyChi'].parameters()
+    assert 'UseFarFieldPropagation' not in parameters
+    assert not any('NearFieldPropagator' in key for key in parameters)
     assert (
         harness.declared_task_options('DM').data_options.free_space_propagation_distance_m
         == PtychographyDataOptions().free_space_propagation_distance_m
@@ -706,6 +724,12 @@ _PRODUCT_DERIVED_FIELDS = [
     ('data_options.free_space_propagation_distance_m', numpy.inf),
     # True for this far-field product; a near-field one clears it.
     ('data_options.fft_shift', True),
+    # Far field takes the plain FFT, and pty-chi refuses a near-field selection there.
+    (
+        'reconstructor_options.forward_model_options.near_field_propagator',
+        NearFieldPropagators.UNSELECTED,
+    ),
+    ('reconstructor_options.forward_model_options.simulated_intensity_binning_factor', 1),
     ('probe_options.power_constraint.probe_power', PROBE_PHOTON_COUNT),
     # None means "inherit the object value": the test product's probe and object
     # sampling agree, and writing None is what keeps pty-chi's no-resampling
@@ -1224,46 +1248,41 @@ def test_recover_layer_spacing_single_layer_needs_no_readback() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Probe gauge
+# Reconstruction inputs
 # ---------------------------------------------------------------------------
 
-_GAUGE_PHOTONS = 1.0e6
-_GAUGE_N = PROBE_HEIGHT_PX * PROBE_WIDTH_PX
-# A genuinely near-field sampling. The far-field constants above put the Fresnel number
-# nine orders below pty-chi's angular-spectrum threshold, so declaring near field there
-# would still select the Fresnel transform and never exercise the conserving branch.
+_INPUT_PHOTONS = 1.0e6
+# A genuinely near-field sampling. The far-field constants above put the angular
+# spectrum's sampling number nine orders below one, which the propagation check refuses.
 _NEAR_FIELD_PIXEL_M = 1.0e-6
 _NEAR_FIELD_DISTANCE_M = 1.0e-3
+_NEAR_FIELD_KWARGS: dict[str, object] = {
+    'exit_wave_propagation': ExitWavePropagation.ANGULAR_SPECTRUM,
+    'pixel_m': _NEAR_FIELD_PIXEL_M,
+    'distance_m': _NEAR_FIELD_DISTANCE_M,
+}
 
 
-def _gauge_input(
+def _reconstruct_input(
     *,
-    probe_factor: float = 1.0,
-    object_amplitude: float = 1.0,
     exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
     pixel_m: float = PIXEL_M,
     distance_m: float = DETECTOR_DISTANCE_M,
 ) -> ReconstructInput:
-    """A product whose probe, object and patterns already agree with each other.
+    """A product whose patterns total what its probe and object put on the detector.
 
-    The probe carries `_GAUGE_PHOTONS` photons, the object is uniform, and every pattern
-    totals what an energy-conserving forward model would put on the detector. The gauge
-    measured from it is therefore the propagator's own convention and nothing else, so
-    `anomaly` is exactly one and any departure is the thing under test.
-
-    `probe_factor` scales the probe away from that agreement, standing in for a probe
-    that arrived in some other gauge.
+    The probe carries `_INPUT_PHOTONS` photons, the object is uniform and transparent,
+    and every pattern totals those photons, which is what a photon-conserving forward
+    model records.
     """
-    probe_array = numpy.zeros((1, 1, PROBE_HEIGHT_PX, PROBE_WIDTH_PX), dtype=numpy.complex128)
-    probe_array[...] = 1.0
-    probe_array *= numpy.sqrt(_GAUGE_PHOTONS / numpy.sum(numpy.abs(probe_array) ** 2))
-    probe_array *= probe_factor
+    probe_array = numpy.ones((1, 1, PROBE_HEIGHT_PX, PROBE_WIDTH_PX), dtype=numpy.complex128)
+    probe_array *= numpy.sqrt(_INPUT_PHOTONS / numpy.sum(numpy.abs(probe_array) ** 2))
 
     # Half a pixel before the origin, so the positions at the origin put the even
     # probe's axis, pixel N // 2, exactly on an object pixel and the patterns below need
     # no subpixel shift to match.
     obj = Object(
-        array=numpy.full((1, OBJ_HEIGHT_PX, OBJ_WIDTH_PX), object_amplitude, dtype=complex),
+        array=numpy.ones((1, OBJ_HEIGHT_PX, OBJ_WIDTH_PX), dtype=complex),
         pixel_geometry=PixelGeometry(width_m=pixel_m, height_m=pixel_m),
         center=ObjectCenter(x_m=-0.5 * pixel_m, y_m=-0.5 * pixel_m),
         layer_spacing_m=[],
@@ -1278,11 +1297,11 @@ def _gauge_input(
     )
     product = Product(
         metadata=ProductMetadata(
-            name='gauge',
+            name='matched',
             comments='',
             detector_distance_m=distance_m,
             photon_energy_eV=PHOTON_ENERGY_EV,
-            probe_photon_count=_GAUGE_PHOTONS,
+            probe_photon_count=_INPUT_PHOTONS,
             exposure_time_s=1.0,
             mass_attenuation_m2_per_kg=0.0,
             tomography_angle_deg=0.0,
@@ -1293,11 +1312,9 @@ def _gauge_input(
         object_=obj,
         losses=[],
     )
-    # What an energy-conserving model would record: the photons the exit wave carries.
-    per_pattern_total = _GAUGE_PHOTONS * object_amplitude**2
     patterns = numpy.full(
         (NUM_PATTERNS, PROBE_HEIGHT_PX, PROBE_WIDTH_PX),
-        per_pattern_total / _GAUGE_N,
+        _INPUT_PHOTONS / (PROBE_HEIGHT_PX * PROBE_WIDTH_PX),
         dtype=numpy.float64,
     )
     return ReconstructInput(
@@ -1314,291 +1331,67 @@ def _aligned_for(parameters: ReconstructInput) -> PtychographyTaskOptions:
 @pytest.mark.parametrize(
     'kwargs',
     [
-        pytest.param({}, id='far-field-fft'),
-        pytest.param(
-            {
-                'exit_wave_propagation': ExitWavePropagation.ANGULAR_SPECTRUM,
-                'pixel_m': _NEAR_FIELD_PIXEL_M,
-                'distance_m': _NEAR_FIELD_DISTANCE_M,
-            },
-            id='near-field-angular-spectrum',
-        ),
+        pytest.param({}, id='far-field'),
+        pytest.param(_NEAR_FIELD_KWARGS, id='near-field-angular-spectrum'),
         pytest.param(
             {'exit_wave_propagation': ExitWavePropagation.FRESNEL_TRANSFORM},
             id='fresnel-transform',
         ),
     ],
 )
-def test_probe_gauge_of_a_matched_product_is_the_propagator_convention(
+def test_fft_shift_is_set_exactly_when_no_near_field_propagator_is(
     kwargs: dict[str, object],
 ) -> None:
-    """With probe, object and data already in agreement, the only thing left to correct
-    is pty-chi's own propagator normalization -- whichever of the three it builds."""
-    parameters = _gauge_input(**kwargs)  # type: ignore[arg-type]
-    gauge = align_probe_gauge_with_ptychi(_aligned_for(parameters), parameters)
-
-    # Single precision throughout: pty-chi propagates in complex64 unless told not to.
-    assert gauge.anomaly == pytest.approx(1.0, rel=1e-6)
-    assert gauge.sampled_positions == NUM_PATTERNS
-
-
-@pytest.mark.parametrize(
-    'kwargs',
-    [
-        pytest.param({}, id='far-field-fft'),
-        pytest.param(
-            {
-                'exit_wave_propagation': ExitWavePropagation.ANGULAR_SPECTRUM,
-                'pixel_m': _NEAR_FIELD_PIXEL_M,
-                'distance_m': _NEAR_FIELD_DISTANCE_M,
-            },
-            id='near-field-angular-spectrum',
-        ),
-        pytest.param(
-            {'exit_wave_propagation': ExitWavePropagation.FRESNEL_TRANSFORM},
-            id='fresnel-transform',
-        ),
-    ],
-)
-def test_fft_shift_agrees_with_the_propagator_ptychi_builds(kwargs: dict[str, object]) -> None:
     """pty-chi rolls the patterns on `fft_shift`, but leaves setting it to the caller.
 
-    Alignment derives it from the regime; this pins that the regime rule still names
-    exactly the propagator whose plane keeps its DC component at a corner.
+    Only far field compares against the plain FFT, whose DC component sits at a corner,
+    and only far field leaves the near-field propagator unselected.
     """
-    parameters = _gauge_input(**kwargs)  # type: ignore[arg-type]
-    aligned = _aligned_for(parameters)
-    propagator = _build_ptychi_propagator(aligned, parameters.product.probes)
-
-    assert aligned.data_options.fft_shift == propagator.is_coordinate_shifted
-
-
-def _gauge_input_matched_per_pixel(
-    *,
-    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
-    pixel_m: float = PIXEL_M,
-    distance_m: float = DETECTOR_DISTANCE_M,
-) -> ReconstructInput:
-    """A matched product whose patterns agree with the forward model pixel by pixel.
-
-    `_gauge_input` matches only the per-pattern total, which is all the unmasked gauge
-    reads. Masking makes the comparison spatial, so this builds the patterns by actually
-    propagating the exit wave and rolling the result into the detector frame, then scales
-    them to the photons an energy-conserving model would record. Every pixel then carries
-    the same predicted-to-measured ratio, so the gauge is the same over any subset of
-    them -- which is the invariant a masked test is there to pin.
-
-    The probe is a centered Gaussian rather than the uniform one `_gauge_input` uses: a
-    uniform probe transforms to a single bright pixel, leaving a mask nothing to bite on.
-    """
-    y, x = numpy.mgrid[0:PROBE_HEIGHT_PX, 0:PROBE_WIDTH_PX]
-    envelope = numpy.exp(-(((x - PROBE_WIDTH_PX / 2) ** 2 + (y - PROBE_HEIGHT_PX / 2) ** 2) / 4.0))
-    probe_array = numpy.zeros((1, 1, PROBE_HEIGHT_PX, PROBE_WIDTH_PX), dtype=numpy.complex128)
-    probe_array[0, 0] = envelope
-    probe_array *= numpy.sqrt(_GAUGE_PHOTONS / numpy.sum(numpy.abs(probe_array) ** 2))
-
-    parameters = _gauge_input(
-        exit_wave_propagation=exit_wave_propagation, pixel_m=pixel_m, distance_m=distance_m
+    aligned = _aligned_for(_reconstruct_input(**kwargs))  # type: ignore[arg-type]
+    near_field_propagator = (
+        aligned.reconstructor_options.forward_model_options.near_field_propagator
     )
-    product = parameters.product
-    probes = ProbeEnsemble(
-        array=probe_array,
-        opr_weights=None,
-        pixel_geometry=product.probes.get_pixel_geometry(),
-    )
-    product = dataclasses.replace(product, probes=probes)
 
-    propagator = _build_ptychi_propagator(
-        align_task_options_with_product(LSQMLOptions(), product), probes
-    )
-    import torch
-
-    with torch.no_grad():
-        propagated = propagator.propagate_forward(torch.as_tensor(probe_array[0]))
-        intensity = numpy.sum(numpy.abs(propagated.numpy()) ** 2, axis=0)
-
-    if propagator.is_coordinate_shifted:
-        intensity = numpy.fft.fftshift(intensity, axes=(-2, -1))
-
-    pattern = intensity * (_GAUGE_PHOTONS / numpy.sum(intensity))
-    patterns = numpy.repeat(pattern[numpy.newaxis], NUM_PATTERNS, axis=0)
-
-    return ReconstructInput(
-        diffraction_patterns=patterns,
-        bad_pixels=numpy.zeros((PROBE_HEIGHT_PX, PROBE_WIDTH_PX), dtype=numpy.bool_),
-        product=product,
+    assert aligned.data_options.fft_shift == (
+        near_field_propagator is NearFieldPropagators.UNSELECTED
     )
 
 
 @pytest.mark.parametrize(
     'kwargs',
     [
-        pytest.param({}, id='far-field-fft'),
-        pytest.param(
-            {
-                'exit_wave_propagation': ExitWavePropagation.ANGULAR_SPECTRUM,
-                'pixel_m': _NEAR_FIELD_PIXEL_M,
-                'distance_m': _NEAR_FIELD_DISTANCE_M,
-            },
-            id='near-field-angular-spectrum',
-        ),
+        pytest.param({}, id='far-field'),
+        pytest.param(_NEAR_FIELD_KWARGS, id='near-field-angular-spectrum'),
     ],
 )
-def test_probe_gauge_is_unchanged_by_which_pixels_are_masked(
-    kwargs: dict[str, object],
-) -> None:
-    """Bad pixels drop the same content from both sides of the gauge, whatever the
-    propagator's output ordering.
+def test_ptychi_predicts_the_photons_a_matched_probe_carries(kwargs: dict[str, object]) -> None:
+    """The probe crosses unscaled, which is right only while pty-chi's forward model puts
+    `sum|P|^2` photons on the detector.
 
-    The predicted plane is summed over a mask written in detector coordinates, so a
-    propagator that returns DC at a corner -- the plain FFT far field does -- has to be
-    rolled before it is indexed. Left unrolled, the two sides exclude different pixels
-    and a perfectly matched product reports a probe that needs rescaling.
+    LSQML's first epoch measures exactly that: it updates nothing but the probe's scale,
+    by the ratio of measured to predicted counts. A probe matched to its patterns must
+    therefore come back carrying the photons it went in with; a units mismatch at the
+    boundary shows as a factor, such as the pixel count.
     """
-    clean = _gauge_input_matched_per_pixel(**kwargs)  # type: ignore[arg-type]
-    bad_pixels = numpy.zeros((PROBE_HEIGHT_PX, PROBE_WIDTH_PX), dtype=numpy.bool_)
-    # Off-center and asymmetric, so it covers different content under either ordering.
-    bad_pixels[1:4, 2:6] = True
-    masked = dataclasses.replace(clean, bad_pixels=bad_pixels)
+    from ptychi.api.enums import Devices
 
-    gauge = align_probe_gauge_with_ptychi(_aligned_for(masked), masked)
+    parameters = _reconstruct_input(**kwargs)  # type: ignore[arg-type]
+    options = _aligned_for(parameters)
+    options.reconstructor_options.num_epochs = 1
+    # pty-chi leaves torch's default device wherever the task put it.
+    options.reconstructor_options.default_device = Devices.CPU
+    # It moves the object's mean transmission onto the probe, a separate convention;
+    # over positions that span no area it also divides by zero.
+    options.object_options.remove_object_probe_ambiguity.enabled = False
+    assert isinstance(options.reconstructor_options, LSQMLReconstructorOptions)
+    assert options.reconstructor_options.rescale_probe_intensity_in_first_epoch
 
-    assert gauge.anomaly == pytest.approx(1.0, rel=1e-5)
-    # Guard the degrade path, which also reports an anomaly of exactly one.
-    assert gauge.sampled_positions == NUM_PATTERNS
-    assert gauge.to_ptychi == pytest.approx(
-        align_probe_gauge_with_ptychi(_aligned_for(clean), clean).to_ptychi, rel=1e-5
+    product = next(reconstruct_with_ptychi(parameters, options, 1)).product
+
+    # Single precision: pty-chi propagates in complex64 unless told not to.
+    assert numpy.sum(numpy.abs(product.probes.get_array()) ** 2) == pytest.approx(
+        _INPUT_PHOTONS, rel=1e-5
     )
-
-
-def test_probe_gauge_in_far_field_undoes_the_unnormalized_fft() -> None:
-    """Far field propagates with a plain FFT, which multiplies intensity by the pixel
-    count; the probe is scaled by the square root of that."""
-    parameters = _gauge_input(exit_wave_propagation=ExitWavePropagation.FRAUNHOFER)
-    gauge = align_probe_gauge_with_ptychi(_aligned_for(parameters), parameters)
-
-    assert gauge.expected_factor == pytest.approx(1.0 / math.sqrt(_GAUGE_N), rel=1e-6)
-
-
-def test_probe_gauge_in_near_field_leaves_an_energy_conserving_probe_alone() -> None:
-    """The angular spectrum conserves energy, which is ptychodus's own convention, so
-    there is nothing to convert -- the case a hardcoded far-field factor would break."""
-    parameters = _gauge_input(
-        exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
-        pixel_m=_NEAR_FIELD_PIXEL_M,
-        distance_m=_NEAR_FIELD_DISTANCE_M,
-    )
-    gauge = align_probe_gauge_with_ptychi(_aligned_for(parameters), parameters)
-
-    assert gauge.expected_factor == pytest.approx(1.0, rel=1e-6)
-    assert gauge.to_ptychi == pytest.approx(1.0, rel=1e-6)
-
-
-def test_probe_gauge_absorbs_the_objects_transmission() -> None:
-    """An object carrying the sample's mean transmission leaves the probe meaning the
-    incident illumination, so the gauge stays at the propagator convention."""
-    parameters = _gauge_input(object_amplitude=0.5)
-    gauge = align_probe_gauge_with_ptychi(_aligned_for(parameters), parameters)
-
-    assert gauge.anomaly == pytest.approx(1.0, rel=1e-6)
-
-
-def test_probe_gauge_corrects_a_probe_already_in_ptychi_gauge() -> None:
-    """A product written before ptychodus converted here holds pty-chi's own probe,
-    smaller by the square root of the pixel count. Such a probe needs no conversion, and
-    the measurement says so by departing from the convention by exactly that factor."""
-    parameters = _gauge_input(probe_factor=1.0 / math.sqrt(_GAUGE_N))
-
-    gauge = align_probe_gauge_with_ptychi(_aligned_for(parameters), parameters)
-
-    assert gauge.anomaly == pytest.approx(math.sqrt(_GAUGE_N), rel=1e-6)
-    assert gauge.to_ptychi == pytest.approx(1.0, rel=1e-6)
-
-
-def test_probe_gauge_warns_when_the_probe_is_in_a_foreign_gauge(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Far enough from the convention and the probe did not come from here at all --
-    another tool, or a mis-scaled file. Reported, and corrected anyway."""
-    parameters = _gauge_input(probe_factor=1.0e-3)
-
-    with caplog.at_level(logging.WARNING, logger='ptychodus.plugins.ptychi.task'):
-        gauge = align_probe_gauge_with_ptychi(_aligned_for(parameters), parameters)
-
-    assert gauge.anomaly == pytest.approx(1.0e3, rel=1e-6)
-    assert 'may already be in' in caplog.text
-
-
-def test_probe_gauge_round_trips_a_probe_exactly() -> None:
-    """In and out are the same scalar, so a reconstruction that changed nothing returns
-    the probe it was given."""
-    parameters = _gauge_input()
-    gauge = align_probe_gauge_with_ptychi(_aligned_for(parameters), parameters)
-    array = parameters.product.probes.get_array()
-
-    numpy.testing.assert_allclose(array * gauge.to_ptychi / gauge.to_ptychi, array, rtol=1e-12)
-
-
-def test_probe_gauge_ignores_a_carried_background() -> None:
-    """The patterns have not been corrected for it, so left in it would inflate the
-    measurement and shrink the probe."""
-    plain = _gauge_input()
-    background = numpy.full((PROBE_HEIGHT_PX, PROBE_WIDTH_PX), 7.0)
-    with_background = dataclasses.replace(
-        plain,
-        diffraction_patterns=plain.diffraction_patterns + background,
-        background=background,
-    )
-
-    expected = align_probe_gauge_with_ptychi(_aligned_for(plain), plain)
-    actual = align_probe_gauge_with_ptychi(_aligned_for(with_background), with_background)
-
-    assert actual.to_ptychi == pytest.approx(expected.to_ptychi, rel=1e-6)
-
-
-def test_probe_gauge_of_unusable_data_falls_back_to_the_convention(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A scan that recorded nothing gives no ratio to measure; the propagator convention
-    is still right whenever probe and object already agree with the data."""
-    plain = _gauge_input()
-    parameters = dataclasses.replace(
-        plain, diffraction_patterns=numpy.zeros_like(plain.diffraction_patterns)
-    )
-
-    with caplog.at_level(logging.WARNING, logger='ptychodus.plugins.ptychi.task'):
-        gauge = align_probe_gauge_with_ptychi(_aligned_for(parameters), parameters)
-
-    assert gauge.to_ptychi == gauge.expected_factor
-    assert gauge.sampled_positions == 0
-    assert 'unusable' in caplog.text
-
-
-def test_power_constraint_target_follows_the_probe_into_ptychi_gauge() -> None:
-    """The constraint measures the probe's power on pty-chi's arrays, so its target has
-    to be stated there too -- otherwise ticking it would pull the probe to a power it
-    never had. Agreement here is what keeps the two mechanisms from fighting."""
-    parameters = _gauge_input()
-    aligned = _aligned_for(parameters)
-    gauge = align_probe_gauge_with_ptychi(aligned, parameters)
-
-    applied = apply_probe_gauge_to_options(aligned, gauge)
-    handed_over = parameters.product.probes.get_array() * gauge.to_ptychi
-
-    assert applied.probe_options.power_constraint.probe_power == pytest.approx(
-        float(numpy.sum(numpy.abs(handed_over) ** 2)), rel=1e-6
-    )
-
-
-def test_applying_the_gauge_leaves_the_original_options_alone() -> None:
-    """The options a run writes out keep the photon count a reader can interpret."""
-    parameters = _gauge_input()
-    aligned = _aligned_for(parameters)
-    gauge = align_probe_gauge_with_ptychi(aligned, parameters)
-
-    apply_probe_gauge_to_options(aligned, gauge)
-
-    assert aligned.probe_options.power_constraint.probe_power == _GAUGE_PHOTONS
 
 
 # --- device -----------------------------------------------------------------------------
@@ -1641,7 +1434,7 @@ def _propagation_input(
     magnification: float = 1.0,
     with_detector_pitch: bool = True,
 ) -> ReconstructInput:
-    """A matched gauge product on the 8 px probe grid, its object pitch derived from the
+    """A matched product on the 8 px probe grid, its object pitch derived from the
     declaration, at a given angular-spectrum sampling number ``N p^2 / (lambda z_d M)``.
 
     The Fresnel transform's sampling number is ``M`` times that, so a cone beam separates
@@ -1662,7 +1455,7 @@ def _propagation_input(
         detector_distance_m=detector_distance_m,
         magnification=magnification,
     )
-    parameters = _gauge_input(
+    parameters = _reconstruct_input(
         exit_wave_propagation=exit_wave_propagation,
         pixel_m=object_pixel_geometry.width_m,
         distance_m=detector_distance_m,
@@ -1692,26 +1485,27 @@ def _verify(parameters: ReconstructInput) -> PtychographyTaskOptions:
 
 
 @pytest.mark.parametrize(
-    ('exit_wave_propagation', 'propagator_name'),
+    ('exit_wave_propagation', 'near_field_propagator'),
     [
-        (ExitWavePropagation.ANGULAR_SPECTRUM, 'AngularSpectrumPropagator'),
-        (ExitWavePropagation.FRESNEL_TRANSFORM, 'FresnelTransformPropagator'),
+        (ExitWavePropagation.ANGULAR_SPECTRUM, NearFieldPropagators.ANGULAR_SPECTRUM),
+        (ExitWavePropagation.FRESNEL_TRANSFORM, NearFieldPropagators.FRESNEL_TRANSFORM),
     ],
 )
 def test_a_sampled_declaration_is_what_ptychi_runs(
-    exit_wave_propagation: ExitWavePropagation, propagator_name: str
+    exit_wave_propagation: ExitWavePropagation, near_field_propagator: NearFieldPropagators
 ) -> None:
     parameters = _propagation_input(exit_wave_propagation, angular_spectrum_sampling_number=4.0)
 
     aligned = _verify(parameters)
 
-    propagator = _build_ptychi_propagator(aligned, parameters.product.probes)
-    assert type(propagator).__name__ == propagator_name
+    assert aligned.reconstructor_options.forward_model_options.near_field_propagator is (
+        near_field_propagator
+    )
 
 
 def test_an_undersampled_angular_spectrum_is_refused_with_its_remedies() -> None:
-    """The soft X-ray bug: below S = 1 pty-chi would run the Fresnel transform on an
-    angular-spectrum grid and simulate the detector pitch 1 / S too coarse."""
+    """Below S = 1 the angular spectrum aliases the detector plane, so the run would
+    reconstruct against a forward model that cannot produce the patterns."""
     parameters = _propagation_input(
         ExitWavePropagation.ANGULAR_SPECTRUM, angular_spectrum_sampling_number=0.64
     )
@@ -1727,13 +1521,15 @@ def test_an_undersampled_angular_spectrum_is_refused_with_its_remedies() -> None
 
 
 def test_an_undersampled_fresnel_transform_is_refused() -> None:
-    """pty-chi selects the angular spectrum below S = 1, so the declaration would not run."""
+    """At M = 1 the Fresnel transform's sampling number equals the angular spectrum's."""
     parameters = _propagation_input(
         ExitWavePropagation.FRESNEL_TRANSFORM, angular_spectrum_sampling_number=0.64
     )
 
-    with pytest.raises(ValueError, match='selects the angular spectrum'):
+    with pytest.raises(ValueError, match='undersampled') as excinfo:
         _verify(parameters)
+
+    assert 'Fresnel-transform' not in str(excinfo.value)
 
 
 def test_a_cone_beam_too_coarse_for_the_angular_spectrum_suggests_the_fresnel_transform() -> None:
@@ -1753,8 +1549,9 @@ def test_a_cone_beam_too_coarse_for_the_angular_spectrum_suggests_the_fresnel_tr
         magnification=1.0e4,
     )
     aligned = _verify(fresnel)
-    propagator = _build_ptychi_propagator(aligned, fresnel.product.probes)
-    assert type(propagator).__name__ == 'FresnelTransformPropagator'
+    assert aligned.reconstructor_options.forward_model_options.near_field_propagator is (
+        NearFieldPropagators.FRESNEL_TRANSFORM
+    )
 
 
 def _with_object_pitch_of(
@@ -1795,7 +1592,7 @@ def test_without_a_detector_pitch_a_mismatched_object_pitch_fails_the_sampling_c
 
 def test_a_fraunhofer_pitch_mismatch_only_warns(caplog) -> None:
     parameters = dataclasses.replace(
-        _gauge_input(),
+        _reconstruct_input(),
         detector_pixel_geometry=PixelGeometry(width_m=1.0, height_m=1.0),
     )
 

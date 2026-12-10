@@ -28,9 +28,7 @@ from ptychodus.api.reconstruct import ReconstructInput  # noqa: E402
 from ptychodus.plugins.ptychi.task import (  # noqa: E402
     _detector_response,
     _to_ptychi_positions_px,
-    align_probe_gauge_with_ptychi,
     align_task_options_with_product,
-    apply_probe_gauge_to_options,
 )
 
 _PIXEL_M = 1.0e-8
@@ -192,7 +190,6 @@ def test_carried_maps_reach_ptychi_as_its_detector_response(probe_px: int) -> No
     )
     options = align_task_options_with_product(LSQMLOptions(), product)
     response_map, valid_pixel_mask = _detector_response(parameters, flat_field_floor=1.0e-3)
-    gauge = align_probe_gauge_with_ptychi(options, parameters, valid_pixel_mask=valid_pixel_mask)
     object_geometry = product.object_.get_geometry()
     position_x_px, position_y_px = _to_ptychi_positions_px(
         object_geometry.map_probe_positions_to_object_x_px(product.probe_positions),
@@ -200,10 +197,10 @@ def test_carried_maps_reach_ptychi_as_its_detector_response(probe_px: int) -> No
         product.probes,
     )
     task = PtychographyTask(
-        apply_probe_gauge_to_options(options, gauge),
+        options,
         diffraction_data=measured,
         object_data=product.object_.get_array(),
-        probe_data=product.probes.get_array() * gauge.to_ptychi,
+        probe_data=product.probes.get_array(),
         probe_position_x_px=position_x_px,
         probe_position_y_px=position_y_px,
         valid_pixel_mask=valid_pixel_mask,

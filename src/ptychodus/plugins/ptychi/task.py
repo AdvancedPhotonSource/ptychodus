@@ -11,8 +11,8 @@ Wire format
 -----------
 
 :func:`dump_task_options` emits ``options.get_dict()`` as a bare JSON object.
-pty-chi >= 2.1.0 stamps every options dict -- the top-level one and each nested
-one -- with its own ``options_class_name``, so the payload names the class that
+pty-chi stamps every options dict -- the top-level one and each nested one --
+with its own ``options_class_name``, so the payload names the class that
 wrote it and :func:`load_task_options` can pick the right algorithm-specific
 subclass (``DMOptions``, ``LSQMLOptions``, ...) without a side-channel argument.
 
@@ -25,10 +25,8 @@ way.
 
 That stamp is what keeps PIE, ePIE and rPIE apart. Their dicts are otherwise
 identical -- ``EPIEReconstructorOptions`` and ``RPIEReconstructorOptions`` add
-no fields over ``PIEReconstructorOptions`` -- so before pty-chi 2.1.0 the three
-could swap for each other silently and run a different algorithm. Ptychodus
-carried its own ``{"reconstructor": ..., "options": ...}`` envelope to close
-that hazard; the upstream class name supersedes it.
+no fields over ``PIEReconstructorOptions`` -- so without it the three could
+swap for each other silently and run a different algorithm.
 
 :meth:`load_from_dict` is called with ``strict=True``, which checks the stamp
 of every nested options object against the field it is being loaded into, so a
@@ -42,21 +40,18 @@ import json
 import logging
 import math
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
 from typing import Any
 
 import numpy
 import yaml
 
 import ptychi.api
-from ptychi.api import ObjectPosOriginCoordsMethods
+from ptychi.api import NearFieldPropagators, ObjectPosOriginCoordsMethods
 from ptychi.api.options.task import PtychographyTaskOptions
 
-from ptychodus.api.assemble import compute_detector_sums
 from ptychodus.api.constants import format_length
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
 from ptychodus.api.object import Object, ObjectPosition
-from ptychodus.api.patch import iter_probe_patches
 from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import LossValue, Product
@@ -76,10 +71,7 @@ from ptychodus.api.typing import BooleanArrayType, ComplexArrayType, RealArrayTy
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    'ProbeGauge',
-    'align_probe_gauge_with_ptychi',
     'align_task_options_with_product',
-    'apply_probe_gauge_to_options',
     'dump_task_options',
     'dump_task_options_yaml',
     'load_task_options',
@@ -295,173 +287,14 @@ def _raise_pad_for_shift(
     )
 
 
-@dataclass(frozen=True)
-class ProbeGauge:
-    """The scalar that carries a probe between ptychodus's gauge and pty-chi's.
-
-    ptychodus stores a probe in photons per pixel, so an energy-conserving propagator
-    takes it to a detector total equal to the measured counts. pty-chi's propagators are
-    not energy-conserving and which one it builds depends on the geometry -- an
-    unnormalized FFT in far field, an energy-conserving angular spectrum in near field,
-    a Fresnel transform with its own prefactor between -- so the conversion is a
-    property of the run, not a constant.
-
-    `to_ptychi` multiplies a probe on the way in and divides it on the way out. Only the
-    probe moves: the object is left alone, which is what keeps the pair consistent, since
-    the product of the two is what the data constrains.
-
-    `expected_factor` is what the chosen propagator alone implies, carried for
-    diagnostics. `anomaly` is how far the measurement strays from it -- one for a probe
-    already matched to its data, and far from one when the probe is in a foreign gauge,
-    which is the case a warm start from an older product presents.
-    """
-
-    to_ptychi: float
-    expected_factor: float
-    sampled_positions: int
-
-    @property
-    def anomaly(self) -> float:
-        return self.to_ptychi / self.expected_factor
-
-
 def _get_ptychi_probe_pixel_geometry(task_options: PtychographyTaskOptions) -> PixelGeometry:
-    """The probe pitch pty-chi propagates on: the probe's as the options state it, falling
-    back to the object's, which is the same inheritance pty-chi applies."""
+    """The probe pitch pty-chi propagates on: the probe's as the options state it, each field
+    left at ``None`` inheriting the object's."""
     object_options = task_options.object_options
-    probe_options = task_options.probe_options
-    pixel_width_m = probe_options.pixel_size_m or object_options.pixel_size_m
-    aspect_ratio = probe_options.pixel_size_aspect_ratio or object_options.pixel_size_aspect_ratio
-    return PixelGeometry(width_m=pixel_width_m, height_m=pixel_width_m / aspect_ratio)
-
-
-def _build_ptychi_propagator(task_options: PtychographyTaskOptions, probe: ProbeEnsemble) -> Any:
-    """Build the free-space propagator pty-chi's forward model will build.
-
-    Mirrors the selection in its forward model: an infinite distance takes the plain FFT,
-    and otherwise the object pixel's Fresnel number decides between the Fresnel transform
-    and the angular spectrum. Once :func:`verify_exit_wave_propagation` passes, that
-    selection is the propagator the product declares.
-    """
-    from ptychi import propagate
-
-    distance_m = task_options.data_options.free_space_propagation_distance_m
-
-    if math.isinf(distance_m):
-        return propagate.FourierPropagator()
-
-    pixel_geometry = _get_ptychi_probe_pixel_geometry(task_options)
-    parameters = propagate.WavefieldPropagatorParameters.create_simple(
-        wavelength_m=task_options.data_options.wavelength_m,
-        width_px=probe.width_px,
-        height_px=probe.height_px,
-        pixel_width_m=pixel_geometry.width_m,
-        pixel_height_m=pixel_geometry.height_m,
-        propagation_distance_m=distance_m,
+    height_m, width_m = task_options.probe_options.get_pixel_size_m(
+        object_options.pixel_size_m, object_options.pixel_size_aspect_ratio
     )
-
-    if parameters.is_fresnel_transform_preferrable():
-        return propagate.FresnelTransformPropagator(parameters)
-
-    return propagate.AngularSpectrumPropagator(parameters)
-
-
-def _propagate_intensity(propagator: Any, wavefield: numpy.ndarray) -> numpy.ndarray:
-    """Detector-plane intensity of `wavefield` under a pty-chi propagator."""
-    import torch
-
-    # On the host whatever device is torch's default: pty-chi sets that default when a
-    # task is built and leaves it there.
-    with torch.no_grad():
-        propagated = propagator.propagate_forward(torch.as_tensor(numpy.asarray(wavefield)))
-        return numpy.asarray(torch.abs(propagated).square().cpu().numpy())
-
-
-def _measure_propagator_energy_ratio(propagator: Any, probe: ProbeEnsemble) -> float:
-    """Factor by which the propagator scales total intensity, measured rather than
-    derived.
-
-    Each of pty-chi's propagators scales differently and two of them depend on the
-    geometry, so reproducing the formulas here would be three chances to drift out of
-    step with them. One propagation of a flat field answers it for whichever was built,
-    including one added later.
-    """
-    probe_field = numpy.ones((1, probe.height_px, probe.width_px), dtype=complex)
-    return float(numpy.sum(_propagate_intensity(propagator, probe_field)) / probe_field.size)
-
-
-def _measure_predicted_intensity(
-    propagator: Any,
-    product: Product,
-    good_pixels: numpy.ndarray,
-    num_sample_positions: int,
-    *,
-    gain: RealArrayType | None = None,
-) -> tuple[float, int]:
-    """Mean detector total pty-chi's forward model would predict, over sampled positions.
-
-    The exit wave is the probe times the object patch beneath it, incoherent modes summed
-    after propagation. Multislice is approximated by the product through the layers --
-    the real model propagates between them -- which a scale estimate tolerates.
-
-    Only the good pixels are summed, because the detector sums it will be compared
-    against are summed the same way; counting the masked ones on one side alone would
-    bias the result by the dead-pixel fraction. That only holds while both sides index
-    the same frame. A coordinate-shifted propagator -- the plain FFT -- leaves the DC
-    component at a corner, so its plane is rolled to meet the mask first; every other
-    propagator is centered in and centered out.
-    """
-    object_array = product.object_.get_layers_flattened()
-    num_positions = len(product.probe_positions)
-
-    if num_positions == 0:
-        return 0.0, 0
-
-    stride = max(1, num_positions // num_sample_positions)
-    total = 0.0
-    sampled = 0
-
-    for index, patch in enumerate(iter_probe_patches(product)):
-        if index % stride != 0:
-            continue
-
-        object_patch = object_array[patch.bounds.y_slice, patch.bounds.x_slice]
-        intensity = numpy.sum(_propagate_intensity(propagator, patch.modes * object_patch), axis=0)
-
-        if propagator.is_coordinate_shifted:
-            intensity = numpy.fft.fftshift(intensity, axes=(-2, -1))
-
-        # The detector's response multiplies what reaches it; the background is
-        # subtracted from the measured side instead.
-        if gain is not None:
-            intensity = intensity * gain
-
-        total += float(numpy.sum(intensity[good_pixels]))
-        sampled += 1
-
-    if sampled == 0:
-        return 0.0, 0
-
-    return total / sampled, sampled
-
-
-def _measure_detector_intensity(parameters: ReconstructInput, good_pixels: numpy.ndarray) -> float:
-    """Mean per-pattern total the detector actually recorded, over good pixels.
-
-    A carried background has not been applied to the patterns, so it is subtracted here:
-    left in, it would inflate the measurement and shrink the probe to compensate.
-    """
-    detector_sums = compute_detector_sums(parameters.diffraction_patterns, parameters.bad_pixels)
-
-    if detector_sums.size == 0:
-        return 0.0
-
-    measured = float(numpy.mean(detector_sums))
-
-    if parameters.background is not None:
-        measured -= float(numpy.sum(numpy.asarray(parameters.background)[good_pixels]))
-
-    return measured
+    return PixelGeometry(width_m=width_m, height_m=height_m)
 
 
 def _detector_response(
@@ -524,109 +357,6 @@ def _from_ptychi_positions_px(
     return x_px + 2 * probes.axis_offset_x_px, y_px + 2 * probes.axis_offset_y_px
 
 
-def align_probe_gauge_with_ptychi(
-    task_options: PtychographyTaskOptions,
-    parameters: ReconstructInput,
-    *,
-    num_sample_positions: int = 32,
-    valid_pixel_mask: BooleanArrayType | None = None,
-) -> ProbeGauge:
-    """Measure the factor that carries this product's probe into pty-chi's gauge.
-
-    Takes options already aligned with the product, because the propagator to replicate
-    is chosen from the propagation distance and pixel geometry that alignment writes.
-
-    The factor is measured rather than derived: pty-chi's propagators normalize
-    differently from each other and two of them depend on the geometry, so one number
-    obtained by pushing this product through the propagator pty-chi will use covers the
-    convention, the sample's own transmission, and a probe that arrived in some other
-    gauge entirely -- a warm start from a product written before ptychodus converted
-    here, or one from another tool.
-
-    Degrades to the propagator's own factor, which is right whenever the probe and
-    object already agree with the data, rather than raising: an initial guess is not
-    worth failing a reconstruction over.
-    """
-    propagator = _build_ptychi_propagator(task_options, parameters.product.probes)
-    # Summed over the whole plane rather than a mask, so the ordering cannot reach it.
-    energy_ratio = _measure_propagator_energy_ratio(propagator, parameters.product.probes)
-    expected_factor = 1.0 / math.sqrt(energy_ratio) if energy_ratio > 0.0 else 1.0
-
-    good_pixels = (
-        numpy.logical_not(parameters.bad_pixels) if valid_pixel_mask is None else valid_pixel_mask
-    )
-    measured = _measure_detector_intensity(parameters, good_pixels)
-
-    try:
-        predicted, sampled = _measure_predicted_intensity(
-            propagator,
-            parameters.product,
-            good_pixels,
-            num_sample_positions,
-            gain=parameters.flat_field,
-        )
-    except ValueError as exc:
-        logger.warning(
-            'Could not sample the probe against the object (%s); scaling the probe by the'
-            ' propagator convention alone.',
-            exc,
-        )
-        predicted, sampled = 0.0, 0
-
-    if predicted <= 0.0 or measured <= 0.0:
-        logger.warning(
-            'Probe gauge measurement is unusable (predicted=%.6g, measured=%.6g); scaling'
-            ' the probe by the propagator convention alone.',
-            predicted,
-            measured,
-        )
-        return ProbeGauge(expected_factor, expected_factor, 0)
-
-    gauge = ProbeGauge(math.sqrt(measured / predicted), expected_factor, sampled)
-    anomaly_warn_factor = 10.0
-
-    if not 1.0 / anomaly_warn_factor < gauge.anomaly < anomaly_warn_factor:
-        logger.warning(
-            'Probe gauge is %.6g where this geometry implies %.6g (a factor of %.3g).'
-            " The probe may already be in pty-chi's gauge -- a product written by an"
-            ' older ptychodus -- or come from another tool. Scaling by the measured'
-            ' value anyway.',
-            gauge.to_ptychi,
-            expected_factor,
-            gauge.anomaly,
-        )
-    else:
-        logger.info(
-            'Probe gauge %.6g (convention %.6g, anomaly %.4g) from %d sampled position(s).',
-            gauge.to_ptychi,
-            expected_factor,
-            gauge.anomaly,
-            sampled,
-        )
-
-    return gauge
-
-
-def apply_probe_gauge_to_options(
-    task_options: PtychographyTaskOptions, gauge: ProbeGauge
-) -> PtychographyTaskOptions:
-    """Restate the probe-power constraint target in the gauge the probe is handed over in.
-
-    `align_task_options_with_product` writes the target as the incident photon count,
-    which is what it means in ptychodus. pty-chi measures the probe's power on its own
-    arrays, so the target has to travel with them or the constraint would pull the probe
-    to a power it never had.
-
-    Applied here rather than during alignment, so the options a run writes out keep the
-    photon count a reader can interpret and edit; the converted value means something
-    only inside pty-chi, and is derived from the data at run time rather than configured.
-    """
-    aligned = copy.deepcopy(task_options)
-    power_constraint = aligned.probe_options.power_constraint
-    power_constraint.probe_power = power_constraint.probe_power * gauge.to_ptychi**2
-    return aligned
-
-
 def align_task_options_with_product(
     task_options: PtychographyTaskOptions,
     product: Product,
@@ -658,7 +388,9 @@ def align_task_options_with_product(
     equivalent parallel-beam geometry. A caller-supplied distance that disagrees is
     overwritten with a warning, as any other product-derived field would be. A Fraunhofer
     product whose geometry needs the Fresnel transform warns separately and is not
-    corrected. Whether pty-chi will run the declared propagator is checked where the
+    corrected. `near_field_propagator` names the declared propagator, which pty-chi then
+    runs, and `simulated_intensity_binning_factor` stays at one, the probe grid being the
+    detector's. Whether the product is sampled for its propagator is checked where the
     patterns are at hand, by :func:`verify_exit_wave_propagation`.
 
     Two more options follow the propagation, and they are different kinds of thing.
@@ -724,14 +456,22 @@ def align_task_options_with_product(
     # beam contributes its demagnified distance; without a focusing optic the
     # magnification is 1 and this is the detector distance unchanged. The Fresnel
     # transform propagates the lab-frame distance, its probe carrying the focus curvature.
+    # pty-chi refuses a near-field propagator at an infinite distance.
     if exit_wave_propagation is ExitWavePropagation.FRAUNHOFER:
         propagation_distance_m = math.inf
+        near_field_propagator = NearFieldPropagators.UNSELECTED
     elif exit_wave_propagation is ExitWavePropagation.FRESNEL_TRANSFORM:
         propagation_distance_m = metadata.detector_distance_m
+        near_field_propagator = NearFieldPropagators.FRESNEL_TRANSFORM
     else:
         propagation_distance_m = metadata.detector_distance_m / metadata.magnification
+        near_field_propagator = NearFieldPropagators.ANGULAR_SPECTRUM
 
     _overwrite(aligned.data_options, 'free_space_propagation_distance_m', propagation_distance_m)
+
+    forward_model_options = aligned.reconstructor_options.forward_model_options
+    _overwrite(forward_model_options, 'near_field_propagator', near_field_propagator)
+    _overwrite(forward_model_options, 'simulated_intensity_binning_factor', 1)
 
     # Fraunhofer compares against a plain FFT, whose DC sits at a corner; the Fresnel
     # transform and the angular spectrum are centered, with no DC corner to roll to.
@@ -764,11 +504,11 @@ def verify_exit_wave_propagation(
     pitch_rel_tol: float = 1.0e-6,
     sampling_rel_tol: float = 1.0e-12,
 ) -> None:
-    """Raise unless pty-chi will propagate the exit wave as the product declares.
+    """Raise unless the product is consistent with, and sampled for, its declared propagation.
 
-    pty-chi has no detector pitch: it propagates the probe grid, and for a finite distance
-    it picks the Fresnel transform or the angular spectrum from the object pixel's Fresnel
-    number. Two checks make that selection the declared one.
+    pty-chi has no detector pitch: it propagates the probe grid with the propagator
+    :func:`align_task_options_with_product` selected. Two checks hold that grid to the
+    patterns.
 
     First, given the detector pitch of the patterns, the pitch the declaration implies for
     the probe grid (:func:`ptychodus.api.propagate.compute_detector_pixel_geometry`) must
@@ -778,11 +518,7 @@ def verify_exit_wave_propagation(
 
     Second, for the Fresnel transform and the angular spectrum, every sampling number
     (:func:`ptychodus.api.propagate.compute_sampling_numbers`) must reach one, within
-    *sampling_rel_tol*. The angular spectrum is undersampled below it. pty-chi selects the
-    angular spectrum there instead of the Fresnel transform, so a declared Fresnel
-    transform would not run. At or above one, pty-chi's selection is the declared
-    propagator: the object pixel's Fresnel number times the extent is the sampling number
-    for the angular spectrum and its reciprocal for the Fresnel transform.
+    *sampling_rel_tol*; below it the propagator undersamples the detector plane.
 
     Degenerate geometry is left to the reconstruction to report.
     """
@@ -881,7 +617,6 @@ def verify_exit_wave_propagation(
     ]
 
     if exit_wave_propagation.is_near_field:
-        problem = 'is undersampled on this grid'
         fresnel_sampling_number = min(
             compute_sampling_numbers(
                 sampled_pixel_geometry,
@@ -898,12 +633,10 @@ def verify_exit_wave_propagation(
                 'declare Fresnel-transform propagation, if the illumination fits within the '
                 f'detector, whose sampling number is {fresnel_sampling_number:.3g} here'
             )
-    else:
-        problem = 'is not what pty-chi runs on this grid, where it selects the angular spectrum'
 
     raise ValueError(
         f'The declared {exit_wave_propagation.value} propagation of product '
-        f'"{metadata.name}" {problem}: its sampling numbers are '
+        f'"{metadata.name}" is undersampled on this grid: its sampling numbers are '
         f'{sampling_numbers[0]:.3g} (width) and {sampling_numbers[1]:.3g} (height), and both '
         f'must reach 1. To fix it, {"; or ".join(remedies)}.'
     )
@@ -978,18 +711,12 @@ def reconstruct_with_ptychi(
     object_in = product_in.object_
     object_geometry = object_in.get_geometry()
 
-    # ptychodus stores a probe in photons per pixel; pty-chi's propagators do not
-    # preserve that sum. Measured once here and undone on every yielded product below, so what
-    # ptychodus stores stays in its own gauge whatever ran. Only the probe is scaled:
-    # the object rides through untouched, which leaves the product the data constrains
-    # unchanged, and with it the loss history.
+    # The probe crosses unscaled both ways: ptychodus and pty-chi both hold it in photons
+    # per pixel, and pty-chi's propagators preserve that sum, so the probe-power target is
+    # the probe photon count alignment wrote.
     response_map, valid_pixel_mask = _detector_response(
         parameters, flat_field_floor=flat_field_floor
     )
-    gauge = align_probe_gauge_with_ptychi(
-        task_options, parameters, valid_pixel_mask=valid_pixel_mask
-    )
-    task_options = apply_probe_gauge_to_options(task_options, gauge)
 
     # pty-chi stores probe positions in object pixel units; ptychodus stores
     # them in meters. The output path below applies the inverse mapping.
@@ -1005,7 +732,7 @@ def reconstruct_with_ptychi(
         task_options,
         diffraction_data=parameters.diffraction_patterns,
         object_data=object_in.get_array(),
-        probe_data=product_in.probes.get_array() * gauge.to_ptychi,
+        probe_data=product_in.probes.get_array(),
         probe_position_x_px=position_x_px,
         probe_position_y_px=position_y_px,
         opr_mode_weights_data=_initial_opr_mode_weights(product_in.probes),
@@ -1040,13 +767,11 @@ def reconstruct_with_ptychi(
                 pixel_geometry=object_in.get_pixel_geometry(),
                 center=object_in.get_center(),
             )
-            # Divided by the same scalar it was multiplied by, so the round trip is
-            # exact rather than a second measurement of a probe pty-chi has since moved.
             probe_array: ComplexArrayType = numpy.array(
                 task.get_data_to_cpu('probe', as_numpy=True), dtype=complex
             )
             probe_out = ProbeEnsemble(
-                array=probe_array / gauge.to_ptychi,
+                array=probe_array,
                 opr_weights=numpy.array(task.get_data_to_cpu('opr_mode_weights', as_numpy=True)),
                 pixel_geometry=product_in.probes.get_pixel_geometry(),
             )
