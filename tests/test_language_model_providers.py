@@ -14,17 +14,23 @@ from ptychodus.api.language_model import (
 )
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.plugins.language_models import (
+    ALCFLanguageModelProvider,
     AnthropicLanguageModelProvider,
     ArgoLanguageModelProvider,
     GoogleLanguageModelProvider,
     OpenAICompatibleLanguageModelProvider,
     OpenAILanguageModelProvider,
 )
+from ptychodus.plugins.language_models.alcf import ALCFOptions, ALCFProtocol
 from ptychodus.plugins.language_models.argo import ArgoOptions, get_argo_user, get_gateway_url
 from ptychodus.plugins.language_models.openai_compatible import OpenAICompatibleOptions
 
 GATEWAY_URL = 'https://apps.inside.anl.gov/argoapi'
+ALCF_ROOT_URL = 'https://inference-api.alcf.anl.gov/resource_server'
+CHAT_ONLY = frozenset({WireProtocol.OPENAI_CHAT_COMPLETIONS})
+CHAT_AND_RESPONSES = CHAT_ONLY | {WireProtocol.OPENAI_RESPONSES}
 _CREDENTIAL_ENV_VARS = (
+    'ALCF_ACCESS_TOKEN',
     'ANTHROPIC_API_KEY',
     'ARGO_USER',
     'GEMINI_API_KEY',
@@ -80,11 +86,16 @@ def test_registering_and_resolving_touch_no_network(
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'a')
     monkeypatch.setenv('OPENAI_API_KEY', 'o')
     monkeypatch.setenv('GEMINI_API_KEY', 'g')
+    monkeypatch.setenv('ALCF_ACCESS_TOKEN', 't')
 
     registry = PluginRegistry.load_plugins()
     catalog = registry.language_model_providers
 
     assert {plugin.simple_name for plugin in catalog} == {
+        'ALCFMetis',
+        'ALCFMinerva',
+        'ALCFSophia',
+        'ALCFTara',
         'Anthropic',
         'Argo',
         'Google',
@@ -160,12 +171,134 @@ def test_argo_lists_models(monkeypatch: pytest.MonkeyPatch) -> None:
     assert recorder.headers['Authorization'] == 'Bearer mdearing'
 
 
+# ALCF
+
+
+def _alcf(protocols: frozenset[WireProtocol]) -> ALCFLanguageModelProvider:
+    return ALCFLanguageModelProvider(
+        'tara', framework='api', protocols=protocols, default_model='mistral-large-4'
+    )
+
+
+@pytest.mark.parametrize(
+    ('protocols', 'model_id', 'option', 'expected'),
+    [
+        (CHAT_ONLY, 'openai/gpt-oss-120b', ALCFProtocol.AUTO, WireProtocol.OPENAI_CHAT_COMPLETIONS),
+        (
+            CHAT_AND_RESPONSES,
+            'openai/gpt-oss-120b',
+            ALCFProtocol.AUTO,
+            WireProtocol.OPENAI_RESPONSES,
+        ),
+        (CHAT_AND_RESPONSES, 'gpt-oss-120b', ALCFProtocol.AUTO, WireProtocol.OPENAI_RESPONSES),
+        (
+            CHAT_AND_RESPONSES,
+            'mistral-large-4',
+            ALCFProtocol.AUTO,
+            WireProtocol.OPENAI_CHAT_COMPLETIONS,
+        ),
+        (
+            CHAT_AND_RESPONSES,
+            'openai/gpt-oss-120b',
+            ALCFProtocol.CHAT_COMPLETIONS,
+            WireProtocol.OPENAI_CHAT_COMPLETIONS,
+        ),
+        (
+            CHAT_AND_RESPONSES,
+            'mistral-large-4',
+            ALCFProtocol.RESPONSES,
+            WireProtocol.OPENAI_RESPONSES,
+        ),
+    ],
+)
+def test_alcf_routes_to_the_native_protocol_the_cluster_serves(
+    monkeypatch: pytest.MonkeyPatch,
+    protocols: frozenset[WireProtocol],
+    model_id: str,
+    option: ALCFProtocol,
+    expected: WireProtocol,
+) -> None:
+    monkeypatch.setenv('ALCF_ACCESS_TOKEN', 't')
+
+    endpoint = _alcf(protocols).resolve(ALCFOptions(protocol=option), model_id)
+
+    assert endpoint.protocol == expected
+    assert endpoint.model_id == model_id
+    assert endpoint.api_key == 't'
+
+
+def test_alcf_refuses_a_protocol_the_cluster_does_not_serve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv('ALCF_ACCESS_TOKEN', 't')
+    options = ALCFOptions(protocol=ALCFProtocol.RESPONSES)
+
+    with pytest.raises(LanguageModelProviderError, match='does not serve'):
+        _alcf(CHAT_ONLY).resolve(options, 'openai/gpt-oss-120b')
+
+
+@pytest.mark.parametrize(
+    ('simple_name', 'path'),
+    [
+        ('ALCFSophia', 'sophia/vllm/v1'),
+        ('ALCFMetis', 'metis/api/v1'),
+        ('ALCFMinerva', 'minerva/api/v1'),
+        ('ALCFTara', 'tara/api/v1'),
+    ],
+)
+def test_alcf_clusters_resolve_their_default_model(
+    monkeypatch: pytest.MonkeyPatch, simple_name: str, path: str
+) -> None:
+    monkeypatch.setenv('ALCF_ACCESS_TOKEN', 't')
+    plugin = PluginRegistry.load_plugins().language_model_providers.find_plugin(simple_name)
+    assert plugin is not None
+    provider = plugin.strategy
+
+    endpoint = provider.resolve(provider.get_default_options(), provider.get_default_model())
+
+    assert endpoint.base_url == f'{ALCF_ROOT_URL}/{path}'
+    assert endpoint.protocol == WireProtocol.OPENAI_CHAT_COMPLETIONS
+
+
+def test_alcf_lists_the_cluster_s_chat_models_that_call_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv('ALCF_ACCESS_TOKEN', 't')
+    chat = {'api_protocols': ['chat_completions'], 'tool_calling': {'supported': True}}
+    body = [
+        {'id': 'google/gemma-4-31B-it', 'framework': 'api', 'capabilities': chat},
+        {
+            'id': 'mistralai/Mixtral-8x22B-Instruct-v0.1',
+            'framework': 'api',
+            'capabilities': {'api_protocols': ['chat_completions']},
+        },
+        {'id': 'Salesforce/SFR-Embedding-Mistral', 'framework': 'api'},
+        {'id': 'dinov3', 'framework': 'dinoserver', 'capabilities': chat},
+    ]
+    recorder = _answer(monkeypatch, body)
+
+    models = _alcf(CHAT_AND_RESPONSES).list_models(ALCFOptions())
+
+    assert models == ['google/gemma-4-31B-it']
+    assert recorder.url == f'{ALCF_ROOT_URL}/tara/models'
+    assert recorder.headers['Authorization'] == 'Bearer t'
+
+
+def test_alcf_unreadable_listing_is_a_provider_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('ALCF_ACCESS_TOKEN', 't')
+    _answer(monkeypatch, {'detail': 'Not Found'})
+
+    with pytest.raises(LanguageModelProviderError, match='model list'):
+        _alcf(CHAT_AND_RESPONSES).list_models(ALCFOptions())
+
+
 # Credentials and confidentiality
 
 
 @pytest.mark.parametrize(
     ('provider', 'env_var'),
     [
+        (_alcf(CHAT_ONLY), 'ALCF_ACCESS_TOKEN'),
         (AnthropicLanguageModelProvider(), 'ANTHROPIC_API_KEY'),
         (OpenAILanguageModelProvider(), 'OPENAI_API_KEY'),
         (GoogleLanguageModelProvider(), 'GEMINI_API_KEY'),
@@ -188,6 +321,7 @@ def test_google_falls_back_to_google_api_key(monkeypatch: pytest.MonkeyPatch) ->
 @pytest.mark.parametrize(
     ('provider', 'env_var'),
     [
+        (_alcf(CHAT_ONLY), 'ALCF_ACCESS_TOKEN'),
         (ArgoLanguageModelProvider(), 'ARGO_USER'),
         (AnthropicLanguageModelProvider(), 'ANTHROPIC_API_KEY'),
         (OpenAILanguageModelProvider(), 'OPENAI_API_KEY'),
