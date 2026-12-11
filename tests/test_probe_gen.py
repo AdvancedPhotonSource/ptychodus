@@ -1051,6 +1051,90 @@ class TestGenerateAveragePatternProbeNearField:
         numpy.testing.assert_array_equal(fresnel.get_array(), fraunhofer.get_array())
 
 
+def _binned_geometry(geometry: ProbeGeometry, pitch_divisor: int) -> ProbeGeometry:
+    """The wave grid of a binning factor of 2 over *geometry*."""
+    return ProbeGeometry(
+        width_px=2 * geometry.width_px,
+        height_px=2 * geometry.height_px,
+        pixel_width_m=geometry.pixel_width_m / pitch_divisor,
+        pixel_height_m=geometry.pixel_height_m / pitch_divisor,
+    )
+
+
+class TestGenerateAveragePatternProbeOnABinnedGrid:
+    """A probe grid twice the patterns: the wave grid of a forward model that bins the
+    simulated intensity, the patterns keeping their size."""
+
+    def _patterns(self) -> numpy.ndarray:
+        coord = numpy.arange(_BACKPROP_NUM_PX) - _BACKPROP_NUM_PX // 2
+        envelope = numpy.exp(-(coord[:, None] ** 2 + coord[None, :] ** 2) / 100)
+        return envelope[numpy.newaxis]
+
+    def test_far_field_at_focus_is_the_pattern_grid_probe_zero_padded(self) -> None:
+        """Same pitch, a window twice as wide: the waist is unchanged, with no light added."""
+        data = _assembled_data(self._patterns())
+        common: dict[str, Any] = dict(
+            photon_wavelength_m=_BACKPROP_WAVELENGTH_M, detector_distance_m=_BACKPROP_DISTANCE_M
+        )
+        native = _average_pattern_probe(_sample_plane_geometry(), data, **common)
+        binned_geometry = _binned_geometry(_sample_plane_geometry(), pitch_divisor=1)
+
+        binned = _average_pattern_probe(binned_geometry, data, **common)
+
+        quarter = _BACKPROP_NUM_PX // 2
+        expected = numpy.pad(native.get_array(), ((0, 0), (quarter, quarter), (quarter, quarter)))
+        numpy.testing.assert_array_equal(binned.get_array(), expected)
+        assert binned.get_pixel_geometry() == binned_geometry.get_pixel_geometry()
+
+    def test_far_field_defocus_conserves_the_photon_count_on_the_wide_grid(self) -> None:
+        patterns = self._patterns()
+
+        binned = _average_pattern_probe(
+            _binned_geometry(_sample_plane_geometry(), pitch_divisor=1),
+            _assembled_data(patterns),
+            photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
+            detector_distance_m=_BACKPROP_DISTANCE_M,
+            defocus_distance_m=2.0e-3,
+        )
+
+        assert binned.get_array().shape[-2:] == (2 * _BACKPROP_NUM_PX, 2 * _BACKPROP_NUM_PX)
+        assert intensity(binned.get_array()[0]).sum() == pytest.approx(patterns[0].sum(), rel=1e-9)
+
+    def test_angular_spectrum_lands_on_the_finer_pitch(self) -> None:
+        patterns = self._patterns()
+        binned_geometry = _binned_geometry(_near_field_sample_geometry(), pitch_divisor=2)
+
+        binned = _average_pattern_probe(
+            binned_geometry,
+            _assembled_data(patterns),
+            photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
+            detector_distance_m=_BACKPROP_DISTANCE_M,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+        )
+
+        assert binned.get_array().shape[-2:] == (2 * _BACKPROP_NUM_PX, 2 * _BACKPROP_NUM_PX)
+        assert binned.get_pixel_geometry() == binned_geometry.get_pixel_geometry()
+        # Spline resampling of a smooth field: the photon count to interpolation error.
+        assert intensity(binned.get_array()[0]).sum() == pytest.approx(patterns[0].sum(), rel=1e-3)
+
+    def test_a_grid_that_is_not_a_whole_multiple_raises(self) -> None:
+        geometry = _sample_plane_geometry()
+        uneven = ProbeGeometry(
+            width_px=_BACKPROP_NUM_PX * 3 // 2,
+            height_px=_BACKPROP_NUM_PX * 3 // 2,
+            pixel_width_m=geometry.pixel_width_m,
+            pixel_height_m=geometry.pixel_height_m,
+        )
+
+        with pytest.raises(ValueError, match='same whole factor'):
+            _average_pattern_probe(
+                uneven,
+                _assembled_data(self._patterns()),
+                photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
+                detector_distance_m=_BACKPROP_DISTANCE_M,
+            )
+
+
 _FZP_NUM_PX = 64
 _FZP_WAVELENGTH_M = 1.24e-10
 _FZP_PROBE_PITCH_M = 8e-9

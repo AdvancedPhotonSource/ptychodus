@@ -38,7 +38,7 @@ from ptychodus.api.object import (
 )
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.preprocess.diffraction import DiffractionPrepPipeline, FilterValuesStep
-from ptychodus.api.probe import ProbeGeometry, ProbeEnsemble, resample_probe_ensemble
+from ptychodus.api.probe import ProbeGeometry, ProbeEnsemble, fit_probe_ensemble
 from ptychodus.api.probe_positions import ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
 from ptychodus.api.reconstruct import prepare_reconstruct_input
@@ -55,6 +55,7 @@ from ptychodus.cli import CancellationToken
 from ptychodus.cli._reconstruct_common import (
     estimate_incident_beam_from_assembled_data,
     generate_average_pattern_initial_probe,
+    get_simulated_intensity_binning_factor,
     invalid_count_threshold,
     resolve_flag,
     estimate_focus_object_distance_m,
@@ -206,11 +207,11 @@ def _build_initial_probe(
         logger.info('Reading the initial probe from %s', file_path)
         reader = registry.probe_file_readers.get_strategy_by_name(initial.probe_from_file.file_type)
 
-        # Resampled against *this* scan's geometry rather than once for the run: the
-        # probe pitch follows the wavelength and detector distance, and both are resolved
-        # per scan. A no-op whenever they agree, and it is what lets a warm start come
-        # from a reconstruction done at a different resolution.
-        probes = resample_probe_ensemble(reader.read(file_path), probe_geometry)
+        # Fitted to *this* scan's geometry rather than once for the run: the probe pitch
+        # follows the wavelength and detector distance, and both are resolved per scan.
+        # A no-op whenever they agree, and it is what lets a warm start come from a
+        # reconstruction done at a different resolution or on a different crop.
+        probes = fit_probe_ensemble(reader.read(file_path), probe_geometry)
 
     probe = probes.get_mean_probe()
 
@@ -429,13 +430,19 @@ def reconstruct_one_scan(
     if exit_wave_propagation.is_near_field:
         logger.debug('Magnification: %g', magnification)
 
-    probe_geometry = ProbeGeometry.from_detector(
-        assembled_data.get_pixel_geometry(),
-        assembled_data.get_image_extent(),
-        exit_wave_propagation=exit_wave_propagation,
-        wavelength_m=photon_wavelength_m,
-        detector_distance_m=detector_distance_m,
-        magnification=magnification,
+    # The pattern grid, which the defocus estimate bins against, and the wave grid the
+    # probe is built on, the binning factor times finer.
+    pattern_probe_geometry, probe_geometry = (
+        ProbeGeometry.from_detector(
+            assembled_data.get_pixel_geometry(),
+            assembled_data.get_image_extent(),
+            exit_wave_propagation=exit_wave_propagation,
+            wavelength_m=photon_wavelength_m,
+            detector_distance_m=detector_distance_m,
+            magnification=magnification,
+            binning_factor=factor,
+        )
+        for factor in (1, get_simulated_intensity_binning_factor(resolved))
     )
 
     object_geometry = compute_object_geometry(
@@ -448,7 +455,7 @@ def reconstruct_one_scan(
             assembled_data,
             positions,
             object_geometry,
-            probe_geometry,
+            pattern_probe_geometry,
             photon_wavelength_m=photon_wavelength_m,
             detector_distance_m=detector_distance_m,
             source=focus_source,

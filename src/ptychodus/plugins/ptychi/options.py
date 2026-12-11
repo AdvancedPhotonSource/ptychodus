@@ -81,7 +81,6 @@ _DATA_DERIVED_TASK_FIELDS: Final = (
     'data_options.free_space_propagation_distance_m',
     'data_options.fft_shift',
     'reconstructor_options.forward_model_options.near_field_propagator',
-    'reconstructor_options.forward_model_options.simulated_intensity_binning_factor',
     'object_options.pixel_size_m',
     'object_options.pixel_size_aspect_ratio',
     'object_options.slice_spacings_m',

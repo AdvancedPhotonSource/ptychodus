@@ -729,7 +729,6 @@ _PRODUCT_DERIVED_FIELDS = [
         'reconstructor_options.forward_model_options.near_field_propagator',
         NearFieldPropagators.UNSELECTED,
     ),
-    ('reconstructor_options.forward_model_options.simulated_intensity_binning_factor', 1),
     ('probe_options.power_constraint.probe_power', PROBE_PHOTON_COUNT),
     # None means "inherit the object value": the test product's probe and object
     # sampling agree, and writing None is what keeps pty-chi's no-resampling
@@ -1609,3 +1608,215 @@ def test_reconstruct_refuses_an_undersampled_declaration_before_running() -> Non
 
     with pytest.raises(ValueError, match='undersampled'):
         next(reconstruct_with_ptychi(parameters, _aligned_for(parameters), 1))
+
+
+# --- simulated_intensity_binning_factor -------------------------------------
+
+
+def _binned_options(binning_factor: int) -> LSQMLOptions:
+    options = LSQMLOptions()
+    options.reconstructor_options.forward_model_options.simulated_intensity_binning_factor = (
+        binning_factor
+    )
+    return options
+
+
+def _binned_propagation_input(
+    exit_wave_propagation: ExitWavePropagation,
+    *,
+    angular_spectrum_sampling_number: float,
+    binning_factor: int = 2,
+) -> ReconstructInput:
+    """A matched product on the wave grid of *binning_factor*, its patterns on the 8 px
+    detector, at a binned angular-spectrum sampling number ``N p^2 / (lambda z_d U)``."""
+    wavelength_m = energy_eV_to_wavelength_m(PHOTON_ENERGY_EV)
+    detector_distance_m = (
+        PROBE_WIDTH_PX
+        * _DETECTOR_PITCH_M**2
+        / (wavelength_m * binning_factor * angular_spectrum_sampling_number)
+    )
+    detector_pixel_geometry = PixelGeometry(width_m=_DETECTOR_PITCH_M, height_m=_DETECTOR_PITCH_M)
+    object_pixel_geometry = compute_object_plane_pixel_geometry(
+        detector_pixel_geometry,
+        ImageExtent(width_px=PROBE_WIDTH_PX, height_px=PROBE_HEIGHT_PX),
+        exit_wave_propagation=exit_wave_propagation,
+        wavelength_m=wavelength_m,
+        detector_distance_m=detector_distance_m,
+        magnification=1.0,
+        binning_factor=binning_factor,
+    )
+    parameters = _reconstruct_input(
+        exit_wave_propagation=exit_wave_propagation,
+        pixel_m=object_pixel_geometry.width_m,
+        distance_m=detector_distance_m,
+    )
+    probes = ProbeEnsemble(
+        array=numpy.ones(
+            (1, 1, binning_factor * PROBE_HEIGHT_PX, binning_factor * PROBE_WIDTH_PX),
+            dtype=complex,
+        ),
+        opr_weights=None,
+        pixel_geometry=object_pixel_geometry,
+    )
+    return dataclasses.replace(
+        parameters,
+        product=dataclasses.replace(parameters.product, probes=probes),
+        detector_pixel_geometry=detector_pixel_geometry,
+    )
+
+
+def _verify_binned(parameters: ReconstructInput, binning_factor: int = 2) -> None:
+    aligned = align_task_options_with_product(_binned_options(binning_factor), parameters.product)
+    verify_exit_wave_propagation(aligned, parameters)
+
+
+def test_alignment_keeps_the_callers_binning_factor() -> None:
+    aligned = align_task_options_with_product(_binned_options(2), _make_reconstruct_input().product)
+
+    assert (
+        aligned.reconstructor_options.forward_model_options.simulated_intensity_binning_factor == 2
+    )
+
+
+@pytest.mark.parametrize(
+    'exit_wave_propagation',
+    [ExitWavePropagation.ANGULAR_SPECTRUM, ExitWavePropagation.FRESNEL_TRANSFORM],
+)
+def test_a_product_built_for_the_binning_factor_passes(
+    exit_wave_propagation: ExitWavePropagation,
+) -> None:
+    _verify_binned(
+        _binned_propagation_input(exit_wave_propagation, angular_spectrum_sampling_number=4.0)
+    )
+
+
+def test_a_probe_on_the_pattern_grid_is_refused_when_binning() -> None:
+    parameters = _propagation_input(
+        ExitWavePropagation.ANGULAR_SPECTRUM, angular_spectrum_sampling_number=4.0
+    )
+
+    with pytest.raises(ValueError, match='must be 2 times the 8x8 px patterns, 16x16 px'):
+        _verify_binned(parameters)
+
+
+def test_an_undersampled_binned_grid_names_its_crop_in_detector_pixels() -> None:
+    """The minimum wave grid is 26 px, which the patterns would need cropped to 13."""
+    parameters = _binned_propagation_input(
+        ExitWavePropagation.ANGULAR_SPECTRUM, angular_spectrum_sampling_number=0.64
+    )
+
+    with pytest.raises(ValueError, match='undersampled') as excinfo:
+        _verify_binned(parameters)
+
+    assert '13 x 13 pixels' in str(excinfo.value)
+
+
+def _binning_task_options(binning_factor: int, distance_m: float) -> LSQMLOptions:
+    options = _binned_options(binning_factor)
+    options.data_options.free_space_propagation_distance_m = distance_m
+
+    if math.isfinite(distance_m):
+        options.reconstructor_options.forward_model_options.near_field_propagator = (
+            NearFieldPropagators.FRESNEL_TRANSFORM
+        )
+
+    return options
+
+
+def _is_reflection_symmetric(binned: numpy.ndarray) -> bool:
+    """Whether ``binned[i] == binned[-i]`` on both axes, which for an even extent is also
+    symmetry about the centre pixel ``N // 2``, to pty-chi's single precision."""
+    reflected = numpy.roll(numpy.flip(binned, axis=(-2, -1)), 1, axis=(-2, -1))
+    return bool(numpy.allclose(binned, reflected, rtol=0.0, atol=1.0e-5 * binned.max()))
+
+
+@pytest.mark.parametrize('binning_factor', [2, 3])
+@pytest.mark.parametrize(
+    'distance_m',
+    [
+        pytest.param(math.inf, id='fraunhofer'),
+        pytest.param(1.0, id='fresnel-transform'),
+        pytest.param(-1.0, id='fresnel-transform-negative-distance'),
+    ],
+)
+def test_the_binning_phase_ramp_centres_ptychis_binned_detector(
+    binning_factor: int, distance_m: float
+) -> None:
+    """A probe symmetric about its beam axis must bin symmetrically about the detector pixel
+    on that axis, as a detector does; pty-chi's blocks open at that pixel instead."""
+    from ptychi.image_proc import sum_bin_2d
+    from ptychi.propagate import (
+        FourierPropagator,
+        FresnelTransformPropagator,
+        WavefieldPropagatorParameters,
+    )
+
+    from ptychodus.plugins.ptychi.task import _get_binning_phase_ramp
+
+    wave_px = binning_factor * PROBE_WIDTH_PX
+    options = _binning_task_options(binning_factor, distance_m)
+    propagator = (
+        FourierPropagator()
+        if math.isinf(distance_m)
+        else FresnelTransformPropagator(
+            WavefieldPropagatorParameters.create_simple(
+                wavelength_m=1.0e-10,
+                width_px=wave_px,
+                height_px=wave_px,
+                pixel_width_m=1.0e-8,
+                pixel_height_m=1.0e-8,
+                propagation_distance_m=distance_m,
+            )
+        )
+    )
+    coord = numpy.arange(wave_px) - wave_px // 2
+    probe = numpy.exp(-(coord[:, None] ** 2 + coord[None, :] ** 2) / 8.0).astype(complex)
+    ramp = _get_binning_phase_ramp(options, wave_px, wave_px)
+    assert ramp is not None
+
+    def binned_intensity(wavefield: numpy.ndarray) -> numpy.ndarray:
+        out = propagator.propagate_forward(torch.from_numpy(wavefield))
+        return sum_bin_2d(torch.abs(out) ** 2, binning_factor).numpy()
+
+    assert _is_reflection_symmetric(binned_intensity(probe * ramp))
+    assert not _is_reflection_symmetric(binned_intensity(probe))
+
+
+def test_no_binning_needs_no_compensation() -> None:
+    from ptychodus.plugins.ptychi.task import (
+        _get_binning_phase_ramp,
+        _get_binning_position_offset_px,
+    )
+
+    for distance_m in (math.inf, 1.0):
+        options = _binning_task_options(1, distance_m)
+        assert _get_binning_phase_ramp(options, 16, 16) is None
+        assert _get_binning_position_offset_px(options) == 0.0
+
+
+def test_the_angular_spectrum_offsets_positions_rather_than_the_probe() -> None:
+    from ptychodus.plugins.ptychi.task import (
+        _from_ptychi_positions_px,
+        _get_binning_phase_ramp,
+        _get_binning_position_offset_px,
+        _to_ptychi_positions_px,
+    )
+
+    options = _binned_options(3)
+    options.data_options.free_space_propagation_distance_m = 1.0
+    options.reconstructor_options.forward_model_options.near_field_propagator = (
+        NearFieldPropagators.ANGULAR_SPECTRUM
+    )
+    probes = _make_reconstruct_input().product.probes
+    x_px, y_px = numpy.array([3.25, 7.5]), numpy.array([-1.0, 4.75])
+
+    offset_px = _get_binning_position_offset_px(options)
+    round_trip = _from_ptychi_positions_px(
+        *_to_ptychi_positions_px(x_px, y_px, probes, binning_offset_px=offset_px),
+        probes,
+        binning_offset_px=offset_px,
+    )
+
+    assert offset_px == 1.0
+    assert _get_binning_phase_ramp(options, 24, 24) is None
+    numpy.testing.assert_allclose(round_trip, (x_px, y_px), rtol=0.0, atol=1.0e-12)

@@ -1632,6 +1632,63 @@ class TestComputeObjectPlanePixelGeometry:
         )
         assert pixel_geometry.width_m == pytest.approx(75e-6 / 1e4)
 
+    @pytest.mark.parametrize('exit_wave_propagation', list(ExitWavePropagation))
+    def test_inverts_to_the_detector_pitch_when_binned(
+        self, exit_wave_propagation: ExitWavePropagation
+    ) -> None:
+        object_pixel_geometry = compute_object_plane_pixel_geometry(
+            _CONE_DETECTOR,
+            _SOFT_EXTENT,
+            exit_wave_propagation=exit_wave_propagation,
+            binning_factor=3,
+            **_CONE_KWARGS,
+        )
+        detector_pixel_geometry = compute_detector_pixel_geometry(
+            object_pixel_geometry,
+            _SOFT_EXTENT,
+            exit_wave_propagation=exit_wave_propagation,
+            binning_factor=3,
+            **_CONE_KWARGS,
+        )
+        assert detector_pixel_geometry.width_m == pytest.approx(_CONE_DETECTOR.width_m)
+        assert detector_pixel_geometry.height_m == pytest.approx(_CONE_DETECTOR.height_m)
+
+    @pytest.mark.parametrize(
+        ('exit_wave_propagation', 'pitch_divisor'),
+        [
+            (ExitWavePropagation.FRAUNHOFER, 1),
+            (ExitWavePropagation.FRESNEL_TRANSFORM, 1),
+            (ExitWavePropagation.ANGULAR_SPECTRUM, 4),
+        ],
+    )
+    def test_binning_divides_only_the_angular_spectrum_pitch(
+        self, exit_wave_propagation: ExitWavePropagation, pitch_divisor: int
+    ) -> None:
+        """The Fourier relation lambda z / (U N * p / U) is unchanged; the angular spectrum
+        keeps the window and samples it U times finer."""
+        unbinned, binned = (
+            compute_object_plane_pixel_geometry(
+                _CONE_DETECTOR,
+                _SOFT_EXTENT,
+                exit_wave_propagation=exit_wave_propagation,
+                binning_factor=binning_factor,
+                **_CONE_KWARGS,
+            )
+            for binning_factor in (1, 4)
+        )
+        assert binned.width_m == pytest.approx(unbinned.width_m / pitch_divisor)
+        assert binned.height_m == pytest.approx(unbinned.height_m / pitch_divisor)
+
+    def test_refuses_a_binning_factor_below_one(self) -> None:
+        with pytest.raises(ValueError, match='at least 1'):
+            compute_object_plane_pixel_geometry(
+                _CONE_DETECTOR,
+                _SOFT_EXTENT,
+                exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+                binning_factor=0,
+                **_CONE_KWARGS,
+            )
+
 
 class TestComputeSamplingNumbers:
     def test_soft_xray_geometry_is_undersampled(self) -> None:

@@ -118,6 +118,7 @@ __all__ = [
     'estimate_dataset_beam_center',
     'estimate_incident_beam_from_assembled_data',
     'find_options_document',
+    'get_simulated_intensity_binning_factor',
     'invalid_count_threshold',
     'is_main_process',
     'load_trained_model',
@@ -524,15 +525,17 @@ def resolve_crop_region(
     value_filter: FilterValuesStep | None,
     corrections: DetectorCorrections | None = None,
     warm_start_extent: ImageExtent | None = None,
+    binning_factor: int = 1,
     subject: str = 'dataset',
 ) -> CropRegion | None:
     """The detector region to read, or None to read the whole frame.
 
     `crop_extent_px` is a square side in pixels, ``auto`` to estimate one, ``full`` to read
     the whole frame, or None when none was asked for. None takes `warm_start_extent`, the
-    extent of an initial probe read from a file, which the patterns must match; without one
-    it is ``auto``. Every extent but ``full`` is centered on the beam center, taken from the
-    arguments, then the file, then an estimate from the data.
+    extent of an initial probe read from a file, divided by `binning_factor`: the probe
+    grid is that many times the patterns. Without one it is ``auto``. Every extent but
+    ``full`` is centered on the beam center, taken from the arguments, then the file, then
+    an estimate from the data.
 
     An ``auto`` extent is the smallest power-of-two square about the beam center that holds
     the signal above the noise floor of the mean pattern, capped at the largest that fits.
@@ -544,7 +547,24 @@ def resolve_crop_region(
     `subject` names what the beam center is estimated over, for the two log lines that say
     so: a caller that settles one region for a whole run of scans is not summarizing the
     same thing as a caller handling a single dataset.
+
+    Raises:
+        ValueError: if a crop runs off the detector, an explicit ``auto`` finds no extent,
+            or the crop would come from a `warm_start_extent` that `binning_factor` does
+            not divide.
     """
+    if crop_extent_px is None and warm_start_extent is not None:
+        if (
+            warm_start_extent.width_px % binning_factor
+            or warm_start_extent.height_px % binning_factor
+        ):
+            raise ValueError(
+                f'The {warm_start_extent.width_px}x{warm_start_extent.height_px} px initial '
+                f'probe is not a whole multiple of the simulated_intensity_binning_factor '
+                f'{binning_factor}, so it sets no crop. Give a probe that is, or '
+                '--crop-extent-px.'
+            )
+
     if crop_extent_px == 'full':
         logger.info('Reading the whole detector frame')
         return None
@@ -571,7 +591,10 @@ def resolve_crop_region(
     logger.info('Beam center: (%d, %d) from %s', beam_center.x_px, beam_center.y_px, center_source)
 
     if crop_extent_px is None and warm_start_extent is not None:
-        extent = warm_start_extent
+        extent = ImageExtent(
+            width_px=warm_start_extent.width_px // binning_factor,
+            height_px=warm_start_extent.height_px // binning_factor,
+        )
         logger.info(
             'Crop extent: %dx%d px from the initial probe file',
             extent.width_px,
@@ -915,6 +938,19 @@ def require_ptychi_options(resolved: ResolvedReconstruction) -> PtyChiOptions:
         )
 
     return resolved.options
+
+
+def get_simulated_intensity_binning_factor(resolved: ResolvedReconstruction) -> int:
+    """pty-chi's `simulated_intensity_binning_factor`: the probe grid is that many times the
+    patterns along each axis (:meth:`ptychodus.api.probe.ProbeGeometry.from_detector`).
+
+    Raises:
+        OptionsError: if `resolved` names another library.
+    """
+    forward_model_options = require_ptychi_options(
+        resolved
+    ).task.reconstructor_options.forward_model_options
+    return int(forward_model_options.simulated_intensity_binning_factor)
 
 
 def resolve_ptychi_reconstruction(

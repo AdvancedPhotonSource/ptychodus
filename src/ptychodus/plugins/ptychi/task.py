@@ -49,7 +49,7 @@ import ptychi.api
 from ptychi.api import NearFieldPropagators, ObjectPosOriginCoordsMethods
 from ptychi.api.options.task import PtychographyTaskOptions
 
-from ptychodus.api.constants import format_length
+from ptychodus.api.constants import TWO_PI_J, format_length
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
 from ptychodus.api.object import Object, ObjectPosition
 from ptychodus.api.probe import ProbeEnsemble
@@ -334,8 +334,78 @@ def _detector_response(
     return (gain, offset), valid_pixel_mask
 
 
+def _get_binning_factor(task_options: PtychographyTaskOptions) -> int:
+    return int(
+        task_options.reconstructor_options.forward_model_options.simulated_intensity_binning_factor
+    )
+
+
+def _get_binning_offset_px(task_options: PtychographyTaskOptions) -> float:
+    """How far pty-chi's binned detector pixel lies past the one ptychodus centres, in
+    wave-grid samples.
+
+    pty-chi bins in its propagator's output order, each ``U x U`` block opening at the
+    zero frequency (Fraunhofer) or the grid centre (the near-field propagators), so the
+    block centre lies ``(U - 1) / 2`` samples beyond it. A detector pixel is centred on
+    the beam axis.
+    """
+    return (_get_binning_factor(task_options) - 1) / 2
+
+
+def _is_angular_spectrum(task_options: PtychographyTaskOptions) -> bool:
+    forward_model_options = task_options.reconstructor_options.forward_model_options
+    return bool(
+        math.isfinite(task_options.data_options.free_space_propagation_distance_m)
+        and forward_model_options.near_field_propagator == NearFieldPropagators.ANGULAR_SPECTRUM
+    )
+
+
+def _get_binning_phase_ramp(
+    task_options: PtychographyTaskOptions, height_px: int, width_px: int
+) -> ComplexArrayType | None:
+    """The probe phase ramp that centres pty-chi's binned detector, or None if none is needed.
+
+    Under Fraunhofer and the Fresnel transform the detector samples the Fourier transform of
+    the exit wave, so displacing it by :func:`_get_binning_offset_px` samples is a linear
+    phase across the exit wave, which the probe carries. Multiplying a probe by this ramp
+    moves it into pty-chi's frame, and by its conjugate back. The Fresnel transform at a
+    negative distance reverses its Fourier exponent, and with it the ramp. The angular
+    spectrum shifts instead; see :func:`_get_binning_position_offset_px`.
+    """
+    offset_px = _get_binning_offset_px(task_options)
+
+    if offset_px == 0.0 or _is_angular_spectrum(task_options):
+        return None
+
+    if task_options.data_options.free_space_propagation_distance_m < 0.0:
+        offset_px = -offset_px
+
+    y = (numpy.arange(height_px) - height_px // 2) / height_px
+    x = (numpy.arange(width_px) - width_px // 2) / width_px
+    return numpy.exp(TWO_PI_J * offset_px * numpy.add.outer(y, x))
+
+
+def _get_binning_position_offset_px(task_options: PtychographyTaskOptions) -> float:
+    """The object-pixel offset that keeps an angular-spectrum object registered under binning.
+
+    The angular spectrum is shift invariant, so pty-chi's displaced detector pixel shifts
+    the exit wave by :func:`_get_binning_offset_px` wave-grid samples, which are object
+    pixels here. pty-chi cuts patch pixel ``r`` from object pixel ``c - (N - 1) / 2 + r``,
+    so positions that much smaller leave the object where it was; the probe takes up the
+    shift. Zero for the other propagations, whose detector displacement is a phase.
+    """
+    if not _is_angular_spectrum(task_options):
+        return 0.0
+
+    return _get_binning_offset_px(task_options)
+
+
 def _to_ptychi_positions_px(
-    x_px: RealArrayType, y_px: RealArrayType, probes: ProbeEnsemble
+    x_px: RealArrayType,
+    y_px: RealArrayType,
+    probes: ProbeEnsemble,
+    *,
+    binning_offset_px: float = 0.0,
 ) -> tuple[RealArrayType, RealArrayType]:
     """Object-pixel positions of the beam axis, in the frame pty-chi places probes in.
 
@@ -346,15 +416,28 @@ def _to_ptychi_positions_px(
     less twice the offset: the absolute centre is then the midpoint, the axis lands on
     the position, and pty-chi's integer snap, ``positions.round() + origin``, cuts the
     patch at the corner ``axis - N // 2`` whatever the position's parity.
+
+    *binning_offset_px*, from :func:`_get_binning_position_offset_px`, is subtracted
+    besides.
     """
-    return x_px - 2 * probes.axis_offset_x_px, y_px - 2 * probes.axis_offset_y_px
+    return (
+        x_px - 2 * probes.axis_offset_x_px - binning_offset_px,
+        y_px - 2 * probes.axis_offset_y_px - binning_offset_px,
+    )
 
 
 def _from_ptychi_positions_px(
-    x_px: RealArrayType, y_px: RealArrayType, probes: ProbeEnsemble
+    x_px: RealArrayType,
+    y_px: RealArrayType,
+    probes: ProbeEnsemble,
+    *,
+    binning_offset_px: float = 0.0,
 ) -> tuple[RealArrayType, RealArrayType]:
     """The inverse of :func:`_to_ptychi_positions_px`."""
-    return x_px + 2 * probes.axis_offset_x_px, y_px + 2 * probes.axis_offset_y_px
+    return (
+        x_px + 2 * probes.axis_offset_x_px + binning_offset_px,
+        y_px + 2 * probes.axis_offset_y_px + binning_offset_px,
+    )
 
 
 def align_task_options_with_product(
@@ -389,9 +472,11 @@ def align_task_options_with_product(
     overwritten with a warning, as any other product-derived field would be. A Fraunhofer
     product whose geometry needs the Fresnel transform warns separately and is not
     corrected. `near_field_propagator` names the declared propagator, which pty-chi then
-    runs, and `simulated_intensity_binning_factor` stays at one, the probe grid being the
-    detector's. Whether the product is sampled for its propagator is checked where the
-    patterns are at hand, by :func:`verify_exit_wave_propagation`.
+    runs. `simulated_intensity_binning_factor` is the caller's: a product built for a
+    factor ``U`` has a probe ``U`` times the patterns
+    (:meth:`ptychodus.api.probe.ProbeGeometry.from_detector`). Whether the product is
+    sampled for its propagator, and built for the factor, is checked where the patterns
+    are at hand, by :func:`verify_exit_wave_propagation`.
 
     Two more options follow the propagation, and they are different kinds of thing.
     `fft_shift` is product-derived in both directions: ptychodus stores patterns with
@@ -471,7 +556,6 @@ def align_task_options_with_product(
 
     forward_model_options = aligned.reconstructor_options.forward_model_options
     _overwrite(forward_model_options, 'near_field_propagator', near_field_propagator)
-    _overwrite(forward_model_options, 'simulated_intensity_binning_factor', 1)
 
     # Fraunhofer compares against a plain FFT, whose DC sits at a corner; the Fresnel
     # transform and the angular spectrum are centered, with no DC corner to roll to.
@@ -507,16 +591,20 @@ def verify_exit_wave_propagation(
     """Raise unless the product is consistent with, and sampled for, its declared propagation.
 
     pty-chi has no detector pitch: it propagates the probe grid with the propagator
-    :func:`align_task_options_with_product` selected. Two checks hold that grid to the
-    patterns.
+    :func:`align_task_options_with_product` selected, and sums ``U x U`` blocks of the
+    simulated intensity for a `simulated_intensity_binning_factor` ``U``. Three checks hold
+    that grid to the patterns.
 
-    First, given the detector pitch of the patterns, the pitch the declaration implies for
+    First, for ``U`` above one, the probe must be exactly ``U`` times the patterns, the
+    grid :meth:`ptychodus.api.probe.ProbeGeometry.from_detector` builds for the factor.
+
+    Second, given the detector pitch of the patterns, the pitch the declaration implies for
     the probe grid (:func:`ptychodus.api.propagate.compute_detector_pixel_geometry`) must
     match it within *pitch_rel_tol*. A mismatch means the object pitch belongs to another
     propagation -- a declaration changed after the arrays were built, say. It raises for
     the Fresnel transform and the angular spectrum, and only warns for Fraunhofer.
 
-    Second, for the Fresnel transform and the angular spectrum, every sampling number
+    Third, for the Fresnel transform and the angular spectrum, every sampling number
     (:func:`ptychodus.api.propagate.compute_sampling_numbers`) must reach one, within
     *sampling_rel_tol*; below it the propagator undersamples the detector plane.
 
@@ -526,7 +614,31 @@ def verify_exit_wave_propagation(
     metadata = product.metadata
     exit_wave_propagation = metadata.exit_wave_propagation
     probe_geometry = product.probes.get_geometry()
-    extent = ImageExtent(width_px=probe_geometry.width_px, height_px=probe_geometry.height_px)
+    binning_factor = _get_binning_factor(task_options)
+
+    if binning_factor > 1:
+        pattern_height_px, pattern_width_px = parameters.diffraction_patterns.shape[-2:]
+        binned_width_px = binning_factor * pattern_width_px
+        binned_height_px = binning_factor * pattern_height_px
+
+        if (probe_geometry.width_px, probe_geometry.height_px) != (
+            binned_width_px,
+            binned_height_px,
+        ):
+            raise ValueError(
+                f'With simulated_intensity_binning_factor {binning_factor}, the probe of '
+                f'product "{metadata.name}" must be {binning_factor} times the '
+                f'{pattern_width_px}x{pattern_height_px} px patterns, '
+                f'{binned_width_px}x{binned_height_px} px, but it is '
+                f'{probe_geometry.width_px}x{probe_geometry.height_px} px. Prepare the product '
+                'with this options document so that its probe is built on that grid.'
+            )
+
+    # The detector the probe grid simulates, U times finer than the patterns.
+    extent = ImageExtent(
+        width_px=probe_geometry.width_px // binning_factor,
+        height_px=probe_geometry.height_px // binning_factor,
+    )
     wavelength_m = metadata.photon_wavelength_m
     detector_distance_m = metadata.detector_distance_m
     magnification = metadata.magnification
@@ -539,6 +651,7 @@ def verify_exit_wave_propagation(
             wavelength_m=wavelength_m,
             detector_distance_m=detector_distance_m,
             magnification=magnification,
+            binning_factor=binning_factor,
         )
     except ZeroDivisionError:
         logger.debug('Product geometry is degenerate; skipping the propagation check.')
@@ -588,6 +701,7 @@ def verify_exit_wave_propagation(
             wavelength_m=wavelength_m,
             detector_distance_m=detector_distance_m,
             magnification=magnification,
+            binning_factor=binning_factor,
         )
     except ZeroDivisionError:
         logger.debug('Product geometry is degenerate; skipping the sampling check.')
@@ -607,13 +721,14 @@ def verify_exit_wave_propagation(
         wavelength_m=wavelength_m,
         detector_distance_m=detector_distance_m,
         magnification=magnification,
+        binning_factor=binning_factor,
         rel_tol=sampling_rel_tol,
     )
     remedies = [
         f'bin the patterns by at least {math.ceil(1.0 / least_sampling_number)}, at the cost '
         'of resolution',
-        f'crop them to at least {minimum_extent.width_px} x {minimum_extent.height_px} '
-        'pixels, if the detector has them',
+        f'crop them to at least {minimum_extent.width_px // binning_factor} x '
+        f'{minimum_extent.height_px // binning_factor} pixels, if the detector has them',
     ]
 
     if exit_wave_propagation.is_near_field:
@@ -625,6 +740,7 @@ def verify_exit_wave_propagation(
                 wavelength_m=wavelength_m,
                 detector_distance_m=detector_distance_m,
                 magnification=magnification,
+                binning_factor=binning_factor,
             )
         )
 
@@ -692,7 +808,14 @@ def reconstruct_with_ptychi(
 
     A background and flat field the patterns carry uncorrected become pty-chi's detector
     response, ``intensity * gain + offset``; see :func:`_detector_response`, which
-    *flat_field_floor* is passed to."""
+    *flat_field_floor* is passed to.
+
+    With a `simulated_intensity_binning_factor` ``U`` above one, pty-chi's binned detector
+    pixel lies ``(U - 1) / 2`` wave-grid samples off the beam axis
+    (:func:`_get_binning_offset_px`). Under Fraunhofer and the Fresnel transform the probe
+    crosses with the compensating phase ramp both ways, so it comes back without one.
+    Under the angular spectrum the positions cross offset instead, which keeps the object
+    registered to them, and the probe comes back translated by that offset."""
     from ptychi.api.task import PtychographyTask
 
     # A hand-built options object that skipped alignment. pty-chi neither validates
@@ -720,11 +843,19 @@ def reconstruct_with_ptychi(
 
     # pty-chi stores probe positions in object pixel units; ptychodus stores
     # them in meters. The output path below applies the inverse mapping.
+    binning_position_offset_px = _get_binning_position_offset_px(task_options)
     position_x_px, position_y_px = _to_ptychi_positions_px(
         object_geometry.map_probe_positions_to_object_x_px(product_in.probe_positions),
         object_geometry.map_probe_positions_to_object_y_px(product_in.probe_positions),
         product_in.probes,
+        binning_offset_px=binning_position_offset_px,
     )
+
+    probe_data = product_in.probes.get_array()
+    binning_phase_ramp = _get_binning_phase_ramp(task_options, *probe_data.shape[-2:])
+
+    if binning_phase_ramp is not None:
+        probe_data = probe_data * binning_phase_ramp
 
     # Task data goes in as keyword arguments; passing it through the *Options
     # objects still works but is deprecated and warns per field.
@@ -732,7 +863,7 @@ def reconstruct_with_ptychi(
         task_options,
         diffraction_data=parameters.diffraction_patterns,
         object_data=object_in.get_array(),
-        probe_data=product_in.probes.get_array(),
+        probe_data=probe_data,
         probe_position_x_px=position_x_px,
         probe_position_y_px=position_y_px,
         opr_mode_weights_data=_initial_opr_mode_weights(product_in.probes),
@@ -770,6 +901,10 @@ def reconstruct_with_ptychi(
             probe_array: ComplexArrayType = numpy.array(
                 task.get_data_to_cpu('probe', as_numpy=True), dtype=complex
             )
+
+            if binning_phase_ramp is not None:
+                probe_array *= numpy.conj(binning_phase_ramp)
+
             probe_out = ProbeEnsemble(
                 array=probe_array,
                 opr_weights=numpy.array(task.get_data_to_cpu('opr_mode_weights', as_numpy=True)),
@@ -780,6 +915,7 @@ def reconstruct_with_ptychi(
                 numpy.asarray(task.get_probe_positions_x(as_numpy=True), dtype=numpy.float64),
                 numpy.asarray(task.get_probe_positions_y(as_numpy=True), dtype=numpy.float64),
                 product_in.probes,
+                binning_offset_px=binning_position_offset_px,
             )
             corrected_probe_positions: list[ProbePosition] = list()
 

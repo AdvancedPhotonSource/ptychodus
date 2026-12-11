@@ -139,6 +139,11 @@ def compute_near_field_pixel_geometry(
     )
 
 
+def _check_binning_factor(binning_factor: int) -> None:
+    if binning_factor < 1:
+        raise ValueError(f'Binning factor must be at least 1; got {binning_factor}.')
+
+
 def compute_object_plane_pixel_geometry(
     detector_pixel_geometry: PixelGeometry,
     detector_extent: ImageExtent,
@@ -147,6 +152,7 @@ def compute_object_plane_pixel_geometry(
     wavelength_m: float,
     detector_distance_m: float,
     magnification: float,
+    binning_factor: int = 1,
 ) -> PixelGeometry:
     """Object-plane pixel geometry the detector sampling implies under a declared propagation.
 
@@ -155,13 +161,26 @@ def compute_object_plane_pixel_geometry(
     so the magnification cancels. The angular spectrum projects the detector pixel back
     through the cone, which involves no wavelength or distance.
 
+    *binning_factor* ``U`` is the number of simulated wave-grid samples per detector pixel
+    and axis: the wave grid is the detector simulated at ``U`` times the pixels and ``1 /
+    U`` of the pitch, and *detector_extent* stays the detector's. The Fourier relation is
+    then unchanged, ``lambda z / (U N p / U)``, while the angular spectrum divides the
+    pitch by ``U``.
+
     Raises:
+        ValueError: for a binning factor below one.
         ZeroDivisionError: from :func:`compute_far_field_pixel_geometry` or
             :func:`compute_near_field_pixel_geometry` on a degenerate geometry.
     """
+    _check_binning_factor(binning_factor)
+
     if exit_wave_propagation.is_near_field:
+        simulated_pixel_geometry = PixelGeometry(
+            width_m=detector_pixel_geometry.width_m / binning_factor,
+            height_m=detector_pixel_geometry.height_m / binning_factor,
+        )
         return compute_near_field_pixel_geometry(
-            detector_pixel_geometry, magnification=magnification
+            simulated_pixel_geometry, magnification=magnification
         )
 
     return compute_far_field_pixel_geometry(
@@ -180,18 +199,23 @@ def compute_detector_pixel_geometry(
     wavelength_m: float,
     detector_distance_m: float,
     magnification: float,
+    binning_factor: int = 1,
 ) -> PixelGeometry:
     """Detector pixel geometry an object-plane sampling implies; the inverse of
-    :func:`compute_object_plane_pixel_geometry`.
+    :func:`compute_object_plane_pixel_geometry`, whose *extent* and *binning_factor* it
+    takes.
 
     Raises:
+        ValueError: for a binning factor below one.
         ZeroDivisionError: on a degenerate geometry, for the reason
             :func:`compute_far_field_pixel_geometry` gives.
     """
+    _check_binning_factor(binning_factor)
+
     if exit_wave_propagation.is_near_field:
         return PixelGeometry(
-            width_m=object_pixel_geometry.width_m * magnification,
-            height_m=object_pixel_geometry.height_m * magnification,
+            width_m=object_pixel_geometry.width_m * magnification * binning_factor,
+            height_m=object_pixel_geometry.height_m * magnification * binning_factor,
         )
 
     # The Fourier relation is its own inverse.
@@ -240,8 +264,7 @@ def compute_sampling_numbers(
     if exit_wave_propagation is ExitWavePropagation.FRAUNHOFER:
         raise ValueError('Fraunhofer propagation has no sampling number.')
 
-    if binning_factor < 1:
-        raise ValueError(f'Binning factor must be at least 1; got {binning_factor}.')
+    _check_binning_factor(binning_factor)
 
     propagation_m2 = wavelength_m * abs(detector_distance_m)
 

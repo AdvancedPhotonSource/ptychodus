@@ -111,6 +111,7 @@ from ptychodus.cli._reconstruct_common import (
     add_options_argument,
     add_print_options_argument,
     default_reconstruction,
+    get_simulated_intensity_binning_factor,
     invalid_count_threshold,
     ptychi_reconstruction,
     read_reconstruction,
@@ -462,7 +463,8 @@ def reconstruct_batch_lamni(
             settings.diffraction.bad_pixels_file_type
         ).read(settings.diffraction.bad_pixels_file)
 
-    # The initial probe file's extent is the crop when crop_extent_px is unset.
+    # The initial probe file's extent, over the binning factor, is the crop when
+    # crop_extent_px is unset.
     warm_start_extent: ImageExtent | None = None
 
     if settings.initial_probe.probe_source == 'file':
@@ -511,6 +513,7 @@ def reconstruct_batch_lamni(
         bad_pixels=bad_pixels,
         value_filter=value_filter,
         warm_start_extent=warm_start_extent,
+        binning_factor=get_simulated_intensity_binning_factor(resolved),
         subject='first scan',
     )
     del first_dataset, bad_pixels

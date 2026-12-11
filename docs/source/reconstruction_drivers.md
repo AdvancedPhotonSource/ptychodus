@@ -44,7 +44,7 @@ Only one member of a multi-file detector series need be named; the reader globs 
 The remaining arguments fall into four groups.
 
 `--crop-extent-px`, `--beam-center-x-px`, `--beam-center-y-px`
-: Cut a square region out of each raw frame about the beam centre. The centre comes from the flags, then from the data file when it records one, and is estimated from the patterns otherwise. Cropping is usually what decides reconstruction time, since it sets the array size. Left out, the crop is the extent of `--probe-file` when one is given, so a warm start from an earlier scan matches it; otherwise it is `auto`, the smallest power-of-two side that holds the mean pattern's signal above its noise floor, capped at the largest that fits. When nothing rises above the noise floor, an omitted crop reads the whole frame with a warning, while an explicit `auto` is an error. Pass a side in pixels to choose one, or `full` to read the whole frame. `crop_extent_px` in a batch settings file takes the same values and behaves the same way, sized from `initial_probe.probe_from_file` when left out.
+: Cut a square region out of each raw frame about the beam centre. The centre comes from the flags, then from the data file when it records one, and is estimated from the patterns otherwise. Cropping is usually what decides reconstruction time, since it sets the array size. Left out, the crop is the extent of `--probe-file` when one is given, divided by the [binning factor](#reconstructing-on-a-finer-grid), so a warm start from an earlier scan matches it; otherwise it is `auto`, the smallest power-of-two side that holds the mean pattern's signal above its noise floor, capped at the largest that fits. When nothing rises above the noise floor, an omitted crop reads the whole frame with a warning, while an explicit `auto` is an error. Pass a side in pixels to choose one, or `full` to read the whole frame. `crop_extent_px` in a batch settings file takes the same values and behaves the same way, sized from `initial_probe.probe_from_file` when left out.
 
 `--detector-distance-m`, `--photon-energy-eV`, `--detector-pixel-size-m`, `--probe-photon-count`, `--tomography-angle-deg`
 : Override metadata the data file records wrongly or not at all. Each is used only when given. The last three are offered only by the commands whose file layout needs them.
@@ -160,6 +160,12 @@ A hand-written file must also spell scientific notation `1.0e-3` rather than `1e
 ```
 
 `-` reads the document from standard input.
+
+### Reconstructing on a finer grid
+
+pty-chi can reconstruct on a wave grid finer than the detector: with `task.reconstructor_options.forward_model_options.simulated_intensity_binning_factor` set to `U` above one, it sums each `U` × `U` block of simulated intensity into one detector pixel before comparing it with the patterns. The drivers, `reconstruct_batch_lamni` included, then build the probe and the object on that grid, the probe `U` times the crop along each axis while the patterns keep their size. Under Fraunhofer and Fresnel-transform propagation the pixel size stays the same and the probe window grows `U` times, which holds a probe too large for the detector's window; under the angular spectrum the window stays the same and the pixel size shrinks `U` times. A `--probe-file` warm start must be `U` times the crop, and sets the crop to its own extent divided by `U` when `--crop-extent-px` is left out. A prepared directory carries the factor in its `reconstruct_options.yaml`, and reconstructing it with a document that names another factor is refused, since its probe was built for the first one.
+
+A detector pixel is centred on the beam axis, while pty-chi starts each block there, `(U − 1) / 2` wave-grid pixels off it. Under Fraunhofer and Fresnel-transform propagation the reconstruction compensates exactly, with a phase ramp on the probe going in and its inverse coming out. Under the angular spectrum it offsets the probe positions instead, so the object stays where the positions put it, and the reconstructed probe comes back translated `(U − 1) / 2` wave-grid pixels off its beam axis.
 
 ## Reconstructing a whole tomogram
 

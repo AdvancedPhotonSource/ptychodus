@@ -837,8 +837,9 @@ def _reconstructor_policy(extras: set[str], *, ignores_batching: bool = False) -
                 # Its own section, beside the other optimizable branches.
                 'forward_model_options.detector_response_options',
             }
-            # Filled from the product: the declared propagation names the propagator,
-            # and the probe grid is the detector's, so nothing is binned.
+            # The declared propagation names the propagator, filled from the product;
+            # and the GUI builds the probe on the detector's grid, which a binning
+            # factor above one would need to be that many times larger.
             | {
                 'forward_model_options.near_field_propagator',
                 'forward_model_options.simulated_intensity_binning_factor',

@@ -14,6 +14,7 @@ from ptychodus.api.probe import (
     compute_opr_mode_series,
     conform_opr_weights,
     compute_probe_mode_spectrum,
+    fit_probe_ensemble,
     orthogonalize_probe_modes,
     resample_probe_ensemble,
     shift_probe,
@@ -300,6 +301,7 @@ def _from_detector(
     wavelength_m: float = 1.0e-10,
     detector_distance_m: float = 1.0,
     magnification: float = 1.0,
+    binning_factor: int = 1,
 ) -> ProbeGeometry:
     return ProbeGeometry.from_detector(
         detector,
@@ -308,6 +310,7 @@ def _from_detector(
         wavelength_m=wavelength_m,
         detector_distance_m=detector_distance_m,
         magnification=magnification,
+        binning_factor=binning_factor,
     )
 
 
@@ -427,6 +430,33 @@ class TestProbeGeometryFromDetector:
 
         numpy.testing.assert_allclose(geometry.pixel_width_m, detector.width_m, rtol=1.0e-12)
         numpy.testing.assert_allclose(geometry.pixel_height_m, detector.height_m, rtol=1.0e-12)
+
+    @pytest.mark.parametrize(
+        ('exit_wave_propagation', 'pitch_divisor'),
+        [
+            (ExitWavePropagation.FRAUNHOFER, 1),
+            (ExitWavePropagation.FRESNEL_TRANSFORM, 1),
+            (ExitWavePropagation.ANGULAR_SPECTRUM, 2),
+        ],
+    )
+    def test_binning_simulates_the_detector_at_twice_the_pixels(
+        self, exit_wave_propagation: ExitWavePropagation, pitch_divisor: int
+    ) -> None:
+        """The wave grid is U times the detector; Fraunhofer and the Fresnel transform keep
+        the pitch and widen the window, the angular spectrum keeps the window."""
+        detector = PixelGeometry(width_m=75e-6, height_m=50e-6)
+        extent = ImageExtent(width_px=64, height_px=32)
+
+        unbinned, binned = (
+            _from_detector(
+                detector, extent, exit_wave_propagation, magnification=4.0, binning_factor=factor
+            )
+            for factor in (1, 2)
+        )
+
+        assert (binned.width_px, binned.height_px) == (128, 64)
+        assert binned.pixel_width_m == pytest.approx(unbinned.pixel_width_m / pitch_divisor)
+        assert binned.pixel_height_m == pytest.approx(unbinned.pixel_height_m / pitch_divisor)
 
 
 class TestProbeGeometryStr:
@@ -1045,6 +1075,58 @@ def test_resample_probe_ensemble_passes_through_without_a_pixel_geometry() -> No
     )
     target = ProbeGeometry(width_px=64, height_px=64, pixel_width_m=1.0e-8, pixel_height_m=1.0e-8)
     assert resample_probe_ensemble(probes, target) is probes
+
+
+# ---------------------------------------------------------------------------
+# fit_probe_ensemble
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ('source_px', 'target_px'), [(8, 7), (7, 8), (8, 6), (7, 5), (6, 9), (9, 6), (8, 8)]
+)
+def test_fit_probe_ensemble_keeps_beam_axis_on_beam_axis(source_px: int, target_px: int) -> None:
+    array = numpy.zeros((1, 2, source_px, source_px), dtype=numpy.complex128)
+    array[..., source_px // 2, source_px // 2] = 1.0
+    probes = ProbeEnsemble(array=array, opr_weights=None, pixel_geometry=PIXEL_GEOMETRY)
+    target = ProbeGeometry(
+        width_px=target_px, height_px=target_px, pixel_width_m=PIXEL_M, pixel_height_m=PIXEL_M
+    )
+
+    result = fit_probe_ensemble(probes, target).get_array()
+
+    expected = numpy.zeros((1, 2, target_px, target_px), dtype=numpy.complex128)
+    expected[..., target_px // 2, target_px // 2] = 1.0
+    numpy.testing.assert_array_equal(result, expected)
+
+
+def test_fit_probe_ensemble_pads_without_losing_photons() -> None:
+    probes = _make_gaussian_probe_ensemble()
+    target = ProbeGeometry(width_px=64, height_px=96, pixel_width_m=2.0e-8, pixel_height_m=2.0e-8)
+
+    fitted = fit_probe_ensemble(probes, target)
+
+    assert fitted.get_array().shape == (1, 2, 96, 64)
+    assert fitted.get_pixel_geometry() == probes.get_pixel_geometry()
+    assert numpy.sum(numpy.abs(fitted.get_array()) ** 2) == pytest.approx(
+        numpy.sum(numpy.abs(probes.get_array()) ** 2), rel=1.0e-12
+    )
+
+
+def test_fit_probe_ensemble_resamples_then_lands_on_the_target_extent() -> None:
+    probes = _make_gaussian_probe_ensemble()
+    target = ProbeGeometry(width_px=80, height_px=80, pixel_width_m=1.0e-8, pixel_height_m=1.0e-8)
+
+    fitted = fit_probe_ensemble(probes, target)
+
+    assert fitted.get_array().shape == (1, 2, 80, 80)
+    assert fitted.get_pixel_geometry().width_m == pytest.approx(1.0e-8)
+
+
+def test_fit_probe_ensemble_on_its_own_geometry_returns_the_input_itself() -> None:
+    probes = _make_gaussian_probe_ensemble()
+    target = ProbeGeometry(width_px=32, height_px=32, pixel_width_m=2.0e-8, pixel_height_m=2.0e-8)
+    assert fit_probe_ensemble(probes, target) is probes
 
 
 class TestConformOPRWeights:

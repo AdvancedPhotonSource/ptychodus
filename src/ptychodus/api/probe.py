@@ -87,6 +87,7 @@ class ProbeGeometry:
         wavelength_m: float,
         detector_distance_m: float,
         magnification: float,
+        binning_factor: int = 1,
     ) -> ProbeGeometry:
         """Sample-plane probe geometry under a declared exit-wave propagation.
 
@@ -95,6 +96,13 @@ class ProbeGeometry:
         the angular spectrum projects the detector pixel back, ``dx_sample = dx_detector / M``.
         The magnification is required so that a cone beam cannot default to ``M = 1``. See
         :func:`ptychodus.api.propagate.compute_object_plane_pixel_geometry`.
+
+        *binning_factor* ``U`` builds the wave grid of a forward model that sums ``U x U``
+        blocks of simulated intensity into one detector pixel: the detector simulated at
+        ``U`` times the pixels and ``1 / U`` of the pitch. The grid is ``U`` times
+        *image_extent*; Fraunhofer and the Fresnel transform keep the pitch and widen the
+        window ``U`` times, and the angular spectrum keeps the window and divides the pitch
+        by ``U``.
         """
         pixel_geometry = compute_object_plane_pixel_geometry(
             detector_pixel_geometry,
@@ -103,10 +111,11 @@ class ProbeGeometry:
             wavelength_m=wavelength_m,
             detector_distance_m=detector_distance_m,
             magnification=magnification,
+            binning_factor=binning_factor,
         )
         return cls(
-            width_px=image_extent.width_px,
-            height_px=image_extent.height_px,
+            width_px=image_extent.width_px * binning_factor,
+            height_px=image_extent.height_px * binning_factor,
             pixel_width_m=pixel_geometry.width_m,
             pixel_height_m=pixel_geometry.height_m,
         )
@@ -1059,6 +1068,59 @@ def resample_probe_ensemble(
         array=resampled * numpy.sqrt(target_area_m2 / source_area_m2),
         opr_weights=probes.get_opr_weights_or_none(),
         pixel_geometry=target_geometry.get_pixel_geometry(),
+    )
+
+
+def _center_crop_or_pad(array: ComplexArrayType, height_px: int, width_px: int) -> ComplexArrayType:
+    """Cut or zero-pad the trailing two axes of *array* to ``(height_px, width_px)`` about its beam axis.
+
+    The beam axis is pixel ``N // 2`` of each axis, so it lands on pixel ``N // 2`` of
+    the result whatever the parity of either size.
+    """
+    source_height_px, source_width_px = array.shape[-2:]
+    kept_height_px = min(source_height_px, height_px)
+    kept_width_px = min(source_width_px, width_px)
+    source_row = source_height_px // 2 - kept_height_px // 2
+    source_column = source_width_px // 2 - kept_width_px // 2
+    target_row = height_px // 2 - kept_height_px // 2
+    target_column = width_px // 2 - kept_width_px // 2
+    result = numpy.zeros((*array.shape[:-2], height_px, width_px), dtype=array.dtype)
+    result[
+        ...,
+        target_row : target_row + kept_height_px,
+        target_column : target_column + kept_width_px,
+    ] = array[
+        ...,
+        source_row : source_row + kept_height_px,
+        source_column : source_column + kept_width_px,
+    ]
+    return result
+
+
+def fit_probe_ensemble(probes: ProbeEnsemble, target_geometry: ProbeGeometry) -> ProbeEnsemble:
+    """Re-express ``probes`` on ``target_geometry``, pitch and extent both.
+
+    :func:`resample_probe_ensemble` matches the pitch; a frame of another size at that
+    pitch is then cropped or zero-padded about its beam axis, with zeros where no light
+    fell. Cropping drops whatever illumination lay outside the target frame; padding
+    preserves the photon count exactly.
+
+    Returns ``probes`` itself when both already agree.
+    """
+    resampled = resample_probe_ensemble(probes, target_geometry)
+
+    if (resampled.height_px, resampled.width_px) == (
+        target_geometry.height_px,
+        target_geometry.width_px,
+    ):
+        return resampled
+
+    return ProbeEnsemble(
+        _center_crop_or_pad(
+            resampled.get_array(), target_geometry.height_px, target_geometry.width_px
+        ),
+        resampled.get_opr_weights_or_none(),
+        target_geometry.get_pixel_geometry(),
     )
 
 

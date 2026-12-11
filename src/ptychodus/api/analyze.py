@@ -40,11 +40,10 @@ from .object import Object, resample_object_to_pixel_size
 from .preprocess.noise import subtract_noise_floor
 from .probe import (
     Probe,
-    ProbeEnsemble,
     ProbeGeometry,
     compute_probe_mode_spectrum,
+    fit_probe_ensemble,
     orthogonalize_probe_modes,
-    resample_probe_ensemble,
 )
 from .probe_metrics import (
     ProbeEntropyMetrics,
@@ -227,32 +226,6 @@ def compute_probe_metrics_report(product: Product) -> ProbeMetricsReport:
     )
 
 
-def _center_crop_or_pad(array: ComplexArrayType, height_px: int, width_px: int) -> ComplexArrayType:
-    """Cut or zero-pad the trailing two axes of *array* to ``(height_px, width_px)`` about its beam axis.
-
-    The beam axis is pixel ``N // 2`` of each axis, so it lands on pixel ``N // 2`` of
-    the result whatever the parity of either size.
-    """
-    source_height_px, source_width_px = array.shape[-2:]
-    kept_height_px = min(source_height_px, height_px)
-    kept_width_px = min(source_width_px, width_px)
-    source_row = source_height_px // 2 - kept_height_px // 2
-    source_column = source_width_px // 2 - kept_width_px // 2
-    target_row = height_px // 2 - kept_height_px // 2
-    target_column = width_px // 2 - kept_width_px // 2
-    result = numpy.zeros((*array.shape[:-2], height_px, width_px), dtype=array.dtype)
-    result[
-        ...,
-        target_row : target_row + kept_height_px,
-        target_column : target_column + kept_width_px,
-    ] = array[
-        ...,
-        source_row : source_row + kept_height_px,
-        source_column : source_column + kept_width_px,
-    ]
-    return result
-
-
 def _resample_onto_reference(
     reference: Product, test: Product, *, resample_test: bool
 ) -> tuple[Product, PixelGeometry | None, ProbeGeometry | None]:
@@ -299,18 +272,7 @@ def _resample_onto_reference(
                 f' vs test {test_probe_geometry}!'
             )
 
-        # Resampling matches the pitch; a frame of another size at the same pitch is
-        # then cropped or padded about its center, with zeros where no light fell.
-        probes = resample_probe_ensemble(test.probes, reference_probe_geometry)
-        probes = ProbeEnsemble(
-            _center_crop_or_pad(
-                probes.get_array(),
-                reference_probe_geometry.height_px,
-                reference_probe_geometry.width_px,
-            ),
-            probes.get_opr_weights_or_none(),
-            reference_probe_geometry.get_pixel_geometry(),
-        )
+        probes = fit_probe_ensemble(test.probes, reference_probe_geometry)
         probe_resampled_from = test_probe_geometry
 
     return (

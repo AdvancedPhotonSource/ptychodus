@@ -28,6 +28,7 @@ from ..probe import (
     ProbeGeometry,
     ProbeGeometryProvider,
     ProbeTransverseCoordinates,
+    fit_probe_ensemble,
 )
 from ..propagate import (
     AngularSpectrumPropagator,
@@ -473,13 +474,23 @@ def generate_average_pattern_probe(
     edge is not eroded. An angular-spectrum mean is a hologram rather than a bright
     field and is left whole.
 
+    *geometry* may be a whole multiple ``U`` of the pattern extent, the same on both axes:
+    the wave grid of a forward model that sums ``U x U`` blocks of simulated intensity
+    into each detector pixel (:meth:`ProbeGeometry.from_detector`). The mean is then
+    back-propagated on the grid the patterns sample -- the same pitch in a window ``U``
+    times smaller for Fraunhofer and the Fresnel transform, ``U`` times the pitch in the
+    same window for the angular spectrum -- and re-expressed on *geometry* by
+    :func:`ptychodus.api.probe.fit_probe_ensemble`.
+
     The returned probe is the field in the plane the patterns' geometry describes, or,
     for a nonzero *defocus_distance_m*, that field propagated the signed distance
     further by :func:`propagate_probe`. A flat-phase square root back-propagates to the
-    beam at its waist, so the defocus is how far past the focus the object sits.
+    beam at its waist, so the defocus is how far past the focus the object sits. The
+    defocus is applied on *geometry*, after any re-expression, so a probe that spreads
+    beyond the patterns' window keeps the light it carries there.
 
-    Raises ValueError if the diffraction-pattern shape is inconsistent with *geometry*,
-    if the detector distance is zero, if the corrected mean holds no signal -- a crop
+    Raises ValueError if the diffraction-pattern shape is not *geometry* or a whole
+    submultiple of it, if the detector distance is zero, if the corrected mean holds no signal -- a crop
     that misses the beam, say -- if an angular-spectrum mean has no detector pitch, or --
     otherwise, given a detector pitch -- if the implied sample-plane pixel size disagrees
     with *geometry*.
@@ -515,20 +526,36 @@ def generate_average_pattern_probe(
         )
 
     height_px, width_px = detector_intensity.shape[-2:]
+    binning_x, remainder_x = divmod(geometry.width_px, width_px)
+    binning_y, remainder_y = divmod(geometry.height_px, height_px)
 
-    if (width_px, height_px) != (geometry.width_px, geometry.height_px):
+    if remainder_x or remainder_y or binning_x != binning_y or binning_x < 1:
         raise ValueError(
             f'Diffraction pattern shape ({width_px}x{height_px} px) does not match probe '
-            f'geometry ({geometry.width_px}x{geometry.height_px} px); resample patterns first.'
+            f'geometry ({geometry.width_px}x{geometry.height_px} px), nor divide it by the '
+            'same whole factor on both axes; resample patterns first.'
         )
 
-    probe_pixel_geometry = geometry.get_pixel_geometry()
+    # The grid the patterns sample: the angular spectrum keeps the window and Fraunhofer
+    # and the Fresnel transform the pitch.
+    pitch_factor = binning_x if exit_wave_propagation.is_near_field else 1
+    pattern_geometry = ProbeGeometry(
+        width_px=width_px,
+        height_px=height_px,
+        pixel_width_m=geometry.pixel_width_m * pitch_factor,
+        pixel_height_m=geometry.pixel_height_m * pitch_factor,
+    )
+    probe_pixel_geometry = pattern_geometry.get_pixel_geometry()
     array: ComplexArrayType
 
     if not exit_wave_propagation.is_near_field:
         if detector_pixel_geometry is not None:
             _check_far_field_pitch(
-                geometry, detector_pixel_geometry, photon_wavelength_m, detector_distance_m, rtol
+                pattern_geometry,
+                detector_pixel_geometry,
+                photon_wavelength_m,
+                detector_distance_m,
+                rtol,
             )
 
         array = numpy.fft.fftshift(
@@ -558,6 +585,9 @@ def generate_average_pattern_probe(
         )
 
     probe = Probe(array=array, pixel_geometry=probe_pixel_geometry)
+
+    if pattern_geometry != geometry:
+        probe = fit_probe_ensemble(ProbeEnsemble.from_probe(probe), geometry).get_mean_probe()
 
     # Skipped at zero: the angular spectrum is the identity there, but only after a full
     # transform pair.

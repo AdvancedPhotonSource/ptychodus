@@ -100,6 +100,7 @@ from ptychodus.cli._reconstruct_common import (
     check_ptychi_options,
     estimate_incident_beam_from_assembled_data,
     generate_average_pattern_initial_probe,
+    get_simulated_intensity_binning_factor,
     invalid_count_threshold,
     is_main_process,
     pair_patterns_with_positions,
@@ -235,8 +236,9 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
             default=None,
             help='Square crop side in raw detector pixels, about the beam center; "auto" for '
             'the smallest power of two holding the signal above the noise floor; or "full" '
-            'to read the whole frame. Omitted, it is the --probe-file extent when one is '
-            'given and "auto" otherwise.',
+            'to read the whole frame. Omitted, it is the --probe-file extent divided by the '
+            "options document's simulated_intensity_binning_factor when a probe file is "
+            'given, and "auto" otherwise.',
         )
         parser.add_argument(
             '--beam-center-x-px',
@@ -972,14 +974,15 @@ def _build_initial_probe(
     if probe_from_file is not None:
         array = probe_from_file.get_mean_probe().get_array()
 
-        # The warm-start probe must sit on the same grid as the patterns it will be
-        # refined against. Omitting --crop-extent-px crops to it, so a mismatch means an
-        # explicit or estimated extent disagreed with it.
+        # The warm-start probe must sit on the grid it will be refined on: the patterns,
+        # times the binning factor. Omitting --crop-extent-px crops to it, so a mismatch
+        # means an explicit or estimated extent disagreed with it.
         if array.shape[-2:] != (probe_geometry.height_px, probe_geometry.width_px):
             raise ValueError(
                 f'Probe file extent {array.shape[-2]}x{array.shape[-1]} does not match the '
-                f'patterns {probe_geometry.height_px}x{probe_geometry.width_px}. '
-                'Omit --crop-extent-px to crop to the probe file.'
+                f'probe grid {probe_geometry.height_px}x{probe_geometry.width_px}, the '
+                'patterns times the simulated_intensity_binning_factor. Omit '
+                '--crop-extent-px to crop to the probe file.'
             )
 
         _warn_unused_probe_propagation(logger, args, '--probe-file')
@@ -1152,6 +1155,21 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
         profile.default_exit_wave_propagation,
         '--exit-wave-propagation',
     )
+
+    # Before the crop and the probe grid, which the binning factor sizes.
+    try:
+        resolved = resolve_ptychi_reconstruction(
+            registry.reconstructor_libraries,
+            args.options,
+            exit_wave_propagation=exit_wave_propagation,
+            num_sync_epochs=args.num_sync_epochs,
+        )
+    except OptionsError as exc:
+        logger.error('%s', exc)
+        return ExitCode.USAGE
+
+    binning_factor = get_simulated_intensity_binning_factor(resolved)
+
     # The one statement of the defocus every model probe is built at, and in near field
     # the magnification besides. Near field needs it now, for the probe geometry;
     # Fraunhofer and the Fresnel transform estimate an unstated one once the object
@@ -1228,6 +1246,7 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
             warm_start_extent=(
                 None if probe_from_file is None else _get_probe_extent(probe_from_file)
             ),
+            binning_factor=binning_factor,
         )
         lower_counts, upper_counts = _detector_sum_bounds(
             logger, args, raw_dataset, pipeline, bad_pixels, read_region, corrections
@@ -1312,15 +1331,29 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     if exit_wave_propagation.is_near_field:
         logger.info('Magnification: %g', magnification)
 
-    probe_geometry = ProbeGeometry.from_detector(
-        assembled_data.get_pixel_geometry(),
-        assembled_data.get_image_extent(),
-        exit_wave_propagation=exit_wave_propagation,
-        wavelength_m=photon_wavelength_m,
-        detector_distance_m=detector_distance_m,
-        magnification=magnification,
+    # The pattern grid, which the defocus estimates bin against, and the wave grid the
+    # probe is built on, the binning factor times finer.
+    pattern_probe_geometry, probe_geometry = (
+        ProbeGeometry.from_detector(
+            assembled_data.get_pixel_geometry(),
+            assembled_data.get_image_extent(),
+            exit_wave_propagation=exit_wave_propagation,
+            wavelength_m=photon_wavelength_m,
+            detector_distance_m=detector_distance_m,
+            magnification=magnification,
+            binning_factor=factor,
+        )
+        for factor in (1, binning_factor)
     )
-    logger.info('Probe geometry: %s', probe_geometry)
+
+    if binning_factor > 1:
+        logger.info(
+            'Probe geometry: %s, simulated_intensity_binning_factor %d',
+            probe_geometry,
+            binning_factor,
+        )
+    else:
+        logger.info('Probe geometry: %s', probe_geometry)
     _log_scattering_geometry(logger, scattering_geometry, exit_transform, probe_geometry)
 
     # Resolved before the probe is built, because a generated probe is normalized to it.
@@ -1348,7 +1381,7 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
             assembled_data,
             positions,
             object_geometry,
-            probe_geometry,
+            pattern_probe_geometry,
             photon_wavelength_m=photon_wavelength_m,
             detector_distance_m=detector_distance_m,
             source='--focus-object-distance-m',
@@ -1420,17 +1453,6 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
         object_=object_,
         losses=[],
     )
-
-    try:
-        resolved = resolve_ptychi_reconstruction(
-            registry.reconstructor_libraries,
-            args.options,
-            exit_wave_propagation=exit_wave_propagation,
-            num_sync_epochs=args.num_sync_epochs,
-        )
-    except OptionsError as exc:
-        logger.error('%s', exc)
-        return ExitCode.USAGE
 
     output_directory = args.output_directory
     diffraction_file = StandardFileLayout.DIFFRACTION.path(output_directory)
