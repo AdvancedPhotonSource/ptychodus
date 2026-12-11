@@ -16,6 +16,7 @@ or build a real process group; both are stubbed at the one function that reports
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 from pathlib import Path
 from collections.abc import Callable, Sequence
 from typing import Any, Iterator
@@ -43,10 +44,16 @@ from ptychodus.api.diffraction import (
 )
 from ptychodus.api.diffraction import BeamCenter, CropRegion
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
-from ptychodus.api.preprocess.diffraction import FilterValuesStep, SignalRadius
+from ptychodus.api.preprocess.diffraction import BinningStep, FilterValuesStep, SignalRadius
 from ptychodus.api.preprocess.noise import RobustStatistics
 from ptychodus.api.object import Object, ObjectCenter
-from ptychodus.api.defocus import AutofocusEstimate, ParallaxEstimate
+from ptychodus.api.defocus import (
+    AutofocusEstimate,
+    DefocusEstimate,
+    DefocusMethod,
+    ParallaxEstimate,
+    SamplingDefocusEstimate,
+)
 from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import LossValue, Product, ProductMetadata
@@ -1310,124 +1317,172 @@ class TestRequireNearFieldFocusObjectDistance:
 
 # The estimate is patched below, so its inputs are never read.
 _UNREAD: Any = None
+# Only whether the moments were binned is read.
+_BINNED_MOMENTS: Any = SimpleNamespace(binning=BinningStep(bin_size_x=4, bin_size_y=4))
+_DATA: Any = object()
 
-
-_KEPT = AutofocusEstimate(
-    defocus_distance_m=2.0e-3,
-    candidates_m=(),
-    residuals=(),
-    num_patterns=0,
-    kept_initial=True,
-    on_edge=False,
+_RESOLVED = ParallaxEstimate(
+    defocus_distance_m=2.0e-3, standard_error_m=1.0e-5, depth_of_focus_m=1.0e-4, num_bins=9
 )
+_SAMPLING = SamplingDefocusEstimate(
+    window_defocus_magnitude_m=3.0e-3,
+    floor_defocus_magnitude_m=1.0e-3,
+    window_m=4.0e-6,
+    coverage_step_m=5.0e-7,
+    is_floor_capped=False,
+)
+_PARALLAX = DefocusEstimate(2.0e-3, DefocusMethod.PARALLAX, _RESOLVED, None, _SAMPLING, False)
+
+
+class _EstimateRecorder:
+    """Stands in for both estimates, answering *answer* and recording which ran, and how."""
+
+    def __init__(self, answer: DefocusEstimate | None) -> None:
+        self.answer = answer
+        self.calls: list[tuple[str, dict[str, object]]] = []
+
+    def from_moments(self, *args: object, **kwargs: object) -> DefocusEstimate | None:
+        self.calls.append(('moments', kwargs))
+        return self.answer
+
+    def from_assembled_data(self, *args: object, **kwargs: object) -> DefocusEstimate | None:
+        self.calls.append(('pass', kwargs))
+        return self.answer
 
 
 def _estimate_with(
     monkeypatch: pytest.MonkeyPatch,
-    estimate: ParallaxEstimate | None | Exception,
-    refined: AutofocusEstimate | Exception = _KEPT,
+    answer: DefocusEstimate | None,
     *,
-    autofocus: bool = True,
-) -> float:
-    def fake(*args: object, **kwargs: object) -> ParallaxEstimate | None:
-        if isinstance(estimate, Exception):
-            raise estimate
-
-        return estimate
-
-    def fake_autofocus(*args: object, **kwargs: object) -> AutofocusEstimate:
-        if isinstance(refined, Exception):
-            raise refined
-
-        return refined
-
-    monkeypatch.setattr(_reconstruct_common, 'estimate_defocus_from_assembled_data', fake)
-    monkeypatch.setattr(_reconstruct_common, 'estimate_defocus_by_autofocus', fake_autofocus)
-    return estimate_focus_object_distance_m(
+    moments: Any = _BINNED_MOMENTS,
+    **kwargs: Any,
+) -> tuple[float, _EstimateRecorder]:
+    recorder = _EstimateRecorder(answer)
+    monkeypatch.setattr(_reconstruct_common, 'estimate_defocus', recorder.from_moments)
+    monkeypatch.setattr(
+        _reconstruct_common, 'estimate_defocus_from_assembled_data', recorder.from_assembled_data
+    )
+    focus_m, method = estimate_focus_object_distance_m(
         logging.getLogger(),
-        _UNREAD,
+        _DATA,
         _UNREAD,
         _UNREAD,
         _UNREAD,
         photon_wavelength_m=1.0e-10,
         detector_distance_m=2.0,
         source='--focus-object-distance-m',
-        autofocus=autofocus,
+        moments=moments,
+        **kwargs,
     )
-
-
-_RESOLVED = ParallaxEstimate(
-    defocus_distance_m=2.0e-3, standard_error_m=1.0e-5, depth_of_focus_m=1.0e-4, num_bins=9
-)
+    assert method is (DefocusMethod.NONE if answer is None else answer.method)
+    return focus_m, recorder
 
 
 class TestEstimateFocusObjectDistance:
-    """A resolved parallax sets the focus; anything less leaves it at zero, and says so."""
+    """The focus is the negated defocus estimate, with a remedy wherever it is no measurement."""
 
-    def test_a_resolved_defocus_sets_the_negated_focus(
+    def test_binned_moments_make_no_pass_over_the_patterns(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Autofocus keeps it here, as it does near focus."""
-        assert _estimate_with(monkeypatch, _RESOLVED) == pytest.approx(-2.0e-3)
+        _, recorder = _estimate_with(monkeypatch, _PARALLAX)
 
-    def test_autofocus_refines_a_resolved_defocus(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        refined = replace(_KEPT, defocus_distance_m=2.6e-3, num_patterns=100, kept_initial=False)
-
-        assert _estimate_with(monkeypatch, _RESOLVED, refined) == pytest.approx(-2.6e-3)
-
-    def test_a_failed_autofocus_keeps_the_parallax_defocus(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        with caplog.at_level(logging.WARNING):
-            focus_m = _estimate_with(monkeypatch, _RESOLVED, ValueError('no position pairs'))
-
-        assert focus_m == pytest.approx(-2.0e-3)
-        assert 'Autofocus failed' in caplog.text
-
-    def test_without_autofocus_the_parallax_defocus_is_applied(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        unused = AssertionError('autofocus is not asked for')
-
-        assert _estimate_with(monkeypatch, _RESOLVED, unused, autofocus=False) == pytest.approx(
-            -2.0e-3
-        )
-
-    def test_an_edge_minimum_is_applied_with_a_remedy(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        refined = replace(_KEPT, defocus_distance_m=6.0e-3, kept_initial=False, on_edge=True)
-
-        with caplog.at_level(logging.WARNING):
-            assert _estimate_with(monkeypatch, _RESOLVED, refined) == pytest.approx(-6.0e-3)
-
-        assert 'outermost candidate' in caplog.text
-        assert '--focus-object-distance-m' in caplog.text
+        assert [kind for kind, _ in recorder.calls] == ['moments']
 
     @pytest.mark.parametrize(
-        'estimate',
-        [
-            # Half a depth of focus: indistinguishable from the focus.
-            ParallaxEstimate(
-                defocus_distance_m=5.0e-5,
-                standard_error_m=1.0e-6,
-                depth_of_focus_m=1.0e-4,
-                num_bins=9,
-            ),
-            None,
-            ValueError('too few bright-field bins'),
-        ],
-        ids=['unresolved', 'none', 'refused'],
+        'moments', [None, SimpleNamespace(binning=None)], ids=['none', 'unbinned']
     )
-    def test_anything_less_is_zero_with_a_remedy(
+    def test_otherwise_one_pass_bins_the_patterns(
+        self, monkeypatch: pytest.MonkeyPatch, moments: Any
+    ) -> None:
+        _, recorder = _estimate_with(monkeypatch, _PARALLAX, moments=moments, bin_size_px=3)
+
+        [(kind, kwargs)] = recorder.calls
+        assert kind == 'pass'
+        assert kwargs['bin_size_px'] == 3
+        assert kwargs['autofocus'] is False
+
+    @pytest.mark.parametrize(('autofocus', 'expected'), [(False, None), (True, _DATA)])
+    def test_autofocus_receives_the_patterns_only_when_asked(
+        self, monkeypatch: pytest.MonkeyPatch, autofocus: bool, expected: object
+    ) -> None:
+        _, recorder = _estimate_with(monkeypatch, _PARALLAX, autofocus=autofocus)
+
+        [(_, kwargs)] = recorder.calls
+        assert kwargs['assembled_data'] is expected
+
+    def test_autofocus_is_off_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _, recorder = _estimate_with(monkeypatch, _PARALLAX)
+
+        [(_, kwargs)] = recorder.calls
+        assert kwargs['assembled_data'] is None
+
+    def test_a_resolved_defocus_sets_the_negated_focus_without_a_warning(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING):
+            focus_m, _ = _estimate_with(monkeypatch, _PARALLAX)
+
+        assert focus_m == pytest.approx(-2.0e-3)
+        assert caplog.records == []
+
+    @pytest.mark.parametrize(
+        ('answer', 'message'),
+        [
+            (
+                replace(_PARALLAX, defocus_distance_m=-1.0e-3, is_floored=True),
+                'leaves gaps',
+            ),
+            (
+                replace(
+                    _PARALLAX,
+                    method=DefocusMethod.AUTOFOCUS,
+                    autofocus=AutofocusEstimate(
+                        defocus_distance_m=2.0e-3,
+                        candidates_m=(),
+                        residuals=(),
+                        num_patterns=1,
+                        kept_initial=False,
+                        on_edge=True,
+                    ),
+                ),
+                'outermost candidate',
+            ),
+            (
+                DefocusEstimate(3.0e-3, DefocusMethod.WINDOW, None, None, _SAMPLING, False),
+                'half its',
+            ),
+        ],
+        ids=['floored', 'edge', 'window'],
+    )
+    def test_an_estimate_that_is_no_plain_measurement_warns_with_a_remedy(
         self,
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
-        estimate: ParallaxEstimate | None | Exception,
+        answer: DefocusEstimate,
+        message: str,
     ) -> None:
         with caplog.at_level(logging.WARNING):
-            assert _estimate_with(monkeypatch, estimate) == 0.0
+            focus_m, _ = _estimate_with(monkeypatch, answer)
 
+        assert focus_m == pytest.approx(-answer.defocus_distance_m)
+        assert message in caplog.text
+        assert '--focus-object-distance-m' in caplog.text
+
+    @pytest.mark.parametrize(
+        'answer',
+        [DefocusEstimate(0.0, DefocusMethod.NONE, None, None, None, False), None],
+        ids=['nothing-estimated', 'no-patterns'],
+    )
+    def test_no_estimate_is_zero_with_a_remedy(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        answer: DefocusEstimate | None,
+    ) -> None:
+        with caplog.at_level(logging.WARNING):
+            focus_m, _ = _estimate_with(monkeypatch, answer, moments=None)
+
+        assert focus_m == 0.0
         assert '--focus-object-distance-m' in caplog.text
 
 

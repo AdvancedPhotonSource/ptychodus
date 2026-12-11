@@ -778,6 +778,27 @@ def test_a_probe_sets_the_support_but_not_the_values(phase_scan: _Scan) -> None:
         )
 
 
+def test_a_probe_reaching_past_the_positions_leaves_the_phase_inside_them(
+    phase_scan: _Scan,
+) -> None:
+    """A wide footprint illuminates a margin no centroid measured; integrating the gradient
+    carried into it from the edge would put a ramp across the whole phase."""
+    positions = ProbePositionSequence(phase_scan.positions)
+    _, hull = interpolate_position_values(_GEOMETRY, positions, numpy.zeros(len(positions)))
+    wide = _gaussian_probe(40, 5.0)
+
+    bare = numpy.angle(_recover(phase_scan.data, phase_scan.positions).get_array()[0])
+    probed = numpy.angle(
+        _recover(
+            phase_scan.data, phase_scan.positions, probe=wide, correct_shadow=False
+        ).get_array()[0]
+    )
+
+    difference = (probed - bare)[hull]
+    # Only the reference offset may differ.
+    assert numpy.ptp(difference) < 1e-9
+
+
 def test_the_incident_photon_count_gives_an_absolute_transmission(absorbing_scan: _Scan) -> None:
     signals = compute_stxm_dpc_signals(absorbing_scan.data)
     incident = float(numpy.max(signals.detector_sums))

@@ -249,3 +249,31 @@ def test_a_mismatched_pattern_is_rejected() -> None:
             photon_wavelength_m=_WAVELENGTH_M,
             defocus_distance_m=1.0e-4,
         )
+
+
+@pytest.mark.parametrize('defocus_m', [3.0e-4, -1.0e-3])
+def test_the_defocus_magnitude_inverts_the_beam_width(defocus_m: float) -> None:
+    extent = ProbeExtent(
+        spread_major_per_m=3.0e6,
+        spread_minor_per_m=1.0e6,
+        major_axis_tilt_rad=0.4,
+        photon_wavelength_m=_WAVELENGTH_M,
+        defocus_distance_m=defocus_m,
+    )
+
+    assert extent.compute_defocus_magnitude_m(extent.beam_sigma_m) == pytest.approx(
+        abs(defocus_m), rel=1e-9
+    )
+
+
+def test_a_beam_width_within_the_waist_needs_no_defocus() -> None:
+    at_focus = ProbeExtent(
+        spread_major_per_m=3.0e6,
+        spread_minor_per_m=1.0e6,
+        major_axis_tilt_rad=0.0,
+        photon_wavelength_m=_WAVELENGTH_M,
+        defocus_distance_m=0.0,
+    )
+
+    assert at_focus.compute_defocus_magnitude_m(at_focus.beam_sigma_m) == 0.0
+    assert at_focus.compute_defocus_magnitude_m(0.5 * at_focus.beam_sigma_m) == 0.0

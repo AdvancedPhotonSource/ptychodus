@@ -1077,10 +1077,10 @@ def test_the_parallax_is_not_measured_in_near_field(monkeypatch: pytest.MonkeyPa
     )
     assert snapshot is not None
 
-    def fail(*args: object) -> None:
-        raise AssertionError('The parallax answers in far field only.')
+    def fail(*args: object, **kwargs: object) -> None:
+        raise AssertionError('The defocus is estimated in far field only.')
 
-    monkeypatch.setattr('ptychodus.cli._stream._estimate_parallax', fail)
+    monkeypatch.setattr('ptychodus.cli._stream.estimate_defocus', fail)
 
     product = estimate_product(snapshot, setup)
 
@@ -1096,17 +1096,19 @@ def test_an_explicit_zero_focus_skips_the_parallax(monkeypatch: pytest.MonkeyPat
     )
     assert snapshot is not None
 
-    def fail(*args: object) -> None:
-        raise AssertionError('A stated focus is not measured.')
+    def fail(*args: object, **kwargs: object) -> None:
+        raise AssertionError('A stated focus is not estimated.')
 
-    monkeypatch.setattr('ptychodus.cli._stream._estimate_parallax', fail)
+    monkeypatch.setattr('ptychodus.cli._stream.estimate_defocus', fail)
 
     product = estimate_product(snapshot, setup)
 
     assert product.metadata.focus_object_distance_m == 0.0
 
 
-def test_an_unset_focus_is_measured(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_unresolved_focus_takes_the_window_prior(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no parallax estimate the probe fills half its window rather than focusing, and
+    the object starts uniform."""
     setup = _setup()
     assert setup.configuration.focus_object_distance_m is None
     session = _streamed_session(setup)
@@ -1114,16 +1116,16 @@ def test_an_unset_focus_is_measured(monkeypatch: pytest.MonkeyPatch) -> None:
         setup.configuration.create_metadata('scan', tomography_angle_deg=0.0)
     )
     assert snapshot is not None
-    calls: list[object] = []
+    monkeypatch.setattr(
+        'ptychodus.api.defocus.estimate_defocus_from_parallax', lambda *args, **kwargs: None
+    )
 
-    def record(*args: object) -> None:
-        calls.append(args)
+    product = estimate_product(snapshot, setup)
 
-    monkeypatch.setattr('ptychodus.cli._stream._estimate_parallax', record)
-
-    estimate_product(snapshot, setup)
-
-    assert len(calls) == 1
+    assert product.metadata.focus_object_distance_m < 0.0
+    # STXM-DPC would correct for a probe phase the window prior does not know.
+    array = product.object_.get_array()
+    assert numpy.ptp(numpy.abs(array)) == 0.0 and not numpy.any(numpy.angle(array))
 
 
 _RESOLVED_PARALLAX = ParallaxEstimate(
@@ -1150,10 +1152,11 @@ def _estimate_with_autofocus(
         on_edge=False,
     )
     monkeypatch.setattr(
-        'ptychodus.cli._stream._estimate_parallax', lambda *args: _RESOLVED_PARALLAX
+        'ptychodus.api.defocus.estimate_defocus_from_parallax',
+        lambda *args, **kwargs: _RESOLVED_PARALLAX,
     )
     monkeypatch.setattr(
-        'ptychodus.cli._stream.estimate_defocus_by_autofocus', lambda *args, **kwargs: refined
+        'ptychodus.api.defocus.estimate_defocus_by_autofocus', lambda *args, **kwargs: refined
     )
     data = session.assemble() if final else None
     return estimate_product(snapshot, setup, assembled_data=data)
@@ -1162,20 +1165,20 @@ def _estimate_with_autofocus(
 def test_the_final_estimate_refines_the_defocus_by_autofocus(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    product = _estimate_with_autofocus(monkeypatch, final=True)
+    product = _estimate_with_autofocus(monkeypatch, final=True, defocus_estimate='autofocus')
 
     assert product.metadata.focus_object_distance_m == pytest.approx(-2.6e-3)
 
 
 def test_a_periodic_estimate_uses_the_parallax_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     """Periodic estimates see moments only, which autofocus cannot use."""
-    product = _estimate_with_autofocus(monkeypatch, final=False)
+    product = _estimate_with_autofocus(monkeypatch, final=False, defocus_estimate='autofocus')
 
     assert product.metadata.focus_object_distance_m == pytest.approx(-2.0e-3)
 
 
-def test_the_parallax_setting_skips_autofocus(monkeypatch: pytest.MonkeyPatch) -> None:
-    product = _estimate_with_autofocus(monkeypatch, final=True, defocus_estimate='parallax')
+def test_autofocus_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    product = _estimate_with_autofocus(monkeypatch, final=True)
 
     assert product.metadata.focus_object_distance_m == pytest.approx(-2.0e-3)
 

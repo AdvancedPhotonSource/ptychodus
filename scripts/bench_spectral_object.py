@@ -177,19 +177,17 @@ def _estimate_defocus_m(
     probe_geometry: ProbeGeometry,
     wavelength_m: float,
 ) -> float:
-    """The parallax defocus, as a new GUI product measures it, or zero when unresolved."""
+    """The defocus a new GUI product is given: the parallax where it resolves, else the
+    window prior; zero only when nothing could be estimated."""
     estimate = estimate_defocus_from_assembled_data(
         assembled_data,
         reference.probe_positions,
         reference.object_.get_geometry(),
         probe_geometry,
         photon_wavelength_m=wavelength_m,
+        detector_distance_m=reference.metadata.detector_distance_m,
     )
-
-    if estimate is None or not estimate.is_resolved():
-        return 0.0
-
-    return estimate.defocus_distance_m
+    return 0.0 if estimate is None else estimate.defocus_distance_m
 
 
 def load_case(data_root: Path, name: str) -> Case:

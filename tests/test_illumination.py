@@ -16,6 +16,7 @@ from ptychodus.api.illumination import (
     ProbeOverlapMetrics,
     compute_illumination_map,
     compute_probe_overlap,
+    estimate_coverage_step_m,
 )
 from ptychodus.api.object import Object, ObjectCenter
 from ptychodus.api.probe import ProbeEnsemble
@@ -445,6 +446,7 @@ def _make_overlap_metrics(
     effective_probe_area_m2: float = 4.0e-14,
     effective_covered_area_m2: float = 1.6e-13,
     num_positions: int = 4,
+    coverage_step_m: float = 2.0e-7,
 ) -> ProbeOverlapMetrics:
     return ProbeOverlapMetrics(
         redundancy=numpy.ones((2, 2)) if redundancy is None else redundancy,
@@ -456,6 +458,7 @@ def _make_overlap_metrics(
         num_positions=num_positions,
         pixel_geometry=PixelGeometry(width_m=1.0e-7, height_m=1.0e-7),
         center=ObjectCenter(x_m=0.0, y_m=0.0),
+        coverage_step_m=coverage_step_m,
     )
 
 
@@ -509,6 +512,74 @@ class TestProbeOverlapMetrics:
     def test_areal_redundancy_is_nan_without_coverage(self) -> None:
         m = _make_overlap_metrics(effective_covered_area_m2=0.0)
         assert math.isnan(m.areal_redundancy)
+
+    def test_coverage_overlap_is_one_less_the_coverage_step_over_the_diameter(self) -> None:
+        m = _make_overlap_metrics(coverage_step_m=1.0e-7)
+        assert m.coverage_overlap == pytest.approx(1.0 - 1.0e-7 / m.effective_probe_diameter_m)
+
+    def test_coverage_overlap_is_nan_without_a_probe(self) -> None:
+        m = _make_overlap_metrics(effective_probe_area_m2=0.0)
+        assert math.isnan(m.coverage_overlap)
+
+
+# ---------------------------------------------------------------------------
+# estimate_coverage_step_m
+# ---------------------------------------------------------------------------
+
+
+def _sequence(xy: numpy.ndarray) -> ProbePositionSequence:
+    return ProbePositionSequence(
+        [ProbePosition(index=i, x_m=float(x), y_m=float(y)) for i, (x, y) in enumerate(xy)]
+    )
+
+
+def _grid(step_x_m: float, step_y_m: float, num_x: int, num_y: int) -> numpy.ndarray:
+    x, y = numpy.meshgrid(numpy.arange(num_x) * step_x_m, numpy.arange(num_y) * step_y_m)
+    return numpy.column_stack((x.ravel(), y.ravel()))
+
+
+class TestEstimateCoverageStep:
+    def test_a_square_raster_reads_as_its_step(self) -> None:
+        step_m = estimate_coverage_step_m(_sequence(_grid(1.0e-7, 1.0e-7, 20, 20)))
+        assert step_m == pytest.approx(1.0e-7)
+
+    def test_a_fly_scan_reads_as_its_line_spacing_over_root_two(self) -> None:
+        """Points 10 nm apart along lines 100 nm apart: the lines, not the points, matter."""
+        step_m = estimate_coverage_step_m(_sequence(_grid(1.0e-8, 1.0e-7, 200, 10)))
+        # The circumradius of a 10 nm by 100 nm right triangle is 1.005 times half the line spacing.
+        assert step_m == pytest.approx(1.0e-7 / math.sqrt(2.0), rel=0.01)
+
+    def test_a_jittered_raster_reads_close_to_its_step(self) -> None:
+        rng = numpy.random.default_rng(0)
+        xy = _grid(1.0e-7, 1.0e-7, 20, 20) + rng.uniform(-1.0e-8, 1.0e-8, size=(400, 2))
+        # Jitter of a tenth of a step moves it 2.1% on this seed.
+        assert estimate_coverage_step_m(_sequence(xy)) == pytest.approx(1.0e-7, rel=0.05)
+
+    def test_coincident_and_near_coincident_positions_do_not_shrink_it(self) -> None:
+        """A burst of five exposures per site, and an exact repeat of the scan."""
+        grid = _grid(1.0e-7, 1.0e-7, 20, 20)
+        rng = numpy.random.default_rng(1)
+        burst = numpy.repeat(grid, 5, axis=0) + rng.normal(scale=1.0e-10, size=(2000, 2))
+
+        assert estimate_coverage_step_m(_sequence(burst)) == pytest.approx(1.0e-7, rel=0.01)
+        assert estimate_coverage_step_m(
+            _sequence(numpy.concatenate((grid, grid)))
+        ) == pytest.approx(1.0e-7)
+
+    def test_the_central_block_keeps_the_spacing(self) -> None:
+        step_m = estimate_coverage_step_m(
+            _sequence(_grid(1.0e-7, 1.0e-7, 40, 40)), max_positions=200
+        )
+        assert step_m == pytest.approx(1.0e-7)
+
+    @pytest.mark.parametrize(
+        'xy',
+        [numpy.column_stack((numpy.arange(5) * 1.0e-7, numpy.zeros(5))), numpy.zeros((2, 2))],
+        ids=['collinear', 'two'],
+    )
+    def test_positions_spanning_no_area_are_refused(self, xy: numpy.ndarray) -> None:
+        with pytest.raises(ValueError, match='span no area'):
+            estimate_coverage_step_m(_sequence(xy))
 
 
 # ---------------------------------------------------------------------------
@@ -800,3 +871,56 @@ class TestComputeProbeOverlap:
         assert numpy.isfinite(strict.redundancy).sum() < numpy.isfinite(permissive.redundancy).sum()
         assert strict.effective_probe_area_m2 == pytest.approx(permissive.effective_probe_area_m2)
         assert strict.areal_redundancy == pytest.approx(permissive.areal_redundancy)
+
+
+def test_the_coverage_overlap_matches_the_areal_overlap_on_a_raster() -> None:
+    pixel_size_m = 1.0e-7
+    product = _make_product(
+        object_array=_delta_object(96, 96),
+        probe_array=_disc_probe(32, 32, radius_px=10.0),
+        positions=_raster_positions(5, 8, pixel_size_m),
+        pixel_size_m=pixel_size_m,
+    )
+    m = compute_probe_overlap(product)
+
+    assert m.coverage_step_m == pytest.approx(8 * pixel_size_m)
+    # The covered area spills past a 5 x 5 raster by the probe's edge, which widens the areal
+    # step 13% here (0.60 against 0.55); a larger raster brings them closer.
+    assert m.coverage_overlap == pytest.approx(m.equivalent_linear_overlap, abs=0.07)
+
+
+def test_the_coverage_overlap_sees_gaps_between_scan_lines() -> None:
+    """Lines 24 pixels apart, points 2 apart: the areal step hides the gap, coverage does not."""
+    pixel_size_m = 1.0e-7
+    positions = [
+        ProbePosition(
+            index=row * 21 + col,
+            x_m=(col - 10) * 2 * pixel_size_m,
+            y_m=(row - 1) * 24 * pixel_size_m,
+        )
+        for row in range(3)
+        for col in range(21)
+    ]
+    product = _make_product(
+        object_array=_delta_object(128, 128),
+        probe_array=_disc_probe(32, 32, radius_px=8.0),
+        positions=positions,
+        pixel_size_m=pixel_size_m,
+    )
+    m = compute_probe_overlap(product)
+
+    assert m.coverage_overlap < 0.0 < m.equivalent_linear_overlap
+
+
+def test_the_coverage_step_is_nan_for_collinear_positions() -> None:
+    pixel_size_m = 1.0e-7
+    product = _make_product(
+        object_array=_delta_object(32, 64),
+        probe_array=_disc_probe(16, 16, radius_px=4.0),
+        positions=[
+            ProbePosition(index=i, x_m=(i - 1) * 4 * pixel_size_m, y_m=0.0) for i in range(3)
+        ],
+        pixel_size_m=pixel_size_m,
+    )
+
+    assert math.isnan(compute_probe_overlap(product).coverage_step_m)

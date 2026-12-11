@@ -23,7 +23,7 @@ from PyQt5.QtWidgets import (
 
 from ptychodus.api.constants import LengthUnit
 from ptychodus.api.diffraction import Polarization
-from ptychodus.api.defocus import AutofocusEstimate, ParallaxEstimate
+from ptychodus.api.defocus import DefocusEstimate, DefocusMethod
 from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.scattering.geometry import ScatteringIssue, find_scattering_issues
 from ptychodus.model.observer import Observable, Observer
@@ -573,30 +573,55 @@ class ProductEditorViewController(Observer, DiffractionDatasetRepositoryObserver
         self._dialog.actions_view.estimate_defocus_button.setEnabled(False)
         self._product_api.estimate_defocus(self._product_index, on_finished=self._report_defocus)
 
-    def _report_defocus(
-        self, estimate: ParallaxEstimate | None, refined: AutofocusEstimate | None, applied: bool
-    ) -> None:
+    def _report_defocus(self, estimate: DefocusEstimate | None, applied: bool) -> None:
         self._dialog.actions_view.estimate_defocus_button.setEnabled(True)
 
         if estimate is None:
-            text = 'The parallax gives no defocus estimate; see the log.'
+            QMessageBox.information(
+                self._dialog, 'Estimate Defocus', 'No defocus estimate; see the log.'
+            )
+            return
+
+        parallax = estimate.parallax
+        refined = estimate.autofocus
+        sampling = estimate.sampling
+        text = ''
+
+        if parallax is None:
+            text += 'The parallax gives no defocus estimate.\n'
         else:
-            text = (
-                f'Parallax defocus {estimate.defocus_distance_m * 1e3:.4g} '
-                f'\u00b1 {estimate.standard_error_m * 1e3:.2g} mm\n'
-                f'Depth of focus {estimate.depth_of_focus_m * 1e3:.4g} mm\n'
-            )
-
-            if refined is not None and not refined.kept_initial:
-                text += f'Autofocus defocus {refined.defocus_distance_m * 1e3:.4g} mm\n'
-            elif refined is not None:
-                text += 'Autofocus keeps the parallax defocus, which lies near focus.\n'
-
             text += (
-                'Resolved: the focus position is set.'
-                if applied
-                else 'Not resolved: the focus position is left as it was.'
+                f'Parallax defocus {parallax.defocus_distance_m * 1e3:.4g} '
+                f'\u00b1 {parallax.standard_error_m * 1e3:.2g} mm\n'
+                f'Depth of focus {parallax.depth_of_focus_m * 1e3:.4g} mm\n'
             )
+
+        if refined is not None and not refined.kept_initial:
+            text += f'Autofocus defocus {refined.defocus_distance_m * 1e3:.4g} mm\n'
+        elif refined is not None:
+            text += 'Autofocus keeps the parallax defocus, which lies near focus.\n'
+
+        if sampling is not None:
+            text += f'Probe window {sampling.window_m * 1e6:.4g} \u00b5m\n'
+
+            if sampling.coverage_step_m is not None:
+                text += f'Coverage step {sampling.coverage_step_m * 1e6:.4g} \u00b5m\n'
+
+        if estimate.method in (DefocusMethod.PARALLAX, DefocusMethod.AUTOFOCUS):
+            text += f'Resolved: the {estimate.method} defocus is set'
+            text += ', raised so the probe spans the coverage step.' if estimate.is_floored else '.'
+        elif estimate.method is DefocusMethod.WINDOW:
+            text += (
+                f'Not resolved: the probe fills half its window at '
+                f'{estimate.defocus_distance_m * 1e3:.4g} mm, '
+            )
+            text += (
+                'which is set.'
+                if applied
+                else 'but the focus position the product states is left as it was.'
+            )
+        else:
+            text += 'Not resolved: the focus position is left as it was.'
 
         QMessageBox.information(self._dialog, 'Estimate Defocus', text)
 

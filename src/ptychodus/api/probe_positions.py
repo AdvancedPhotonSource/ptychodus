@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import cast, overload, TypeVar
 import logging
+import math
 
 import numpy
 
@@ -265,6 +266,26 @@ class ProbePositionFileReader(FileReader[ProbePositionSequence]):
 
 class ProbePositionFileWriter(FileWriter[ProbePositionSequence]):
     """Plugin interface for writing probe position files."""
+
+
+def select_central_positions(
+    positions: ProbePositionSequence, max_positions: int
+) -> IntegerArrayType:
+    """The rows of *positions* inside a box centred on the scan holding about *max_positions*.
+
+    The box has the scan's aspect ratio and the fraction ``max_positions / len(positions)``
+    of its bounding area, so a uniformly sampled scan keeps its spacing; a strided subset
+    would widen it. Every row is kept when *max_positions* reaches the number of positions.
+    """
+    num_positions = len(positions)
+
+    if max_positions >= num_positions:
+        return numpy.arange(num_positions)
+
+    xy = numpy.column_stack((positions.get_coordinates_x_m(), positions.get_coordinates_y_m()))
+    centre = 0.5 * (xy.min(axis=0) + xy.max(axis=0))
+    half = 0.5 * (xy.max(axis=0) - xy.min(axis=0)) * math.sqrt(max_positions / num_positions)
+    return numpy.flatnonzero(numpy.all(numpy.abs(xy - centre) <= half, axis=1))
 
 
 def calculate_probe_positions_geometry(

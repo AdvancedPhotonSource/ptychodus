@@ -10,7 +10,11 @@ from __future__ import annotations
 import numpy
 import pytest
 
-from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
+from ptychodus.api.probe_positions import (
+    ProbePosition,
+    ProbePositionSequence,
+    select_central_positions,
+)
 
 
 class TestProbePositionPhotonCount:
@@ -205,3 +209,30 @@ class TestMatchIndexes:
 
         assert indexes.size == 0
         assert reference_xy_m.shape == test_xy_m.shape == (0, 2)
+
+
+def _square_raster(num_per_side: int) -> ProbePositionSequence:
+    return ProbePositionSequence(
+        [
+            ProbePosition(index=row * num_per_side + col, x_m=col * 1.0e-7, y_m=row * 1.0e-7)
+            for row in range(num_per_side)
+            for col in range(num_per_side)
+        ]
+    )
+
+
+def test_the_central_block_holds_about_the_positions_asked_for_about_the_centre() -> None:
+    positions = _square_raster(40)
+
+    rows = select_central_positions(positions, 400)
+
+    # A box of half the side holds 20 or 21 rows and columns of the raster.
+    assert 400 <= rows.size <= 441
+    x_m = positions.get_coordinates_x_m()[rows]
+    y_m = positions.get_coordinates_y_m()[rows]
+    assert numpy.mean(x_m) == pytest.approx(19.5e-7)
+    assert numpy.mean(y_m) == pytest.approx(19.5e-7)
+
+
+def test_every_position_is_kept_when_no_more_are_asked_for() -> None:
+    numpy.testing.assert_array_equal(select_central_positions(_square_raster(5), 25), range(25))

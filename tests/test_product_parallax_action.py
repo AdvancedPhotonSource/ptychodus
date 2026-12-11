@@ -1,14 +1,17 @@
-"""The product API's parallax defocus action, run inline on the parallax fixtures.
+"""The product API's defocus action, run inline on the parallax fixtures.
 
 Behaviors verified:
   - a resolved parallax sets the product's focus position to the negated defocus
-  - an unresolved one, at focus, leaves the focus position alone
+  - a resolved defocus whose probe would leave gaps is raised to the coverage floor
+  - an unresolved one, at focus, sets the window prior where the product states no focus,
+    and leaves a stated focus alone
   - near-field data is refused without making an estimate
   - replacing a stated focus reports a disagreement in sign or beyond ParallaxRtol
   - the settings-driven estimate runs on insert only where EstimateDefocusFromParallax
     is set, as it is by default, and the product states no focus of its own
   - it runs on newly created products only, never on a copied, loaded or reconstructed one
   - inserting a product reaches the settings-driven estimate at all
+  - autofocus, off by default, refines a resolved defocus only
 """
 
 from __future__ import annotations
@@ -19,7 +22,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ptychodus.api.defocus import AutofocusEstimate, ParallaxEstimate
+from ptychodus.api.defocus import (
+    AutofocusEstimate,
+    DefocusEstimate,
+    DefocusMethod,
+    SamplingDefocusEstimate,
+)
 from ptychodus.api.probe_positions import ProbePositionSequence
 from ptychodus.api.product import ProductMetadata
 from ptychodus.api.propagate import ExitWavePropagation
@@ -95,12 +103,12 @@ def _settings() -> ProductSettings:
 
 def _estimate(
     defocus_m: float, metadata: ProductMetadata = METADATA
-) -> tuple[MagicMock, list[tuple[ParallaxEstimate | None, bool]]]:
+) -> tuple[MagicMock, list[tuple[DefocusEstimate | None, bool]]]:
     api, item = _api(defocus_m, metadata)
-    results: list[tuple[ParallaxEstimate | None, bool]] = []
+    results: list[tuple[DefocusEstimate | None, bool]] = []
 
     api.estimate_defocus(
-        0, on_finished=lambda estimate, refined, applied: results.append((estimate, applied))
+        0, on_finished=lambda estimate, applied: results.append((estimate, applied))
     )
     return item, results
 
@@ -112,17 +120,56 @@ def test_a_resolved_parallax_sets_the_focus_position(defocus_m: float) -> None:
     [(estimate, applied)] = results
     assert applied
     assert estimate is not None
+    assert estimate.method is DefocusMethod.PARALLAX and not estimate.is_floored
     # The parallax fit to the fixture's sampled bright field is about 3% off.
     assert estimate.defocus_distance_m == pytest.approx(defocus_m, rel=0.06)
     focus = item.get_metadata_item.return_value.focus_object_distance_m
     focus.set_value.assert_called_once_with(-estimate.defocus_distance_m)
 
 
-def test_an_unresolved_parallax_leaves_the_focus_position_alone() -> None:
-    item, results = _estimate(0.0)
+def test_a_resolved_defocus_that_leaves_gaps_is_raised_to_the_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A floor of 5 mm stands in for a coarse scan; the 2 mm defocus keeps its sign."""
+    floor = SamplingDefocusEstimate(
+        window_defocus_magnitude_m=6.0e-3,
+        floor_defocus_magnitude_m=5.0e-3,
+        window_m=3.2e-6,
+        coverage_step_m=2.0e-6,
+        is_floor_capped=False,
+    )
+    monkeypatch.setattr(
+        'ptychodus.api.defocus.estimate_defocus_from_sampling', lambda *a, **k: floor
+    )
+    item, [(estimate, applied)] = _estimate(-2.0e-3)
 
-    [(estimate, applied)] = results
-    assert estimate is not None
+    assert applied and estimate is not None
+    assert estimate.method is DefocusMethod.PARALLAX and estimate.is_floored
+    assert estimate.defocus_distance_m == pytest.approx(-5.0e-3)
+    item.get_metadata_item.return_value.focus_object_distance_m.set_value.assert_called_once_with(
+        pytest.approx(5.0e-3)
+    )
+
+
+def test_an_unresolved_parallax_sets_the_window_prior_on_an_unstated_focus() -> None:
+    item, [(estimate, applied)] = _estimate(0.0)
+
+    assert applied and estimate is not None
+    assert estimate.method is DefocusMethod.WINDOW
+    assert estimate.sampling is not None
+    assert abs(estimate.defocus_distance_m) == pytest.approx(
+        estimate.sampling.window_defocus_magnitude_m
+    )
+    item.get_metadata_item.return_value.focus_object_distance_m.set_value.assert_called_once_with(
+        -estimate.defocus_distance_m
+    )
+
+
+def test_an_unresolved_parallax_leaves_a_stated_focus_alone() -> None:
+    """The window prior measures nothing, so it never replaces a stated focus."""
+    item, [(estimate, applied)] = _estimate(0.0, replace(METADATA, focus_object_distance_m=-1e-3))
+
+    assert estimate is not None and estimate.method is DefocusMethod.WINDOW
     assert not applied
     item.get_metadata_item.return_value.focus_object_distance_m.set_value.assert_not_called()
 
@@ -268,7 +315,7 @@ def _autofocus(
     monkeypatch: pytest.MonkeyPatch,
     refined: AutofocusEstimate | Exception,
     defocus_m: float = 2.0e-3,
-) -> tuple[MagicMock, list[tuple[ParallaxEstimate | None, AutofocusEstimate | None, bool]]]:
+) -> tuple[MagicMock, list[tuple[DefocusEstimate | None, AutofocusEstimate | None, bool]]]:
     """Estimate with autofocus on, *refined* standing in for its answer."""
 
     def fake(*args: object, **kwargs: object) -> AutofocusEstimate:
@@ -277,15 +324,15 @@ def _autofocus(
 
         return refined
 
-    monkeypatch.setattr('ptychodus.model.product.api.estimate_defocus_by_autofocus', fake)
+    monkeypatch.setattr('ptychodus.api.defocus.estimate_defocus_by_autofocus', fake)
     settings = _settings()
     settings.refine_defocus_by_autofocus.set_value(True)
     api, item = _api(defocus_m, settings=settings)
-    results: list[tuple[ParallaxEstimate | None, AutofocusEstimate | None, bool]] = []
+    results: list[tuple[DefocusEstimate | None, AutofocusEstimate | None, bool]] = []
     api.estimate_defocus(
         0,
-        on_finished=lambda estimate, autofocus, applied: results.append(
-            (estimate, autofocus, applied)
+        on_finished=lambda estimate, applied: results.append(
+            (estimate, None if estimate is None else estimate.autofocus, applied)
         ),
     )
     return item, results
@@ -319,6 +366,7 @@ def test_autofocus_that_keeps_the_parallax_defocus_applies_it(
     )
 
     assert applied and estimate is not None and refined is not None
+    assert estimate.method is DefocusMethod.PARALLAX
     item.get_metadata_item.return_value.focus_object_distance_m.set_value.assert_called_once_with(
         -estimate.defocus_distance_m
     )
@@ -327,7 +375,7 @@ def test_autofocus_that_keeps_the_parallax_defocus_applies_it(
 def test_a_failed_autofocus_applies_the_parallax_defocus(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    with caplog.at_level(logging.ERROR, logger='ptychodus.model.product.api'):
+    with caplog.at_level(logging.WARNING, logger='ptychodus.api.defocus'):
         item, [(estimate, refined, applied)] = _autofocus(monkeypatch, ValueError('no pairs'))
 
     assert applied and estimate is not None and refined is None
@@ -342,10 +390,10 @@ def test_an_unresolved_parallax_is_not_autofocused(monkeypatch: pytest.MonkeyPat
         monkeypatch, AssertionError('autofocus refines a resolved defocus only'), defocus_m=0.0
     )
 
-    assert estimate is not None and refined is None and not applied
-    item.get_metadata_item.return_value.focus_object_distance_m.set_value.assert_not_called()
+    assert estimate is not None and refined is None
+    assert estimate.method is DefocusMethod.WINDOW
 
 
-def test_autofocus_is_on_by_default() -> None:
-    """It found the reference waist where the parallax misses it, on held-out data."""
-    assert ProductSettings(SettingsRegistry()).refine_defocus_by_autofocus.get_value()
+def test_autofocus_is_off_by_default() -> None:
+    """It costs a minute or more, and the reconstruction refines the probe regardless."""
+    assert not ProductSettings(SettingsRegistry()).refine_defocus_by_autofocus.get_value()

@@ -39,6 +39,7 @@ from pydantic import BaseModel
 
 from ptychodus.api.accumulate import (
     AssemblyMomentAccumulator,
+    DiffractionMoments,
     IncidentBeamEstimate,
     estimate_incident_beam,
 )
@@ -72,7 +73,7 @@ from ptychodus.api.diffraction import (
     DiffractionPattern,
     DiffractionPatternDType,
 )
-from ptychodus.api.geometry import ImageExtent
+from ptychodus.api.geometry import ImageExtent, PixelGeometry
 from ptychodus.api.io import StandardFileLayout, save_diffraction_data, save_product
 from ptychodus.api.object import ObjectGeometry
 from ptychodus.api.options import (
@@ -82,7 +83,9 @@ from ptychodus.api.options import (
     parse_options_document,
 )
 from ptychodus.api.defocus import (
-    estimate_defocus_by_autofocus,
+    DefocusEstimate,
+    DefocusMethod,
+    estimate_defocus,
     estimate_defocus_from_assembled_data,
 )
 from ptychodus.api.plugins import PluginCatalog
@@ -356,99 +359,106 @@ def estimate_focus_object_distance_m(
     bin_size_px: int = 4,
     minimum_significance: float = 3.0,
     minimum_defocus_dof: float = 1.0,
-    autofocus: bool = True,
-) -> float:
-    """The focus position the far-field data measure, or zero when they resolve none.
+    autofocus: bool = False,
+    moments: DiffractionMoments | None = None,
+    window_geometry: ProbeGeometry | None = None,
+) -> tuple[float, DefocusMethod]:
+    """The focus position the far-field data imply, by :func:`ptychodus.api.defocus.estimate_defocus`,
+    and what decided it.
 
-    The parallax gives the defocus in one binned pass over the patterns (see
-    :func:`ptychodus.api.defocus.estimate_defocus_from_assembled_data`). It is applied
-    only when it reaches *minimum_significance* standard errors and *minimum_defocus_dof*
-    depths of focus; otherwise the focus is zero -- indistinguishable from the focus at
-    those thresholds -- and a warning names *source*, where a value can be stated instead.
-    With *autofocus*, a resolved defocus is then refined by
-    :func:`ptychodus.api.defocus.estimate_defocus_by_autofocus`, which keeps it
-    near focus and is skipped, with a warning, if it fails.
+    *probe_geometry* is the grid the patterns sample, and *window_geometry* the grid the
+    probe is built on, where that differs. Given *moments* binned as the patterns were
+    assembled and corrected for beam decay by I0, the estimate makes no pass over the
+    patterns; otherwise one pass bins them *bin_size_px* detector pixels a side
+    (:func:`ptychodus.api.defocus.estimate_defocus_from_assembled_data`). A parallax defocus
+    is applied when it reaches *minimum_significance* standard errors and
+    *minimum_defocus_dof* depths of focus, refined by autofocus with *autofocus*, and
+    floored where its probe would leave gaps between the positions. Otherwise the probe
+    fills half its window. A warning names *source*, where a value can be stated instead,
+    whenever the focus is not a measurement.
     """
     remedy = f'Set {source} to state the focus.'
+    estimate: DefocusEstimate | None
 
-    try:
+    if moments is not None and moments.binning is not None:
+        estimate = estimate_defocus(
+            moments,
+            positions,
+            object_geometry,
+            probe_geometry,
+            photon_wavelength_m=photon_wavelength_m,
+            detector_distance_m=detector_distance_m,
+            assembled_data=assembled_data if autofocus else None,
+            window_geometry=window_geometry,
+            minimum_significance=minimum_significance,
+            minimum_defocus_dof=minimum_defocus_dof,
+        )
+    else:
         estimate = estimate_defocus_from_assembled_data(
             assembled_data,
             positions,
             object_geometry,
             probe_geometry,
             photon_wavelength_m=photon_wavelength_m,
+            detector_distance_m=detector_distance_m,
             i0_photons_per_count=i0_photons_per_count,
             bin_size_px=bin_size_px,
+            autofocus=autofocus,
+            window_geometry=window_geometry,
+            minimum_significance=minimum_significance,
+            minimum_defocus_dof=minimum_defocus_dof,
         )
-    except ValueError as exc:
-        logger.warning('No parallax defocus estimate (%s); the focus is zero. %s', exc, remedy)
-        return 0.0
 
     if estimate is None:
-        logger.warning('The parallax gives no defocus estimate; the focus is zero. %s', remedy)
-        return 0.0
+        logger.warning('No patterns to estimate the defocus from; the focus is zero. %s', remedy)
+        return 0.0, DefocusMethod.NONE
 
-    logger.info(
-        'Parallax defocus (m): %g +/- %g, Fresnel number %.3g',
-        estimate.defocus_distance_m,
-        estimate.standard_error_m,
-        estimate.fresnel_number,
-    )
+    refined = estimate.autofocus
 
-    if estimate.is_resolved(
-        minimum_significance=minimum_significance, minimum_defocus_dof=minimum_defocus_dof
-    ):
-        defocus_m = estimate.defocus_distance_m
-        method = 'parallax'
+    if refined is not None and refined.kept_initial:
+        logger.info('Autofocus keeps the parallax defocus, which lies near focus.')
 
-        if autofocus:
-            try:
-                refined = estimate_defocus_by_autofocus(
-                    assembled_data,
-                    positions,
-                    object_geometry,
-                    probe_geometry,
-                    photon_wavelength_m=photon_wavelength_m,
-                    detector_distance_m=detector_distance_m,
-                    initial_defocus_m=defocus_m,
-                    depth_of_focus_m=estimate.depth_of_focus_m,
-                )
-            except ValueError as exc:
-                logger.warning('Autofocus failed (%s); keeping the parallax defocus.', exc)
-            else:
-                if refined.kept_initial:
-                    logger.info('Autofocus keeps the parallax defocus, which lies near focus.')
-                else:
-                    defocus_m = refined.defocus_distance_m
-                    method = 'autofocus'
-                    logger.info(
-                        'Autofocus defocus (m): %g, over %d patterns',
-                        defocus_m,
-                        refined.num_patterns,
-                    )
-
-                if refined.on_edge:
-                    logger.warning(
-                        'The autofocus minimum lies on its outermost candidate; the defocus '
-                        'may lie further from the parallax estimate. %s',
-                        remedy,
-                    )
-
-        focus_object_distance_m = -defocus_m
-        logger.info(
-            'Focus-object distance (m): %g (from the %s estimate)', focus_object_distance_m, method
+    if refined is not None and refined.on_edge:
+        logger.warning(
+            'The autofocus minimum lies on its outermost candidate; the defocus may lie '
+            'further from the parallax estimate. %s',
+            remedy,
         )
-        return focus_object_distance_m
 
-    logger.warning(
-        'The parallax defocus is not resolved at %g standard errors and %g depths of focus; '
-        'the focus is zero. %s',
-        minimum_significance,
-        minimum_defocus_dof,
-        remedy,
+    sampling = estimate.sampling
+
+    if estimate.is_floored and sampling is not None:
+        logger.warning(
+            'The %s defocus leaves gaps between the probe positions; raised to %g m, where '
+            'the probe spans the %g m coverage step. %s',
+            estimate.method,
+            abs(estimate.defocus_distance_m),
+            sampling.coverage_step_m,
+            remedy,
+        )
+    elif estimate.method is DefocusMethod.WINDOW and sampling is not None:
+        logger.warning(
+            'The parallax defocus is not resolved at %g standard errors and %g depths of '
+            'focus; the defocus is %g m, where the probe fills half its %g m window. %s',
+            minimum_significance,
+            minimum_defocus_dof,
+            estimate.defocus_distance_m,
+            sampling.window_m,
+            remedy,
+        )
+    elif estimate.method is DefocusMethod.NONE:
+        logger.warning(
+            'Neither the parallax nor the mean pattern gives a defocus; the focus is zero. %s',
+            remedy,
+        )
+
+    focus_object_distance_m = -estimate.defocus_distance_m
+    logger.info(
+        'Focus-object distance (m): %g (from the %s estimate)',
+        focus_object_distance_m,
+        estimate.method,
     )
-    return 0.0
+    return focus_object_distance_m, estimate.method
 
 
 def _estimate_crop_region(
@@ -1086,8 +1096,9 @@ def estimate_incident_beam_from_assembled_data(
 def generate_average_pattern_initial_probe(
     logger: logging.Logger,
     probe_geometry: ProbeGeometry,
-    assembled_data: AssembledDiffractionData,
+    moments: DiffractionMoments,
     *,
+    detector_pixel_geometry: PixelGeometry,
     photon_wavelength_m: float,
     detector_distance_m: float,
     exit_wave_propagation: ExitWavePropagation,
@@ -1105,15 +1116,17 @@ def generate_average_pattern_initial_probe(
     where the probe plane sits. The mean pattern carries the mean transmitted photons,
     which is less than the incident photon count wherever the sample absorbs, so the
     probe is rescaled to *probe_photon_count*, the illumination it states.
+
+    The mean pattern is the one *moments* accumulated, so no pass over the patterns is
+    made. It is already corrected for any background and flat field, each pattern clipped at
+    zero before averaging, and its mask holds the pixels those maps leave unusable.
     """
     logger.info('Generating the initial probe by back-propagating the mean pattern')
     probe = generate_average_pattern_probe(
         probe_geometry,
-        assembled_data.get_mean_pattern(),
-        detector_pixel_geometry=assembled_data.get_pixel_geometry(),
-        bad_pixels=assembled_data.get_bad_pixels(),
-        background=assembled_data.get_background(),
-        flat_field=assembled_data.get_flat_field(),
+        moments.mean_pattern,
+        detector_pixel_geometry=detector_pixel_geometry,
+        bad_pixels=moments.bad_pixels,
         photon_wavelength_m=photon_wavelength_m,
         detector_distance_m=detector_distance_m,
         exit_wave_propagation=exit_wave_propagation,

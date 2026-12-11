@@ -51,13 +51,15 @@ from ptychodus.api.diffraction import (
 )
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
 from ptychodus.api.interpolate import interpolate_at_indexes
-from ptychodus.api.object import ObjectGeometry, ObjectGeometryProvider, compute_object_geometry
-from ptychodus.api.options import apply_options_document
-from ptychodus.api.defocus import (
-    ParallaxEstimate,
-    estimate_defocus_by_autofocus,
-    estimate_defocus_from_parallax,
+from ptychodus.api.object import (
+    Object,
+    ObjectGeometry,
+    ObjectGeometryProvider,
+    compute_object_geometry,
 )
+from ptychodus.api.simulate.object import generate_uniform_object
+from ptychodus.api.options import apply_options_document
+from ptychodus.api.defocus import DefocusMethod, estimate_defocus
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.preprocess.diffraction import BinningStep, DiffractionPrepPipeline
 from ptychodus.api.probe import ProbeEnsemble, ProbeGeometry, ProbeGeometryProvider
@@ -197,9 +199,9 @@ class StreamConfiguration(BaseModel):
     parallax_bin_size_px: int = Field(4, ge=0)
     parallax_min_significance: float = Field(3.0, ge=0.0)
     parallax_min_defocus_dof: float = Field(1.0, ge=0.0)
-    # Each scan's final estimate refines a resolved parallax defocus by autofocus, from all
-    # its patterns; periodic estimates, which see moments only, use the parallax alone.
-    defocus_estimate: Literal['autofocus', 'parallax'] = 'autofocus'
+    # 'autofocus' refines each scan's final estimate of a resolved parallax defocus, from
+    # all its patterns; periodic estimates, which see moments only, use the parallax alone.
+    defocus_estimate: Literal['autofocus', 'parallax'] = 'parallax'
 
     # Timing
     estimate_period_s: float = Field(5.0, gt=0.0)
@@ -1231,13 +1233,15 @@ def estimate_product(
 
     1. The incident beam -- photon count and mean transmission -- from the detector sums,
        corrected for beam decay by the positions' I0.
-    2. When the configuration states no focus, the propagation is Fraunhofer or the
-       Fresnel transform, and the moments were binned, the parallax defocus; a resolved estimate sets the focus, and an
-       unresolved one leaves it at zero. Given the scan's *assembled_data* and the
-       configuration's `defocus_estimate` of `autofocus`, a resolved defocus is first
-       refined by :func:`~ptychodus.api.defocus.estimate_defocus_by_autofocus`.
+    2. When the configuration states no focus and the propagation is Fraunhofer or the
+       Fresnel transform, the defocus by :func:`~ptychodus.api.defocus.estimate_defocus`:
+       the parallax where the moments were binned and it resolves, refined by autofocus
+       given the scan's *assembled_data* and the configuration's `defocus_estimate` of
+       `autofocus`; otherwise the defocus at which the probe fills half its window.
     3. The probe from the mean pattern, scaled to the incident photon count.
-    4. The object by STXM-DPC, with that probe; uniform in near field.
+    4. The object by STXM-DPC, with that probe; uniform in near field, and uniform at the
+       mean transmission where the defocus is the window prior, whose probe phase STXM-DPC
+       cannot correct for.
     """
     configuration = setup.configuration
     moments = snapshot.get_diffraction_moments()
@@ -1253,45 +1257,60 @@ def estimate_product(
         metadata, mean_amplitude_transmission=beam.mean_amplitude_transmission
     )
 
+    defocus_method: DefocusMethod | None = None
+
     if (
         not metadata.exit_wave_propagation.is_near_field
         and configuration.focus_object_distance_m is None
-        and moments.binning is not None
     ):
-        parallax = _estimate_parallax(snapshot, beam.moments)
-
-        if parallax is not None and parallax.is_resolved(
+        estimate = estimate_defocus(
+            beam.moments,
+            positions,
+            snapshot.get_object_geometry(),
+            snapshot.get_probe_geometry(),
+            photon_wavelength_m=snapshot.photon_wavelength_m,
+            detector_distance_m=metadata.detector_distance_m,
+            assembled_data=(
+                assembled_data if configuration.defocus_estimate == 'autofocus' else None
+            ),
             minimum_significance=configuration.parallax_min_significance,
             minimum_defocus_dof=configuration.parallax_min_defocus_dof,
-        ):
-            defocus_m = parallax.defocus_distance_m
+        )
 
-            if assembled_data is not None and configuration.defocus_estimate == 'autofocus':
-                defocus_m = _refine_by_autofocus(snapshot, assembled_data, parallax)
-
-            metadata = replace(metadata, focus_object_distance_m=-defocus_m)
-            snapshot = snapshot.with_metadata(
-                metadata, mean_amplitude_transmission=beam.mean_amplitude_transmission
-            )
-        else:
+        if estimate.method in (DefocusMethod.WINDOW, DefocusMethod.NONE) or estimate.is_floored:
             logger.warning(
-                'No resolved parallax defocus; the focus is zero. Set focus_object_distance_m '
-                'to state the focus.'
+                f'The defocus is {estimate.defocus_distance_m * 1e3:.4g} mm by the '
+                f'{estimate.method} estimate{" (floored)" if estimate.is_floored else ""}. '
+                'Set focus_object_distance_m to state the focus.'
             )
+
+        defocus_method = estimate.method
+        metadata = replace(metadata, focus_object_distance_m=-estimate.defocus_distance_m)
+        snapshot = snapshot.with_metadata(
+            metadata, mean_amplitude_transmission=beam.mean_amplitude_transmission
+        )
 
     probe_generator = AveragePatternProbeGenerator()
     probe = rescale_probe_intensity(
         probe_generator.generate(probe_generator.get_default_options(), snapshot),
         metadata.probe_photon_count,
     )
-    object_generator = STXMDPCObjectGenerator()
-    object_ = object_generator.generate(
-        object_generator.get_default_options(),
-        snapshot,
-        # STXM-DPC draws nothing at random.
-        rng=numpy.random.default_rng(),
-        probe=probe,
-    )
+    object_: Object
+
+    if defocus_method is DefocusMethod.WINDOW:
+        # STXM-DPC corrects for the probe's own phase, which a window prior does not know.
+        object_ = generate_uniform_object(
+            snapshot.get_object_geometry(), amplitude=beam.mean_amplitude_transmission
+        )
+    else:
+        object_generator = STXMDPCObjectGenerator()
+        object_ = object_generator.generate(
+            object_generator.get_default_options(),
+            snapshot,
+            # STXM-DPC draws nothing at random.
+            rng=numpy.random.default_rng(),
+            probe=probe,
+        )
     return Product(
         metadata=metadata,
         probe_positions=positions,
@@ -1299,59 +1318,6 @@ def estimate_product(
         object_=object_,
         losses=[],
     )
-
-
-def _refine_by_autofocus(
-    snapshot: ScanSnapshot, assembled_data: AssembledDiffractionData, parallax: ParallaxEstimate
-) -> float:
-    """The autofocus defocus from the scan's patterns, or the parallax one where autofocus
-    keeps it or fails."""
-    try:
-        refined = estimate_defocus_by_autofocus(
-            assembled_data,
-            snapshot.get_probe_positions(),
-            snapshot.get_object_geometry(),
-            snapshot.get_probe_geometry(),
-            photon_wavelength_m=snapshot.photon_wavelength_m,
-            detector_distance_m=snapshot.metadata.detector_distance_m,
-            initial_defocus_m=parallax.defocus_distance_m,
-            depth_of_focus_m=parallax.depth_of_focus_m,
-        )
-    except ValueError as exc:
-        logger.warning(f'Autofocus failed ({exc}); keeping the parallax defocus.')
-        return parallax.defocus_distance_m
-
-    if refined.kept_initial:
-        logger.info('Autofocus keeps the parallax defocus, which lies near focus.')
-    else:
-        logger.info(f'Autofocus defocus {refined.defocus_distance_m * 1e3:.4g} mm.')
-
-    return refined.defocus_distance_m
-
-
-def _estimate_parallax(
-    snapshot: ScanSnapshot, moments: DiffractionMoments
-) -> ParallaxEstimate | None:
-    try:
-        estimate = estimate_defocus_from_parallax(
-            moments,
-            snapshot.get_probe_positions(),
-            snapshot.get_object_geometry(),
-            snapshot.get_probe_geometry(),
-            photon_wavelength_m=snapshot.photon_wavelength_m,
-        )
-    except ValueError as exc:
-        logger.warning(f'No parallax estimate: {exc}')
-        return None
-
-    if estimate is not None:
-        logger.info(
-            f'Parallax defocus {estimate.defocus_distance_m * 1e3:.4g} '
-            f'+/- {estimate.standard_error_m * 1e3:.2g} mm, '
-            f'Fresnel number {estimate.fresnel_number:.3g}.'
-        )
-
-    return estimate
 
 
 # ---------------------------------------------------------------------------

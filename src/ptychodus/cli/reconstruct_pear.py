@@ -951,7 +951,7 @@ def main() -> ExitCode:
     # Far field states the focus as the negated fzp_defocus_m, else measures it.
     if not params.near_field_ptycho:
         if params.fzp_defocus_m is None:
-            focus_object_distance_m = estimate_focus_object_distance_m(
+            focus_object_distance_m, _ = estimate_focus_object_distance_m(
                 logger,
                 assembled_data,
                 positions,

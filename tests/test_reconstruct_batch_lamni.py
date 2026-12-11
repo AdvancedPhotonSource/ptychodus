@@ -154,6 +154,7 @@ def test_the_average_pattern_probe_is_the_standard_drivers() -> None:
 
     import numpy
 
+    from ptychodus.api.accumulate import compute_diffraction_moments
     from ptychodus.api.assemble import AssembledDiffractionData
     from ptychodus.api.geometry import PixelGeometry
     from ptychodus.api.plugins import PluginRegistry
@@ -175,7 +176,12 @@ def test_the_average_pattern_probe_is_the_standard_drivers() -> None:
         detector_distance_m=2.0,
         magnification=1.0,
     )
+    moments = compute_diffraction_moments(
+        data.get_indexes(), data.get_patterns(), bad_pixels=data.get_bad_pixels()
+    )
+    assert moments is not None
     common = dict(
+        detector_pixel_geometry=data.get_pixel_geometry(),
         photon_wavelength_m=1.24e-10,
         detector_distance_m=2.0,
         exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
@@ -187,7 +193,7 @@ def test_the_average_pattern_probe_is_the_standard_drivers() -> None:
         _settings(),
         PluginRegistry.load_plugins(),
         geometry,
-        data,
+        moments,
         num_positions=6,
         rng=numpy.random.default_rng(1),
         **common,  # type: ignore[arg-type]
@@ -195,7 +201,7 @@ def test_the_average_pattern_probe_is_the_standard_drivers() -> None:
     standard = generate_average_pattern_initial_probe(
         logging.getLogger(__name__),
         geometry,
-        data,
+        moments,
         **common,  # type: ignore[arg-type]
     )
 

@@ -146,6 +146,15 @@ class TestProbeMetricsReport:
         numpy.testing.assert_allclose(report.profile.relative_power.sum(), 1.0)
         _assert_json_ready(report.scalars)
 
+    def test_the_overlap_reports_the_coverage_step(self) -> None:
+        overlap = compute_probe_metrics_report(_make_product()).scalars.overlap
+
+        assert overlap is not None
+        assert overlap.coverage_step_m == pytest.approx(_STEP_PX * _PIXEL_M)
+        assert overlap.coverage_overlap == pytest.approx(
+            1.0 - overlap.coverage_step_m / overlap.effective_probe_diameter_m
+        )
+
     def test_overlap_is_absent_without_positions(self) -> None:
         report = compute_probe_metrics_report(_make_product(positions=ProbePositionSequence()))
 

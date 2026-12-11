@@ -14,15 +14,15 @@ from __future__ import annotations
 
 import math
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy
 import yaml
 
 from ptychodus.api.affine import AffineFitResult, estimate_refinement_affine
-from ptychodus.api.accumulate import AssemblyMomentAccumulator
-from ptychodus.api.assemble import AssembledDiffractionData, assemble_dataset
+from ptychodus.api.accumulate import AssemblyMomentAccumulator, DiffractionMoments
+from ptychodus.api.assemble import assemble_dataset
 from ptychodus.api.constants import energy_eV_to_wavelength_m
 from ptychodus.api.diffraction import BadPixels, CropRegion
 from ptychodus.api.geometry import PixelGeometry
@@ -37,7 +37,11 @@ from ptychodus.api.object import (
     resample_object_to_pixel_size,
 )
 from ptychodus.api.plugins import PluginRegistry
-from ptychodus.api.preprocess.diffraction import DiffractionPrepPipeline, FilterValuesStep
+from ptychodus.api.preprocess.diffraction import (
+    BinningStep,
+    DiffractionPrepPipeline,
+    FilterValuesStep,
+)
 from ptychodus.api.probe import ProbeGeometry, ProbeEnsemble, fit_probe_ensemble
 from ptychodus.api.probe_positions import ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
@@ -154,8 +158,9 @@ def _build_initial_probe(
     settings: BatchSettings,
     registry: PluginRegistry,
     probe_geometry: ProbeGeometry,
-    assembled_data: AssembledDiffractionData,
+    moments: DiffractionMoments,
     *,
+    detector_pixel_geometry: PixelGeometry,
     photon_wavelength_m: float,
     detector_distance_m: float,
     num_positions: int,
@@ -173,7 +178,8 @@ def _build_initial_probe(
             generate_average_pattern_initial_probe(
                 logger,
                 probe_geometry,
-                assembled_data,
+                moments,
+                detector_pixel_geometry=detector_pixel_geometry,
                 photon_wavelength_m=photon_wavelength_m,
                 detector_distance_m=detector_distance_m,
                 exit_wave_propagation=exit_wave_propagation,
@@ -384,8 +390,18 @@ def reconstruct_one_scan(
         )
     )
 
-    # Accumulated as the arrays land, so the beam estimate below costs no second pass.
-    assembly_moments = AssemblyMomentAccumulator()
+    # A probe read from a file uses no focus, so none is estimated for it. Deciding before
+    # assembly lets the patterns be binned for the parallax as they land.
+    estimates_defocus = (
+        not exit_wave_propagation.is_near_field
+        and stated_focus_object_distance_m is None
+        and settings.initial_probe.probe_source != 'file'
+    )
+    # Accumulated as the arrays land, so the beam and defocus estimates below cost no
+    # second pass.
+    assembly_moments = AssemblyMomentAccumulator(
+        binning=BinningStep(bin_size_x=4, bin_size_y=4) if estimates_defocus else None
+    )
     assembled_data = assemble_dataset(
         raw_dataset,
         pipeline,
@@ -449,8 +465,12 @@ def reconstruct_one_scan(
         positions, probe_geometry, padding_px=settings.initial_object.object_padding_px
     )
 
-    if not exit_wave_propagation.is_near_field and stated_focus_object_distance_m is None:
-        focus_object_distance_m = estimate_focus_object_distance_m(
+    incident_beam = estimate_incident_beam_from_assembled_data(
+        assembled_data, positions, assembly_moments=assembly_moments
+    )
+
+    if estimates_defocus:
+        focus_object_distance_m, _ = estimate_focus_object_distance_m(
             logger,
             assembled_data,
             positions,
@@ -459,11 +479,13 @@ def reconstruct_one_scan(
             photon_wavelength_m=photon_wavelength_m,
             detector_distance_m=detector_distance_m,
             source=focus_source,
+            moments=incident_beam.moments,
+            window_geometry=probe_geometry,
         )
-
-    incident_beam = estimate_incident_beam_from_assembled_data(
-        assembled_data, positions, assembly_moments=assembly_moments
-    )
+        # The binned patterns served only the estimate; they need not outlive it.
+        incident_beam = replace(
+            incident_beam, moments=incident_beam.moments.without_binned_patterns()
+        )
     probe_photon_count = (
         incident_beam.incident_photon_count
         if overrides.probe_photon_count is None
@@ -474,7 +496,8 @@ def reconstruct_one_scan(
         settings,
         registry,
         probe_geometry,
-        assembled_data,
+        incident_beam.moments,
+        detector_pixel_geometry=assembled_data.get_pixel_geometry(),
         photon_wavelength_m=photon_wavelength_m,
         detector_distance_m=detector_distance_m,
         num_positions=len(positions),

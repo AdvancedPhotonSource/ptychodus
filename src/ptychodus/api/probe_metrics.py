@@ -519,6 +519,24 @@ class ProbeExtent:
         """The defocus in depths of focus, ``|z| / depth_of_focus_m``; zero at focus."""
         return abs(self.defocus_distance_m) / self.depth_of_focus_m
 
+    def compute_defocus_magnitude_m(self, beam_sigma_m: float) -> float:
+        """The defocus magnitude at which :attr:`beam_sigma_m` reaches *beam_sigma_m*.
+
+        The isotropic beam width squared is the mean over the principal axes of ``sigma_0**2
+        + (lambda * z * sigma_q)**2``, so ``z**2 = (sigma**2 - mean(sigma_0**2)) / (lambda**2
+        * mean(sigma_q**2))``. It does not depend on :attr:`defocus_distance_m`. Zero where
+        the transform-limited waist already reaches *beam_sigma_m*.
+        """
+        spreads_per_m = (self.spread_major_per_m, self.spread_minor_per_m)
+        waist_variance_m2 = sum(self._waist_sigma_m(q) ** 2 for q in spreads_per_m) / 2.0
+        spread_variance_per_m2 = sum(q**2 for q in spreads_per_m) / 2.0
+        excess_m2 = beam_sigma_m**2 - waist_variance_m2
+
+        if excess_m2 <= 0.0:
+            return 0.0
+
+        return math.sqrt(excess_m2 / spread_variance_per_m2) / self.photon_wavelength_m
+
 
 def estimate_probe_extent(
     mean_pattern: RealArrayType,

@@ -19,6 +19,7 @@ import pytest
 pytest.importorskip('ptychi')
 
 from ptychodus.api.assemble import AssembledDiffractionData  # noqa: E402
+from ptychodus.api.defocus import DefocusMethod  # noqa: E402
 from ptychodus.api.diffraction import (  # noqa: E402
     DiffractionIndexes,
     SimpleDiffractionDataset,
@@ -229,8 +230,14 @@ def test_no_profile_presets_a_zone_plate() -> None:
 
 
 def test_every_profile_generates_the_initial_object_by_stxm_dpc() -> None:
+    logger = logging.getLogger(__name__)
+
     for name, profile in _profiles().items():
-        assert _defaults(profile).initial_object is rs.InitialObject.STXM_DPC, name
+        assert _defaults(profile).initial_object is None, name
+        assert (
+            rs._resolve_initial_object(logger, None, profile, DefocusMethod.PARALLAX)
+            is rs.InitialObject.STXM_DPC
+        ), name
 
     parser = rs.build_standard_parser(_profiles()['bnp'])
     base = ['--diffraction-file', 'd', '--position-file', 'p', '--output-directory', 'o']
@@ -241,6 +248,27 @@ def test_every_profile_generates_the_initial_object_by_stxm_dpc() -> None:
 
     with pytest.raises(SystemExit):
         parser.parse_args([*base, '--initial-object', 'random'])
+
+
+@pytest.mark.parametrize(
+    ('requested', 'method', 'expected'),
+    [
+        (None, DefocusMethod.WINDOW, rs.InitialObject.UNIFORM),
+        (None, None, rs.InitialObject.STXM_DPC),
+        (None, DefocusMethod.AUTOFOCUS, rs.InitialObject.STXM_DPC),
+        (rs.InitialObject.STXM_DPC, DefocusMethod.WINDOW, rs.InitialObject.STXM_DPC),
+    ],
+    ids=['window-prior', 'stated-focus', 'measured', 'asked-for'],
+)
+def test_a_window_prior_defocus_starts_from_a_uniform_object_unless_told_otherwise(
+    requested: rs.InitialObject | None,
+    method: DefocusMethod | None,
+    expected: rs.InitialObject,
+) -> None:
+    """STXM-DPC corrects for the probe's phase, which a window prior does not know."""
+    profile = _profiles()['bnp']
+
+    assert rs._resolve_initial_object(logging.getLogger(), requested, profile, method) is expected
 
 
 # --- the initial object ----------------------------------------------------------------

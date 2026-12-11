@@ -163,6 +163,8 @@ class ProbeOverlapScalars:
     equivalent_linear_overlap: float
     effective_probe_diameter_m: float
     effective_step_size_m: float
+    coverage_overlap: float
+    coverage_step_m: float
     mean_pairwise_overlap: float
     median_pairwise_overlap: float
     minimum_pairwise_overlap: float
@@ -176,6 +178,8 @@ class ProbeOverlapScalars:
             equivalent_linear_overlap=float(metrics.equivalent_linear_overlap),
             effective_probe_diameter_m=float(metrics.effective_probe_diameter_m),
             effective_step_size_m=float(metrics.effective_step_size_m),
+            coverage_overlap=float(metrics.coverage_overlap),
+            coverage_step_m=float(metrics.coverage_step_m),
             mean_pairwise_overlap=float(metrics.mean_pairwise_overlap),
             median_pairwise_overlap=float(metrics.median_pairwise_overlap),
             minimum_pairwise_overlap=float(metrics.minimum_pairwise_overlap),

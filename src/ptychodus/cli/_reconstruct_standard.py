@@ -26,7 +26,7 @@ import argparse
 import logging
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 
@@ -34,7 +34,11 @@ import numpy
 
 from ptychodus.api.options import OptionsError
 from ptychodus.api.affine import AffineTransform, transform_probe_positions
-from ptychodus.api.accumulate import AssemblyMomentAccumulator, IncidentBeamEstimate
+from ptychodus.api.accumulate import (
+    AssemblyMomentAccumulator,
+    DiffractionMoments,
+    IncidentBeamEstimate,
+)
 from ptychodus.api.assemble import (
     AssembledDiffractionData,
     DetectorCorrections,
@@ -42,6 +46,7 @@ from ptychodus.api.assemble import (
     compute_dataset_detector_sums,
 )
 from ptychodus.api.constants import energy_eV_to_wavelength_m
+from ptychodus.api.defocus import DefocusMethod
 from ptychodus.api.diffraction import (
     BadPixels,
     CropRegion,
@@ -56,6 +61,7 @@ from ptychodus.api.object import Object, ObjectGeometry, compute_object_geometry
 from ptychodus.api.propagate import compute_magnification
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.preprocess.diffraction import (
+    BinningStep,
     DiffractionPrepPipeline,
     FilterValuesStep,
 )
@@ -384,11 +390,13 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         '--initial-object',
         type=InitialObject,
         choices=list(InitialObject),
-        default=profile.default_initial_object,
+        default=None,
         help=(
             'What the initial object is generated from: stxm_dpc, the transmission and '
             'phase gradients of the patterns, or uniform, the mean transmission alone. '
-            'Near-field data and Bragg or Laue geometry always generate a uniform object.'
+            f'Omitted, it is {profile.default_initial_object}, but uniform where the defocus '
+            "is only the window prior, since STXM-DPC needs the probe's phase. Near-field "
+            'data and Bragg or Laue geometry always generate a uniform object.'
         ),
     )
     parser.add_argument(
@@ -497,19 +505,20 @@ def _add_scattering_geometry_arguments(parser: argparse.ArgumentParser) -> None:
 def _add_defocus_estimate_arguments(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group(
         'defocus estimate',
-        'Unless the propagation is angular_spectrum, when neither --focus-object-distance-m '
-        'nor the diffraction file states '
-        'the focus, the defocus is measured from the parallax between bright-field images, '
-        'in one binned pass over the patterns, and the focus set from it; an unresolved '
-        'estimate leaves the focus at zero. A resolved estimate is then refined by autofocus: '
-        'the defocus whose average-pattern probe best explains the patterns. The defaults '
-        "match the GUI's Products settings.",
+        'Unless the propagation is angular_spectrum, when neither --focus-object-distance-m, '
+        'the diffraction file nor --probe-file settles the focus, the defocus is measured from '
+        'the parallax between bright-field images, binned as the patterns are assembled. A '
+        'resolved estimate sets the focus, refined by autofocus when asked; an unresolved one '
+        'sets the defocus at which the probe fills half its window. Either way the probe is '
+        "made to span the step between probe positions. The defaults match the GUI's "
+        'Products settings.',
     )
     group.add_argument(
         '--defocus-estimate',
         choices=('autofocus', 'parallax'),
-        default='autofocus',
-        help='Refine the parallax defocus by autofocus, or apply the parallax estimate alone.',
+        default='parallax',
+        help='Apply the parallax estimate, or refine it by autofocus: the defocus whose '
+        'average-pattern probe best explains the patterns, at the cost of a minute or more.',
     )
     group.add_argument(
         '--parallax-bin-size-px',
@@ -874,6 +883,35 @@ def _warn_unused_probe_propagation(
     )
 
 
+def _resolve_initial_object(
+    logger: logging.Logger,
+    requested: InitialObject | None,
+    profile: InstrumentProfile,
+    defocus_method: DefocusMethod | None,
+) -> InitialObject:
+    """The --initial-object asked for, else the instrument's, else uniform under a window prior.
+
+    STXM-DPC removes the probe's own phase gradient from every centroid, and a probe
+    defocused to the window prior has a phase nothing measured: the correction, many times
+    the sample's gradient, then swamps it. A uniform object starts the reconstruction from
+    the mean transmission instead.
+    """
+    if requested is not None:
+        return requested
+
+    if (
+        profile.default_initial_object is InitialObject.STXM_DPC
+        and defocus_method is DefocusMethod.WINDOW
+    ):
+        logger.info(
+            'The defocus is only the window prior, so the probe phase STXM-DPC corrects for '
+            'is unknown; generating a uniform initial object. Pass --initial-object to choose.'
+        )
+        return InitialObject.UNIFORM
+
+    return profile.default_initial_object
+
+
 def _generate_initial_object(
     logger: logging.Logger,
     initial_object: InitialObject,
@@ -951,8 +989,9 @@ def _build_initial_probe(
     registry: PluginRegistry,
     probe_from_file: ProbeEnsemble | None,
     probe_geometry: ProbeGeometry,
-    assembled_data: AssembledDiffractionData,
+    moments: DiffractionMoments,
     *,
+    detector_pixel_geometry: PixelGeometry,
     photon_wavelength_m: float,
     detector_distance_m: float,
     exit_wave_propagation: ExitWavePropagation,
@@ -1017,7 +1056,8 @@ def _build_initial_probe(
     return generate_average_pattern_initial_probe(
         logger,
         probe_geometry,
-        assembled_data,
+        moments,
+        detector_pixel_geometry=detector_pixel_geometry,
         photon_wavelength_m=photon_wavelength_m,
         detector_distance_m=detector_distance_m,
         exit_wave_propagation=exit_wave_propagation,
@@ -1252,9 +1292,24 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
             logger, args, raw_dataset, pipeline, bad_pixels, read_region, corrections
         )
 
+    # A warm-start probe uses no focus, so none is estimated for it. Deciding before
+    # assembly lets the patterns be binned for the parallax as they land.
+    estimates_defocus = (
+        not exit_wave_propagation.is_near_field
+        and stated_focus_object_distance_m is None
+        and probe_from_file is None
+    )
+
     logger.info('Assembling diffraction patterns')
-    # Accumulated as the arrays land, so the beam estimate below costs no second pass.
-    assembly_moments = AssemblyMomentAccumulator()
+    # Accumulated as the arrays land, so the beam and defocus estimates below cost no
+    # second pass.
+    assembly_moments = AssemblyMomentAccumulator(
+        binning=(
+            BinningStep(bin_size_x=args.parallax_bin_size_px, bin_size_y=args.parallax_bin_size_px)
+            if estimates_defocus
+            else None
+        )
+    )
 
     if profile.conditions_patterns:
         assembled_data = assemble_dataset(
@@ -1375,8 +1430,10 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     )
     logger.info('Object geometry: %s', object_geometry)
 
-    if not exit_wave_propagation.is_near_field and stated_focus_object_distance_m is None:
-        focus_object_distance_m = estimate_focus_object_distance_m(
+    defocus_method: DefocusMethod | None = None
+
+    if estimates_defocus:
+        focus_object_distance_m, defocus_method = estimate_focus_object_distance_m(
             logger,
             assembled_data,
             positions,
@@ -1390,7 +1447,15 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
             minimum_significance=args.parallax_min_significance,
             minimum_defocus_dof=args.parallax_min_defocus_dof,
             autofocus=args.defocus_estimate == 'autofocus',
+            moments=incident_beam.moments,
+            window_geometry=probe_geometry,
         )
+        # The binned patterns served only the estimate; they need not outlive it.
+        incident_beam = replace(
+            incident_beam, moments=incident_beam.moments.without_binned_patterns()
+        )
+    elif not exit_wave_propagation.is_near_field and stated_focus_object_distance_m is None:
+        logger.info('The focus is not estimated for the --probe-file warm start; it is zero.')
 
     rng = numpy.random.default_rng(args.seed)
     probe = _build_initial_probe(
@@ -1399,7 +1464,8 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
         registry,
         probe_from_file,
         probe_geometry,
-        assembled_data,
+        incident_beam.moments,
+        detector_pixel_geometry=assembled_data.get_pixel_geometry(),
         photon_wavelength_m=photon_wavelength_m,
         detector_distance_m=detector_distance_m,
         exit_wave_propagation=exit_wave_propagation,
@@ -1421,7 +1487,7 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
 
     object_ = _generate_initial_object(
         logger,
-        args.initial_object,
+        _resolve_initial_object(logger, args.initial_object, profile, defocus_method),
         object_geometry,
         incident_beam,
         positions,

@@ -151,6 +151,8 @@ class ProbeMetricsViewController:
             dialog.effective_step_size_label.setText(
                 _format_length_nm(overlap.effective_step_size_m)
             )
+            dialog.coverage_overlap_label.setText(format_scalar(100.0 * overlap.coverage_overlap))
+            dialog.coverage_step_size_label.setText(_format_length_nm(overlap.coverage_step_m))
             dialog.mean_pairwise_overlap_label.setText(format_scalar(overlap.mean_pairwise_overlap))
             dialog.median_pairwise_overlap_label.setText(
                 format_scalar(overlap.median_pairwise_overlap)
