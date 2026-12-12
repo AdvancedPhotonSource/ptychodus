@@ -49,10 +49,11 @@ One NTNDArray per point: its `uniqueId` is the point's index, and Float64 NDAttr
 - Positions may lag their frames by up to `settle_s` at the end of a scan; during a scan they may lag up to `unpaired_retention_s`.
 - Axes may arrive at different rates and with different indexes: each is interpolated on its own at the frame indexes. Repeated indexes are averaged, gaps between indexes are interpolated linearly, and nothing is extrapolated.
 - A frame joins its scan only once both x and y cover its index.
+- A sample that is not finite, or an I0 that is negative, is discarded on arrival and treated as never sent.
 
 ### I0
 
-Optional incident-beam readings per point, on the axis `i0_name`, in any unit. They correct the detector sums for beam decay; `i0_photons_per_count` converts them to photons, and zero leaves them uncalibrated. I0 is used only when it covers every paired pattern.
+Optional incident-beam readings per point, on the axis `i0_name`, in any unit. They correct the detector sums for beam decay; `i0_photons_per_count` converts them to photons, and zero leaves them uncalibrated. I0 is used only when it covers every paired pattern; until then an estimate leaves it out, and a final estimate without it, while `i0_name` is set, is warned about.
 
 ### Trigger
 
@@ -98,6 +99,7 @@ A `configure` names only the keys to change. It is validated first and rejected 
 | A frame outside the detector-sum bounds | Filtered, as batch assembly does | `num_frames_filtered` |
 | A repeated or decreasing index | Kept, and logged once per scan | `num_frames_duplicated`, `num_frames_regressed` |
 | A mid-scan `configure` | The scan is discarded, unless only the reconstruction changed | `num_frames_discarded` |
+| A position sample is not finite, or an I0 is negative | Discarded on arrival, and logged once per scan per axis; the axis interpolates across it | `num_samples_invalid` |
 | A scan finishes while another waits to be reconstructed | The waiting one is dropped; its data is still stored | `num_reconstructions_dropped` |
 | A trigger with no frames, or while settling | Acknowledged and ignored | none |
 | An acknowledgement that fails | Logged; the scan still finishes | `num_trigger_failures` |

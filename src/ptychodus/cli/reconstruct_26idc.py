@@ -4,8 +4,8 @@
 26-ID-C has written three detector layouts beside one EPICS MDA scan record: Medipix3
 frames as one gzipped TIFF per point (2019) or one plain TIFF per point (2022), and an
 Eiger stack in one HDF5 file beside an instrument-snapshot member (2023). The diffraction
-reader is chosen by the suffix of ``--diffraction-file``; the positions are the
-zone-plate piezo encoders the MDA records as detector channels in every era.
+reader takes any of them, choosing by the suffix of ``--diffraction-file``; the positions
+are the zone-plate piezo encoders the MDA records as detector channels in every era.
 
 Scope and limitations
 ---------------------
@@ -50,7 +50,7 @@ PROFILE = InstrumentProfile(
         'CNM/APS 26-ID-C Hard X-ray Nanoprobe ptychography reconstruction via the ptychodus api.'
     ),
     product_name='26idc-reconstruct',
-    diffraction_reader='CNM_APS_HXN_TIFF',
+    diffraction_reader='CNM_APS_HXN',
     position_reader='CNM_APS_HXN',
     diffraction_file_help=(
         'Any member of the scan: scan_<N>_img_<F>.tif or .tif.gz (the rest of the series '
@@ -65,13 +65,6 @@ PROFILE = InstrumentProfile(
         'Nanoprobe". Empty by default, so the initial probe is generated from the mean pattern. '
         'Ignored with --probe-file.'
     ),
-    diffraction_readers_by_suffix={
-        '.gz': 'CNM_APS_HXN_TIFF',
-        '.tif': 'CNM_APS_HXN_TIFF',
-        '.tiff': 'CNM_APS_HXN_TIFF',
-        '.h5': 'CNM_APS_HXN',
-        '.hdf5': 'CNM_APS_HXN',
-    },
     offers_scattering_geometry=True,
 )
 

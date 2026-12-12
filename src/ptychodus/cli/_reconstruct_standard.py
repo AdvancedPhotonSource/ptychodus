@@ -26,7 +26,7 @@ import argparse
 import logging
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 
@@ -34,7 +34,11 @@ import numpy
 
 from ptychodus.api.options import OptionsError
 from ptychodus.api.affine import AffineTransform, transform_probe_positions
-from ptychodus.api.accumulate import AssemblyMomentAccumulator, IncidentBeamEstimate
+from ptychodus.api.accumulate import (
+    AssemblyMomentAccumulator,
+    DiffractionMoments,
+    IncidentBeamEstimate,
+)
 from ptychodus.api.assemble import (
     AssembledDiffractionData,
     DetectorCorrections,
@@ -42,6 +46,7 @@ from ptychodus.api.assemble import (
     compute_dataset_detector_sums,
 )
 from ptychodus.api.constants import energy_eV_to_wavelength_m
+from ptychodus.api.defocus import DefocusMethod
 from ptychodus.api.diffraction import (
     BadPixels,
     CropRegion,
@@ -56,6 +61,7 @@ from ptychodus.api.object import Object, ObjectGeometry, compute_object_geometry
 from ptychodus.api.propagate import compute_magnification
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.preprocess.diffraction import (
+    BinningStep,
     DiffractionPrepPipeline,
     FilterValuesStep,
 )
@@ -63,6 +69,7 @@ from ptychodus.api.preprocess.noise import compute_robust_statistics
 from ptychodus.api.probe import Probe, ProbeGeometry, ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.scattering.frame import (
     resolve_exit_frame_transform,
     transform_probe_to_exit_frame,
@@ -85,6 +92,7 @@ from ptychodus.cli import (
     DirectoryType,
     add_detector_map_arguments,
     add_log_level_argument,
+    add_version_argument,
     configure_logging,
     crop_extent_px,
     open_action_log,
@@ -98,6 +106,7 @@ from ptychodus.cli._reconstruct_common import (
     check_ptychi_options,
     estimate_incident_beam_from_assembled_data,
     generate_average_pattern_initial_probe,
+    get_simulated_intensity_binning_factor,
     invalid_count_threshold,
     is_main_process,
     pair_patterns_with_positions,
@@ -151,9 +160,9 @@ class InstrumentProfile:
     # None means the file must record a pixel size and it is an error when it does not.
     default_detector_pixel_size_m: float | None = None
 
-    # Near field is opt-in everywhere: no instrument declares it by default, so no
-    # existing run changes behavior.
-    default_far_field: bool = True
+    # Fraunhofer everywhere: an instrument whose data needs the Fresnel transform or the
+    # angular spectrum states it here, else a run states it with --exit-wave-propagation.
+    default_exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER
 
     # STXM-DPC everywhere, since every instrument here measures hard x-rays in transmission;
     # an instrument whose data it misleads opts out here rather than in every command.
@@ -180,15 +189,6 @@ class InstrumentProfile:
     # zone-plate probe are then carried into the exit frame, and the product records the
     # geometry. Elsewhere the geometry stays forward.
     offers_scattering_geometry: bool = False
-    # Diffraction readers by file suffix, for an instrument whose layouts differ by format;
-    # a suffix not listed falls back to diffraction_reader.
-    diffraction_readers_by_suffix: Mapping[str, str] = field(default_factory=dict)
-
-    def get_diffraction_reader(self, file_path: Path) -> str:
-        """The diffraction reader for `file_path`, chosen by its suffix when listed."""
-        return self.diffraction_readers_by_suffix.get(
-            file_path.suffix.casefold(), self.diffraction_reader
-        )
 
 
 def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser:
@@ -216,14 +216,23 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         help=(
             'Destination directory, written in the ptychodus standard layout: '
             'diffraction.h5, reconstruct_options.yaml, reconstruct.log, product.NNNNNN.h5 '
-            'checkpoints, and the final product.h5. With --prepare-only, the prepared '
+            'checkpoints, the final product.h5, and with --save-images an images/ folder. '
+            'With --prepare-only, the prepared '
             'directory: diffraction.h5, the initial product.h5 and reconstruct_options.yaml.'
         ),
     )
     parser.add_argument(
         '--no-save-diffraction',
         action='store_true',
-        help='Skip diffraction.h5. The assembled patterns can run to several GB.',
+        help='Skip diffraction.h5. The assembled patterns can run to several GB. Not allowed '
+        'with --prepare-only, whose prepared directory needs it.',
+    )
+    parser.add_argument(
+        '--save-images',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help='Write PNG images of the object, probe, loss and probe positions to images/ at '
+        'each checkpoint. Not allowed with --prepare-only, which reconstructs nothing.',
     )
 
     if profile.conditions_patterns:
@@ -233,8 +242,9 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
             default=None,
             help='Square crop side in raw detector pixels, about the beam center; "auto" for '
             'the smallest power of two holding the signal above the noise floor; or "full" '
-            'to read the whole frame. Omitted, it is the --probe-file extent when one is '
-            'given and "auto" otherwise.',
+            'to read the whole frame. Omitted, it is the --probe-file extent divided by the '
+            "options document's simulated_intensity_binning_factor when a probe file is "
+            'given, and "auto" otherwise.',
         )
         parser.add_argument(
             '--beam-center-x-px',
@@ -325,14 +335,18 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         help=profile.fzp_preset_help,
     )
     parser.add_argument(
-        '--near-field',
-        action='store_true',
-        # None, not False: the file may declare the regime, and "unset" has to stay
-        # distinguishable from "the user asked for far field".
+        '--exit-wave-propagation',
+        type=ExitWavePropagation,
+        choices=list(ExitWavePropagation),
+        # None: the file may declare the propagation, and "unset" has to stay
+        # distinguishable from an explicit choice.
         default=None,
         help=(
-            'Reconstruct in the near field: the object is sampled at the detector pitch '
-            'demagnified, rather than through the Fraunhofer relation.'
+            'How the exit wave reaches the detector. fraunhofer and fresnel_transform '
+            'sample the object through the Fourier relation, the latter keeping the '
+            'quadratic phase; angular_spectrum (near field) samples it at the detector '
+            'pitch demagnified. Unset, it is read from the diffraction file, else the '
+            f'instrument default ({profile.default_exit_wave_propagation}).'
         ),
     )
     parser.add_argument(
@@ -343,8 +357,8 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
             'Signed position of the beam focus with the origin at the object, so a focus '
             'upstream is negative. Its negation is the defocus every model probe is built '
             'at, and in near field it sets the magnification besides. Unset, it is read '
-            'from the diffraction file, else estimated from far-field data; near field '
-            'requires it (0 for a parallel beam). '
+            'from the diffraction file, else estimated from the data unless the '
+            'propagation is angular_spectrum, which requires it (0 for a parallel beam). '
             'Attach a negative value with "=" -- argparse reads a bare -9e-4 as an '
             'option name, though -0.0009 is fine.'
         ),
@@ -355,7 +369,8 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         default=0.0,
         help=(
             'Propagate the data-derived initial probe this far after back-propagating it, '
-            'to refine where the probe plane sits; in far field it adds to the defocus. '
+            'to refine where the probe plane sits; unless the propagation is angular_spectrum, '
+            'it adds to the defocus. '
             'Ignored with --fzp-preset or --probe-file.'
         ),
     )
@@ -375,11 +390,13 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         '--initial-object',
         type=InitialObject,
         choices=list(InitialObject),
-        default=profile.default_initial_object,
+        default=None,
         help=(
             'What the initial object is generated from: stxm_dpc, the transmission and '
             'phase gradients of the patterns, or uniform, the mean transmission alone. '
-            'Near-field data and Bragg or Laue geometry always generate a uniform object.'
+            f'Omitted, it is {profile.default_initial_object}, but uniform where the defocus '
+            "is only the window prior, since STXM-DPC needs the probe's phase. Near-field "
+            'data and Bragg or Laue geometry always generate a uniform object.'
         ),
     )
     parser.add_argument(
@@ -402,7 +419,8 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
             '--probe-photon-count',
             type=float,
             default=None,
-            help='Override the probe photon count, the photons per exposure.',
+            help='Override the probe photon count, the photons per exposure. Takes '
+            'precedence over the count --i0-photons-per-count sets.',
         )
     parser.add_argument(
         '--i0-photons-per-count',
@@ -410,7 +428,15 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         default=profile.default_i0_photons_per_count,
         help='Incident photons per unit of the I0 the probe positions carry, which sets the '
         'probe photon count and the object transmission from I0. Zero (the default unless '
-        'the instrument names one) leaves I0 to correct beam decay only.',
+        'the instrument names one) leaves I0 to correct beam decay only. Ignored with '
+        '--discard-i0.',
+    )
+    parser.add_argument(
+        '--discard-i0',
+        action='store_true',
+        help='Store the probe positions without the I0 the file records, when it is unreliable. '
+        'Beam decay goes uncorrected, and the probe photon count is estimated from the '
+        'detector sums alone. Options acting on I0 are then ignored.',
     )
     parser.add_argument(
         '--tomography-angle-deg',
@@ -438,10 +464,12 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         help=(
             'Stop before reconstructing: write diffraction.h5, the initial product.h5 and '
             'reconstruct_options.yaml to the output directory and exit. Reconstruct it '
-            'later with "ptychodus-reconstruct -i OUTPUT_DIR -o RESULT_DIR".'
+            'later with "ptychodus-reconstruct -i OUTPUT_DIR -o RESULT_DIR". Not allowed '
+            'with --no-save-diffraction.'
         ),
     )
     add_log_level_argument(parser)
+    add_version_argument(parser)
     return parser
 
 
@@ -477,18 +505,20 @@ def _add_scattering_geometry_arguments(parser: argparse.ArgumentParser) -> None:
 def _add_defocus_estimate_arguments(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group(
         'defocus estimate',
-        'In far field, when neither --focus-object-distance-m nor the diffraction file states '
-        'the focus, the defocus is measured from the parallax between bright-field images, '
-        'in one binned pass over the patterns, and the focus set from it; an unresolved '
-        'estimate leaves the focus at zero. A resolved estimate is then refined by autofocus: '
-        'the defocus whose average-pattern probe best explains the patterns. The defaults '
-        "match the GUI's Products settings.",
+        'Unless the propagation is angular_spectrum, when neither --focus-object-distance-m, '
+        'the diffraction file nor --probe-file settles the focus, the defocus is measured from '
+        'the parallax between bright-field images, binned as the patterns are assembled. A '
+        'resolved estimate sets the focus, refined by autofocus when asked; an unresolved one '
+        'sets the defocus at which the probe fills half its window. Either way the probe is '
+        "made to span the step between probe positions. The defaults match the GUI's "
+        'Products settings.',
     )
     group.add_argument(
         '--defocus-estimate',
         choices=('autofocus', 'parallax'),
-        default='autofocus',
-        help='Refine the parallax defocus by autofocus, or apply the parallax estimate alone.',
+        default='parallax',
+        help='Apply the parallax estimate, or refine it by autofocus: the defocus whose '
+        'average-pattern probe best explains the patterns, at the cost of a minute or more.',
     )
     group.add_argument(
         '--parallax-bin-size-px',
@@ -592,7 +622,8 @@ def _add_pattern_filter_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             'Drop patterns whose position-side I0 is more than this many MADs from the median. '
-            'The beamline script uses 5.0. Fly scans only. Omit to skip.'
+            'The beamline script uses 5.0. Fly scans only. Omit to skip. Ignored with '
+            '--discard-i0.'
         ),
     )
     parser.add_argument(
@@ -732,16 +763,14 @@ def _reject_i0_outliers(
     """Drop patterns whose position-side I0 is a MAD outlier.
 
     I0 is recorded per position, not per pattern, so the rejection is expressed as a set of
-    scan indexes and then applied to the patterns. Only fly scans carry it: the softGlueZynq
+    scan indexes and then applied to the patterns. Fly scans record it: the softGlueZynq
     stream reduces the I0 counter over each trigger group, while step-scan motor readbacks
-    have no counter to reduce.
+    have no counter to reduce. Positions carry none when it was discarded or invalid.
     """
     counts = positions.get_i0()
 
     if counts is None:
-        logger.warning(
-            'Ignoring --i0-mad-k: these positions carry no I0. Only fly scans record it.'
-        )
+        logger.warning('Ignoring --i0-mad-k: these positions carry no I0.')
         return assembled_data
 
     lower, upper = _mad_bounds(numpy.asarray(counts, dtype=float), mad_k)
@@ -854,6 +883,35 @@ def _warn_unused_probe_propagation(
     )
 
 
+def _resolve_initial_object(
+    logger: logging.Logger,
+    requested: InitialObject | None,
+    profile: InstrumentProfile,
+    defocus_method: DefocusMethod | None,
+) -> InitialObject:
+    """The --initial-object asked for, else the instrument's, else uniform under a window prior.
+
+    STXM-DPC removes the probe's own phase gradient from every centroid, and a probe
+    defocused to the window prior has a phase nothing measured: the correction, many times
+    the sample's gradient, then swamps it. A uniform object starts the reconstruction from
+    the mean transmission instead.
+    """
+    if requested is not None:
+        return requested
+
+    if (
+        profile.default_initial_object is InitialObject.STXM_DPC
+        and defocus_method is DefocusMethod.WINDOW
+    ):
+        logger.info(
+            'The defocus is only the window prior, so the probe phase STXM-DPC corrects for '
+            'is unknown; generating a uniform initial object. Pass --initial-object to choose.'
+        )
+        return InitialObject.UNIFORM
+
+    return profile.default_initial_object
+
+
 def _generate_initial_object(
     logger: logging.Logger,
     initial_object: InitialObject,
@@ -863,14 +921,14 @@ def _generate_initial_object(
     probe: Probe,
     *,
     detector_extent: ImageExtent,
-    far_field: bool,
+    exit_wave_propagation: ExitWavePropagation,
     scattering_geometry: ScatteringGeometry,
 ) -> Object:
     """The object the reconstruction starts from, scaled to the measured transmission.
 
     STXM-DPC reads the incident-beam estimate's moments, already corrected for beam decay
-    by I0, and the probe sets the region it is supported on. It needs far-field data, and
-    a forward geometry: off axis the positions are in the exit frame while the centroids
+    by I0, and the probe sets the region it is supported on. It needs Fraunhofer or
+    Fresnel-transform propagation, and a forward geometry: off axis the positions are in the exit frame while the centroids
     are not. Where it cannot serve, or fails, the object is uniform. Either way it is not
     transparent but scaled to the mean transmission the patterns imply, so the exit wave
     predicts the detector sums recorded instead of the unobstructed beam; absorption
@@ -880,7 +938,7 @@ def _generate_initial_object(
     transmission = incident_beam.mean_amplitude_transmission
 
     if initial_object is InitialObject.STXM_DPC:
-        if not far_field:
+        if exit_wave_propagation.is_near_field:
             logger.info('STXM-DPC needs far-field data; generating a uniform initial object.')
         elif not scattering_geometry.is_forward:
             logger.info('STXM-DPC needs a forward geometry; generating a uniform initial object.')
@@ -931,11 +989,12 @@ def _build_initial_probe(
     registry: PluginRegistry,
     probe_from_file: ProbeEnsemble | None,
     probe_geometry: ProbeGeometry,
-    assembled_data: AssembledDiffractionData,
+    moments: DiffractionMoments,
     *,
+    detector_pixel_geometry: PixelGeometry,
     photon_wavelength_m: float,
     detector_distance_m: float,
-    far_field: bool,
+    exit_wave_propagation: ExitWavePropagation,
     focus_object_distance_m: float,
     probe_photon_count: float,
     scattering_geometry: ScatteringGeometry,
@@ -954,14 +1013,15 @@ def _build_initial_probe(
     if probe_from_file is not None:
         array = probe_from_file.get_mean_probe().get_array()
 
-        # The warm-start probe must sit on the same grid as the patterns it will be
-        # refined against. Omitting --crop-extent-px crops to it, so a mismatch means an
-        # explicit or estimated extent disagreed with it.
+        # The warm-start probe must sit on the grid it will be refined on: the patterns,
+        # times the binning factor. Omitting --crop-extent-px crops to it, so a mismatch
+        # means an explicit or estimated extent disagreed with it.
         if array.shape[-2:] != (probe_geometry.height_px, probe_geometry.width_px):
             raise ValueError(
                 f'Probe file extent {array.shape[-2]}x{array.shape[-1]} does not match the '
-                f'patterns {probe_geometry.height_px}x{probe_geometry.width_px}. '
-                'Omit --crop-extent-px to crop to the probe file.'
+                f'probe grid {probe_geometry.height_px}x{probe_geometry.width_px}, the '
+                'patterns times the simulated_intensity_binning_factor. Omit '
+                '--crop-extent-px to crop to the probe file.'
             )
 
         _warn_unused_probe_propagation(logger, args, '--probe-file')
@@ -980,24 +1040,27 @@ def _build_initial_probe(
                     # The displacement the product states, in the probe's frame.
                     defocus_distance_m=-focus_object_distance_m,
                 ),
-                far_field=far_field,
+                exit_wave_propagation=exit_wave_propagation,
                 photon_wavelength_m=photon_wavelength_m,
                 defocus_distance_m=-focus_object_distance_m,
             ),
             probe_photon_count,
         )
         return transform_probe_to_exit_frame(
-            ProbeEnsemble.from_probe(zone_plate_probe), scattering_geometry, far_field=far_field
+            ProbeEnsemble.from_probe(zone_plate_probe),
+            scattering_geometry,
+            near_field=exit_wave_propagation.is_near_field,
         ).get_mean_probe()
 
     # No zone-plate preset was asked for, so the cold start comes from the data.
     return generate_average_pattern_initial_probe(
         logger,
         probe_geometry,
-        assembled_data,
+        moments,
+        detector_pixel_geometry=detector_pixel_geometry,
         photon_wavelength_m=photon_wavelength_m,
         detector_distance_m=detector_distance_m,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         focus_object_distance_m=focus_object_distance_m,
         probe_photon_count=probe_photon_count,
         propagation_distance_m=args.probe_propagation_distance_m,
@@ -1067,6 +1130,9 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     if args.prepare_only and args.no_save_diffraction:
         parser.error('--prepare-only needs diffraction.h5; drop --no-save-diffraction.')
 
+    if args.prepare_only and args.save_images:
+        parser.error('--prepare-only reconstructs nothing to image; drop --save-images.')
+
     configure_logging(args)
 
     if not args.dry_run:
@@ -1081,9 +1147,8 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     cancellation = None if args.prepare_only else install_signal_handlers()
 
     registry = PluginRegistry.load_plugins()
-    diffraction_reader_name = profile.get_diffraction_reader(args.diffraction_file)
     diffraction_reader = registry.diffraction_file_readers.get_strategy_by_name(
-        diffraction_reader_name
+        profile.diffraction_reader
     )
     position_reader = registry.probe_position_file_readers.get_strategy_by_name(
         profile.position_reader
@@ -1091,7 +1156,9 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     # Read first, because its extent is the crop when --crop-extent-px is omitted.
     probe_from_file = _read_initial_probe(logger, args, registry)
 
-    logger.info('Reading diffraction from %s as %s', args.diffraction_file, diffraction_reader_name)
+    logger.info(
+        'Reading diffraction from %s as %s', args.diffraction_file, profile.diffraction_reader
+    )
     raw_dataset = diffraction_reader.read(args.diffraction_file)
     metadata = raw_dataset.get_metadata()
 
@@ -1120,23 +1187,39 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
         None,
         '--photon-energy-eV',
     )
-    far_field = resolve_flag(
+    exit_wave_propagation = resolve_flag(
         logger,
-        'Far field',
-        False if args.near_field else None,
-        metadata.far_field,
-        profile.default_far_field,
-        '--near-field',
+        'Exit-wave propagation',
+        args.exit_wave_propagation,
+        metadata.exit_wave_propagation,
+        profile.default_exit_wave_propagation,
+        '--exit-wave-propagation',
     )
+
+    # Before the crop and the probe grid, which the binning factor sizes.
+    try:
+        resolved = resolve_ptychi_reconstruction(
+            registry.reconstructor_libraries,
+            args.options,
+            exit_wave_propagation=exit_wave_propagation,
+            num_sync_epochs=args.num_sync_epochs,
+        )
+    except OptionsError as exc:
+        logger.error('%s', exc)
+        return ExitCode.USAGE
+
+    binning_factor = get_simulated_intensity_binning_factor(resolved)
+
     # The one statement of the defocus every model probe is built at, and in near field
-    # the magnification besides. Near field needs it now, for the probe geometry; far
-    # field estimates an unstated one once the object geometry exists.
+    # the magnification besides. Near field needs it now, for the probe geometry;
+    # Fraunhofer and the Fresnel transform estimate an unstated one once the object
+    # geometry exists.
     stated_focus_object_distance_m = resolve_stated_focus_object_distance_m(
         logger, args.focus_object_distance_m, metadata.focus_object_distance_m
     )
     focus_object_distance_m = 0.0
 
-    if not far_field:
+    if exit_wave_propagation.is_near_field:
         try:
             focus_object_distance_m = require_near_field_focus_object_distance_m(
                 stated_focus_object_distance_m, source='--focus-object-distance-m'
@@ -1203,14 +1286,30 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
             warm_start_extent=(
                 None if probe_from_file is None else _get_probe_extent(probe_from_file)
             ),
+            binning_factor=binning_factor,
         )
         lower_counts, upper_counts = _detector_sum_bounds(
             logger, args, raw_dataset, pipeline, bad_pixels, read_region, corrections
         )
 
+    # A warm-start probe uses no focus, so none is estimated for it. Deciding before
+    # assembly lets the patterns be binned for the parallax as they land.
+    estimates_defocus = (
+        not exit_wave_propagation.is_near_field
+        and stated_focus_object_distance_m is None
+        and probe_from_file is None
+    )
+
     logger.info('Assembling diffraction patterns')
-    # Accumulated as the arrays land, so the beam estimate below costs no second pass.
-    assembly_moments = AssemblyMomentAccumulator()
+    # Accumulated as the arrays land, so the beam and defocus estimates below cost no
+    # second pass.
+    assembly_moments = AssemblyMomentAccumulator(
+        binning=(
+            BinningStep(bin_size_x=args.parallax_bin_size_px, bin_size_y=args.parallax_bin_size_px)
+            if estimates_defocus
+            else None
+        )
+    )
 
     if profile.conditions_patterns:
         assembled_data = assemble_dataset(
@@ -1247,6 +1346,10 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     positions = position_reader.read(args.position_file)
     logger.info('Read %d probe positions', len(positions))
 
+    if args.discard_i0 and positions.get_i0() is not None:
+        logger.info('Discarding the I0 the probe positions carry (--discard-i0).')
+        positions = positions.without_i0()
+
     if profile.offers_pattern_filters:
         # I0 lives on the positions, so its filter has to wait until they are read. The end
         # trim runs last so its counts are of patterns that survived both MAD filters.
@@ -1264,7 +1367,9 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     scattering_geometry = _resolve_scattering_geometry(
         logger, args, metadata.scattering_geometry, profile
     )
-    exit_transform = resolve_exit_frame_transform(scattering_geometry, far_field=far_field)
+    exit_transform = resolve_exit_frame_transform(
+        scattering_geometry, near_field=exit_wave_propagation.is_near_field
+    )
 
     if exit_transform != AffineTransform.create_identity():
         positions = ProbePositionSequence(
@@ -1274,23 +1379,36 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     photon_wavelength_m = energy_eV_to_wavelength_m(photon_energy_eV)
     # Keyed off the declaration rather than off a magnification of one: a near-field
     # scan with no focusing optic is a parallel beam at M = 1, and sampling that through
-    # the Fraunhofer relation would still be wrong.
-    if far_field:
-        probe_geometry = ProbeGeometry.from_far_field(
+    # the Fraunhofer relation would still be wrong. Fraunhofer and the Fresnel transform
+    # ignore the magnification, which cancels in their Fourier relation.
+    magnification = compute_magnification(detector_distance_m, focus_object_distance_m)
+
+    if exit_wave_propagation.is_near_field:
+        logger.info('Magnification: %g', magnification)
+
+    # The pattern grid, which the defocus estimates bin against, and the wave grid the
+    # probe is built on, the binning factor times finer.
+    pattern_probe_geometry, probe_geometry = (
+        ProbeGeometry.from_detector(
             assembled_data.get_pixel_geometry(),
             assembled_data.get_image_extent(),
+            exit_wave_propagation=exit_wave_propagation,
             wavelength_m=photon_wavelength_m,
-            distance_m=detector_distance_m,
+            detector_distance_m=detector_distance_m,
+            magnification=magnification,
+            binning_factor=factor,
+        )
+        for factor in (1, binning_factor)
+    )
+
+    if binning_factor > 1:
+        logger.info(
+            'Probe geometry: %s, simulated_intensity_binning_factor %d',
+            probe_geometry,
+            binning_factor,
         )
     else:
-        magnification = compute_magnification(detector_distance_m, focus_object_distance_m)
-        logger.info('Magnification: %g', magnification)
-        probe_geometry = ProbeGeometry.from_near_field(
-            assembled_data.get_pixel_geometry(),
-            assembled_data.get_image_extent(),
-            magnification=magnification,
-        )
-    logger.info('Probe geometry: %s', probe_geometry)
+        logger.info('Probe geometry: %s', probe_geometry)
     _log_scattering_geometry(logger, scattering_geometry, exit_transform, probe_geometry)
 
     # Resolved before the probe is built, because a generated probe is normalized to it.
@@ -1312,13 +1430,15 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     )
     logger.info('Object geometry: %s', object_geometry)
 
-    if far_field and stated_focus_object_distance_m is None:
-        focus_object_distance_m = estimate_focus_object_distance_m(
+    defocus_method: DefocusMethod | None = None
+
+    if estimates_defocus:
+        focus_object_distance_m, defocus_method = estimate_focus_object_distance_m(
             logger,
             assembled_data,
             positions,
             object_geometry,
-            probe_geometry,
+            pattern_probe_geometry,
             photon_wavelength_m=photon_wavelength_m,
             detector_distance_m=detector_distance_m,
             source='--focus-object-distance-m',
@@ -1327,7 +1447,15 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
             minimum_significance=args.parallax_min_significance,
             minimum_defocus_dof=args.parallax_min_defocus_dof,
             autofocus=args.defocus_estimate == 'autofocus',
+            moments=incident_beam.moments,
+            window_geometry=probe_geometry,
         )
+        # The binned patterns served only the estimate; they need not outlive it.
+        incident_beam = replace(
+            incident_beam, moments=incident_beam.moments.without_binned_patterns()
+        )
+    elif not exit_wave_propagation.is_near_field and stated_focus_object_distance_m is None:
+        logger.info('The focus is not estimated for the --probe-file warm start; it is zero.')
 
     rng = numpy.random.default_rng(args.seed)
     probe = _build_initial_probe(
@@ -1336,10 +1464,11 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
         registry,
         probe_from_file,
         probe_geometry,
-        assembled_data,
+        incident_beam.moments,
+        detector_pixel_geometry=assembled_data.get_pixel_geometry(),
         photon_wavelength_m=photon_wavelength_m,
         detector_distance_m=detector_distance_m,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         focus_object_distance_m=focus_object_distance_m,
         probe_photon_count=probe_photon_count,
         scattering_geometry=scattering_geometry,
@@ -1358,13 +1487,13 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
 
     object_ = _generate_initial_object(
         logger,
-        args.initial_object,
+        _resolve_initial_object(logger, args.initial_object, profile, defocus_method),
         object_geometry,
         incident_beam,
         positions,
         probe,
         detector_extent=assembled_data.get_image_extent(),
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         scattering_geometry=scattering_geometry,
     )
 
@@ -1374,7 +1503,7 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
             comments=f'Reconstructed from {args.diffraction_file.name}',
             detector_distance_m=detector_distance_m,
             focus_object_distance_m=focus_object_distance_m,
-            far_field=far_field,
+            exit_wave_propagation=exit_wave_propagation,
             photon_energy_eV=photon_energy_eV,
             probe_photon_count=probe_photon_count,
             exposure_time_s=float(metadata.exposure_time_s or 0.0),
@@ -1390,17 +1519,6 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
         object_=object_,
         losses=[],
     )
-
-    try:
-        resolved = resolve_ptychi_reconstruction(
-            registry.reconstructor_libraries,
-            args.options,
-            far_field=far_field,
-            num_sync_epochs=args.num_sync_epochs,
-        )
-    except OptionsError as exc:
-        logger.error('%s', exc)
-        return ExitCode.USAGE
 
     output_directory = args.output_directory
     diffraction_file = StandardFileLayout.DIFFRACTION.path(output_directory)
@@ -1425,6 +1543,10 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
             logger.info('Would write %s', diffraction_file)
 
         logger.info('Would write %s', StandardFileLayout.RECONSTRUCT_OPTIONS.path(output_directory))
+
+        if args.save_images:
+            logger.info('Would write %s', StandardFileLayout.IMAGES.path(output_directory))
+
         logger.info('Nothing written.')
         return ExitCode.SUCCESS
 
@@ -1436,6 +1558,11 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
     )
     reconstruct_input = pair_patterns_with_positions(logger, assembled_data, product)
     run_reconstruction(
-        logger, resolved, reconstruct_input, output_directory, cancellation=cancellation
+        logger,
+        resolved,
+        reconstruct_input,
+        output_directory,
+        cancellation=cancellation,
+        save_images=args.save_images,
     )
     return ExitCode.CANCELLED if cancellation.is_cancelled else ExitCode.SUCCESS

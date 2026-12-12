@@ -134,7 +134,7 @@ def _values_for_product(
         'comments': h5.get('comments'),
         'detector_distance_m': h5.get('detector_distance_m'),
         'focus_object_distance_m': h5.get('focus_object_distance_m'),
-        'far_field': h5.get('far_field'),
+        'exit_wave_propagation': h5.get('exit_wave_propagation'),
         'photon_energy_eV': h5.get('photon_energy_eV'),
         'probe_photon_count': h5.get('probe_photon_count'),
         'exposure_time_s': h5.get('exposure_time_s'),

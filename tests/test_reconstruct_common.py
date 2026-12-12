@@ -16,6 +16,7 @@ or build a real process group; both are stubbed at the one function that reports
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 from pathlib import Path
 from collections.abc import Callable, Sequence
 from typing import Any, Iterator
@@ -43,13 +44,20 @@ from ptychodus.api.diffraction import (
 )
 from ptychodus.api.diffraction import BeamCenter, CropRegion
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
-from ptychodus.api.preprocess.diffraction import FilterValuesStep, SignalRadius
+from ptychodus.api.preprocess.diffraction import BinningStep, FilterValuesStep, SignalRadius
 from ptychodus.api.preprocess.noise import RobustStatistics
 from ptychodus.api.object import Object, ObjectCenter
-from ptychodus.api.defocus import AutofocusEstimate, ParallaxEstimate
+from ptychodus.api.defocus import (
+    AutofocusEstimate,
+    DefocusEstimate,
+    DefocusMethod,
+    ParallaxEstimate,
+    SamplingDefocusEstimate,
+)
 from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
-from ptychodus.api.product import Product, ProductMetadata
+from ptychodus.api.product import LossValue, Product, ProductMetadata
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.reconstruct import (
     PositionIndexFilter,
@@ -65,6 +73,7 @@ from ptychodus.cli import CancellationToken, install_signal_handlers  # noqa: E4
 from ptychodus.cli import _reconstruct_common  # noqa: E402
 from ptychodus.cli._reconstruct_common import resolve_crop_region  # noqa: E402
 from ptychodus.cli._reconstruct_common import (  # noqa: E402
+    CheckpointImageWriter,
     default_reconstruction,
     estimate_focus_object_distance_m,
     estimate_incident_beam_from_assembled_data,
@@ -729,13 +738,21 @@ def test_a_missing_staged_options_file_falls_back_rather_than_failing(
     assert any('stock options' in record.getMessage() for record in caplog.records)
 
 
-def test_the_stock_fallback_follows_the_propagation_regime() -> None:
+def test_the_stock_fallback_follows_the_exit_wave_propagation() -> None:
     libraries = PluginRegistry.load_plugins().reconstructor_libraries
 
-    far = default_reconstruction(libraries, far_field=True)
-    near = default_reconstruction(libraries, far_field=False)
+    fraunhofer = default_reconstruction(
+        libraries, exit_wave_propagation=ExitWavePropagation.FRAUNHOFER
+    )
+    fresnel = default_reconstruction(
+        libraries, exit_wave_propagation=ExitWavePropagation.FRESNEL_TRANSFORM
+    )
+    near = default_reconstruction(
+        libraries, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM
+    )
 
-    assert far.selectors() == {'library': 'PtyChi', 'algorithm': 'LSQML'}
+    assert fraunhofer.selectors() == {'library': 'PtyChi', 'algorithm': 'LSQML'}
+    assert fresnel.selectors() == {'library': 'PtyChi', 'algorithm': 'LSQML'}
     assert near.selectors() == {'library': 'PtyChi', 'algorithm': 'BH'}
 
 
@@ -743,16 +760,22 @@ def test_the_default_is_a_fresh_object_each_time() -> None:
     # The per-scan loop edits the options it is handed, and a shared object would carry
     # one projection's edits into the next.
     libraries = PluginRegistry.load_plugins().reconstructor_libraries
-    first = default_reconstruction(libraries, far_field=True).options
+    first = default_reconstruction(
+        libraries, exit_wave_propagation=ExitWavePropagation.FRAUNHOFER
+    ).options
     first.task.reconstructor_options.num_epochs = 11  # type: ignore[attr-defined]
 
-    second = default_reconstruction(libraries, far_field=True).options
+    second = default_reconstruction(
+        libraries, exit_wave_propagation=ExitWavePropagation.FRAUNHOFER
+    ).options
     assert second.task.reconstructor_options.num_epochs != 11  # type: ignore[attr-defined]
 
 
 def test_a_written_document_reads_back_as_the_same_run(tmp_path: Path) -> None:
     libraries = PluginRegistry.load_plugins().reconstructor_libraries
-    resolved = default_reconstruction(libraries, far_field=False)
+    resolved = default_reconstruction(
+        libraries, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM
+    )
     resolved.options.task.reconstructor_options.num_epochs = 9  # type: ignore[attr-defined]
     options_file = tmp_path / 'reconstruct_options.yaml'
     options_file.write_text(resolved.dump())
@@ -1207,24 +1230,48 @@ def test_an_explicit_extent_overrides_the_warm_start() -> None:
 
 
 class TestResolveFlag:
-    """Provenance matters as much as the value: a guessed regime must look guessed."""
+    """Provenance matters as much as the value: a guessed propagation must look guessed."""
 
     def test_the_command_line_wins(self, caplog: pytest.LogCaptureFixture) -> None:
         with caplog.at_level(logging.INFO):
-            assert resolve_flag(logging.getLogger(), 'Far field', False, True, True, '--x') is False
+            resolved = resolve_flag(
+                logging.getLogger(),
+                'Exit-wave propagation',
+                ExitWavePropagation.FRESNEL_TRANSFORM,
+                ExitWavePropagation.ANGULAR_SPECTRUM,
+                ExitWavePropagation.FRAUNHOFER,
+                '--x',
+            )
 
+        assert resolved is ExitWavePropagation.FRESNEL_TRANSFORM
         assert '--x' in caplog.text
 
     def test_the_file_wins_over_the_fallback(self, caplog: pytest.LogCaptureFixture) -> None:
         with caplog.at_level(logging.INFO):
-            assert resolve_flag(logging.getLogger(), 'Far field', None, False, True, '--x') is False
+            resolved = resolve_flag(
+                logging.getLogger(),
+                'Exit-wave propagation',
+                None,
+                ExitWavePropagation.ANGULAR_SPECTRUM,
+                ExitWavePropagation.FRAUNHOFER,
+                '--x',
+            )
 
+        assert resolved is ExitWavePropagation.ANGULAR_SPECTRUM
         assert 'diffraction file' in caplog.text
 
     def test_the_fallback_says_it_guessed(self, caplog: pytest.LogCaptureFixture) -> None:
         with caplog.at_level(logging.INFO):
-            assert resolve_flag(logging.getLogger(), 'Far field', None, None, True, '--x') is True
+            resolved = resolve_flag(
+                logging.getLogger(),
+                'Exit-wave propagation',
+                None,
+                None,
+                ExitWavePropagation.FRAUNHOFER,
+                '--x',
+            )
 
+        assert resolved is ExitWavePropagation.FRAUNHOFER
         assert 'built-in default' in caplog.text
 
 
@@ -1270,124 +1317,172 @@ class TestRequireNearFieldFocusObjectDistance:
 
 # The estimate is patched below, so its inputs are never read.
 _UNREAD: Any = None
+# Only whether the moments were binned is read.
+_BINNED_MOMENTS: Any = SimpleNamespace(binning=BinningStep(bin_size_x=4, bin_size_y=4))
+_DATA: Any = object()
 
-
-_KEPT = AutofocusEstimate(
-    defocus_distance_m=2.0e-3,
-    candidates_m=(),
-    residuals=(),
-    num_patterns=0,
-    kept_initial=True,
-    on_edge=False,
+_RESOLVED = ParallaxEstimate(
+    defocus_distance_m=2.0e-3, standard_error_m=1.0e-5, depth_of_focus_m=1.0e-4, num_bins=9
 )
+_SAMPLING = SamplingDefocusEstimate(
+    window_defocus_magnitude_m=3.0e-3,
+    floor_defocus_magnitude_m=1.0e-3,
+    window_m=4.0e-6,
+    coverage_step_m=5.0e-7,
+    is_floor_capped=False,
+)
+_PARALLAX = DefocusEstimate(2.0e-3, DefocusMethod.PARALLAX, _RESOLVED, None, _SAMPLING, False)
+
+
+class _EstimateRecorder:
+    """Stands in for both estimates, answering *answer* and recording which ran, and how."""
+
+    def __init__(self, answer: DefocusEstimate | None) -> None:
+        self.answer = answer
+        self.calls: list[tuple[str, dict[str, object]]] = []
+
+    def from_moments(self, *args: object, **kwargs: object) -> DefocusEstimate | None:
+        self.calls.append(('moments', kwargs))
+        return self.answer
+
+    def from_assembled_data(self, *args: object, **kwargs: object) -> DefocusEstimate | None:
+        self.calls.append(('pass', kwargs))
+        return self.answer
 
 
 def _estimate_with(
     monkeypatch: pytest.MonkeyPatch,
-    estimate: ParallaxEstimate | None | Exception,
-    refined: AutofocusEstimate | Exception = _KEPT,
+    answer: DefocusEstimate | None,
     *,
-    autofocus: bool = True,
-) -> float:
-    def fake(*args: object, **kwargs: object) -> ParallaxEstimate | None:
-        if isinstance(estimate, Exception):
-            raise estimate
-
-        return estimate
-
-    def fake_autofocus(*args: object, **kwargs: object) -> AutofocusEstimate:
-        if isinstance(refined, Exception):
-            raise refined
-
-        return refined
-
-    monkeypatch.setattr(_reconstruct_common, 'estimate_defocus_from_assembled_data', fake)
-    monkeypatch.setattr(_reconstruct_common, 'estimate_defocus_by_autofocus', fake_autofocus)
-    return estimate_focus_object_distance_m(
+    moments: Any = _BINNED_MOMENTS,
+    **kwargs: Any,
+) -> tuple[float, _EstimateRecorder]:
+    recorder = _EstimateRecorder(answer)
+    monkeypatch.setattr(_reconstruct_common, 'estimate_defocus', recorder.from_moments)
+    monkeypatch.setattr(
+        _reconstruct_common, 'estimate_defocus_from_assembled_data', recorder.from_assembled_data
+    )
+    focus_m, method = estimate_focus_object_distance_m(
         logging.getLogger(),
-        _UNREAD,
+        _DATA,
         _UNREAD,
         _UNREAD,
         _UNREAD,
         photon_wavelength_m=1.0e-10,
         detector_distance_m=2.0,
         source='--focus-object-distance-m',
-        autofocus=autofocus,
+        moments=moments,
+        **kwargs,
     )
-
-
-_RESOLVED = ParallaxEstimate(
-    defocus_distance_m=2.0e-3, standard_error_m=1.0e-5, depth_of_focus_m=1.0e-4, num_bins=9
-)
+    assert method is (DefocusMethod.NONE if answer is None else answer.method)
+    return focus_m, recorder
 
 
 class TestEstimateFocusObjectDistance:
-    """A resolved parallax sets the focus; anything less leaves it at zero, and says so."""
+    """The focus is the negated defocus estimate, with a remedy wherever it is no measurement."""
 
-    def test_a_resolved_defocus_sets_the_negated_focus(
+    def test_binned_moments_make_no_pass_over_the_patterns(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Autofocus keeps it here, as it does near focus."""
-        assert _estimate_with(monkeypatch, _RESOLVED) == pytest.approx(-2.0e-3)
+        _, recorder = _estimate_with(monkeypatch, _PARALLAX)
 
-    def test_autofocus_refines_a_resolved_defocus(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        refined = replace(_KEPT, defocus_distance_m=2.6e-3, num_patterns=100, kept_initial=False)
-
-        assert _estimate_with(monkeypatch, _RESOLVED, refined) == pytest.approx(-2.6e-3)
-
-    def test_a_failed_autofocus_keeps_the_parallax_defocus(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        with caplog.at_level(logging.WARNING):
-            focus_m = _estimate_with(monkeypatch, _RESOLVED, ValueError('no position pairs'))
-
-        assert focus_m == pytest.approx(-2.0e-3)
-        assert 'Autofocus failed' in caplog.text
-
-    def test_without_autofocus_the_parallax_defocus_is_applied(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        unused = AssertionError('autofocus is not asked for')
-
-        assert _estimate_with(monkeypatch, _RESOLVED, unused, autofocus=False) == pytest.approx(
-            -2.0e-3
-        )
-
-    def test_an_edge_minimum_is_applied_with_a_remedy(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        refined = replace(_KEPT, defocus_distance_m=6.0e-3, kept_initial=False, on_edge=True)
-
-        with caplog.at_level(logging.WARNING):
-            assert _estimate_with(monkeypatch, _RESOLVED, refined) == pytest.approx(-6.0e-3)
-
-        assert 'outermost candidate' in caplog.text
-        assert '--focus-object-distance-m' in caplog.text
+        assert [kind for kind, _ in recorder.calls] == ['moments']
 
     @pytest.mark.parametrize(
-        'estimate',
-        [
-            # Half a depth of focus: indistinguishable from the focus.
-            ParallaxEstimate(
-                defocus_distance_m=5.0e-5,
-                standard_error_m=1.0e-6,
-                depth_of_focus_m=1.0e-4,
-                num_bins=9,
-            ),
-            None,
-            ValueError('too few bright-field bins'),
-        ],
-        ids=['unresolved', 'none', 'refused'],
+        'moments', [None, SimpleNamespace(binning=None)], ids=['none', 'unbinned']
     )
-    def test_anything_less_is_zero_with_a_remedy(
+    def test_otherwise_one_pass_bins_the_patterns(
+        self, monkeypatch: pytest.MonkeyPatch, moments: Any
+    ) -> None:
+        _, recorder = _estimate_with(monkeypatch, _PARALLAX, moments=moments, bin_size_px=3)
+
+        [(kind, kwargs)] = recorder.calls
+        assert kind == 'pass'
+        assert kwargs['bin_size_px'] == 3
+        assert kwargs['autofocus'] is False
+
+    @pytest.mark.parametrize(('autofocus', 'expected'), [(False, None), (True, _DATA)])
+    def test_autofocus_receives_the_patterns_only_when_asked(
+        self, monkeypatch: pytest.MonkeyPatch, autofocus: bool, expected: object
+    ) -> None:
+        _, recorder = _estimate_with(monkeypatch, _PARALLAX, autofocus=autofocus)
+
+        [(_, kwargs)] = recorder.calls
+        assert kwargs['assembled_data'] is expected
+
+    def test_autofocus_is_off_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _, recorder = _estimate_with(monkeypatch, _PARALLAX)
+
+        [(_, kwargs)] = recorder.calls
+        assert kwargs['assembled_data'] is None
+
+    def test_a_resolved_defocus_sets_the_negated_focus_without_a_warning(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING):
+            focus_m, _ = _estimate_with(monkeypatch, _PARALLAX)
+
+        assert focus_m == pytest.approx(-2.0e-3)
+        assert caplog.records == []
+
+    @pytest.mark.parametrize(
+        ('answer', 'message'),
+        [
+            (
+                replace(_PARALLAX, defocus_distance_m=-1.0e-3, is_floored=True),
+                'leaves gaps',
+            ),
+            (
+                replace(
+                    _PARALLAX,
+                    method=DefocusMethod.AUTOFOCUS,
+                    autofocus=AutofocusEstimate(
+                        defocus_distance_m=2.0e-3,
+                        candidates_m=(),
+                        residuals=(),
+                        num_patterns=1,
+                        kept_initial=False,
+                        on_edge=True,
+                    ),
+                ),
+                'outermost candidate',
+            ),
+            (
+                DefocusEstimate(3.0e-3, DefocusMethod.WINDOW, None, None, _SAMPLING, False),
+                'half its',
+            ),
+        ],
+        ids=['floored', 'edge', 'window'],
+    )
+    def test_an_estimate_that_is_no_plain_measurement_warns_with_a_remedy(
         self,
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
-        estimate: ParallaxEstimate | None | Exception,
+        answer: DefocusEstimate,
+        message: str,
     ) -> None:
         with caplog.at_level(logging.WARNING):
-            assert _estimate_with(monkeypatch, estimate) == 0.0
+            focus_m, _ = _estimate_with(monkeypatch, answer)
 
+        assert focus_m == pytest.approx(-answer.defocus_distance_m)
+        assert message in caplog.text
+        assert '--focus-object-distance-m' in caplog.text
+
+    @pytest.mark.parametrize(
+        'answer',
+        [DefocusEstimate(0.0, DefocusMethod.NONE, None, None, None, False), None],
+        ids=['nothing-estimated', 'no-patterns'],
+    )
+    def test_no_estimate_is_zero_with_a_remedy(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        answer: DefocusEstimate | None,
+    ) -> None:
+        with caplog.at_level(logging.WARNING):
+            focus_m, _ = _estimate_with(monkeypatch, answer, moments=None)
+
+        assert focus_m == 0.0
         assert '--focus-object-distance-m' in caplog.text
 
 
@@ -1498,3 +1593,164 @@ def test_an_nccl_flag_lives_on_the_ranks_default_device(monkeypatch: pytest.Monk
 
     assert not _reconstruct_common._agree_on_cancellation(CancellationToken())
     assert devices == [torch.device('cuda', 1)]
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint images
+# ---------------------------------------------------------------------------
+
+
+def _image_names(directory: Path) -> list[str]:
+    return sorted(path.name for path in (directory / 'images').glob('*.png'))
+
+
+def test_save_images_writes_the_images_of_every_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The stub returns its input product, so nothing moved and there is no loss to plot.
+    _set_rank(monkeypatch, 0, rank_variable=None)
+
+    run_reconstruction(
+        logging.getLogger('test'),
+        _resolved(_FakeReconstructor()),
+        _make_reconstruct_input(),
+        tmp_path,
+        save_images=True,
+    )
+
+    assert _image_names(tmp_path) == sorted(
+        f'{name}.{progress:06d}.png'
+        for name in ('object_amplitude', 'object_phase', 'probe_amplitude', 'probe_phase')
+        for progress in (2, 4)
+    )
+
+
+def test_images_follow_only_checkpoints_the_main_process_writes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    written: list[int] = []
+    monkeypatch.setattr(
+        CheckpointImageWriter, 'write', lambda self, output: written.append(output.progress)
+    )
+
+    # Off unless asked for.
+    _run_with_progress(monkeypatch, tmp_path, [2, 2, 4])
+    assert written == []
+
+    for name in ('main', 'secondary'):
+        (tmp_path / name).mkdir()
+
+    _set_rank(monkeypatch, 0, rank_variable=None)
+    run_reconstruction(
+        logging.getLogger('test'),
+        _resolved(_FakeReconstructor(progress_values=[2, 2, 4])),
+        _make_reconstruct_input(),
+        tmp_path / 'main',
+        save_images=True,
+    )
+    assert written == [2, 4]
+
+    _set_rank(monkeypatch, 1, rank_variable=None)
+    run_reconstruction(
+        logging.getLogger('test'),
+        _resolved(_FakeReconstructor()),
+        _make_reconstruct_input(),
+        tmp_path / 'secondary',
+        save_images=True,
+    )
+    assert written == [2, 4]
+
+
+def test_an_image_failure_does_not_stop_the_reconstruction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fail(self: CheckpointImageWriter, output: ReconstructOutput) -> None:
+        raise RuntimeError('rendering failed')
+
+    monkeypatch.setattr(CheckpointImageWriter, 'write', fail)
+    _set_rank(monkeypatch, 0, rank_variable=None)
+
+    product = run_reconstruction(
+        logging.getLogger('test'),
+        _resolved(_FakeReconstructor()),
+        _make_reconstruct_input(),
+        tmp_path,
+        save_images=True,
+    )
+
+    assert product is not None
+    assert (tmp_path / 'product.h5').is_file()
+
+
+def _grid_product(product: Product, *, scale: float) -> Product:
+    """`product` with a 5 x 5 grid of positions, 2 px apart, magnified by `scale`."""
+    offsets_px = numpy.arange(-2, 3) * 2.0
+    positions = ProbePositionSequence(
+        [
+            ProbePosition(index=iy * 5 + ix, x_m=scale * ox * PIXEL_M, y_m=scale * oy * PIXEL_M)
+            for iy, oy in enumerate(offsets_px)
+            for ix, ox in enumerate(offsets_px)
+        ]
+    )
+    losses = [LossValue(epoch=epoch, value=1.0 / epoch) for epoch in range(1, 5)]
+    return replace(product, probe_positions=positions, losses=losses)
+
+
+def test_the_writer_plots_positions_only_once_they_are_refined(tmp_path: Path) -> None:
+    initial = _grid_product(_make_reconstruct_input().product, scale=1.0)
+    writer = CheckpointImageWriter(tmp_path, initial)
+
+    # Round-off far below a hundredth of a pixel, as a pixel round trip leaves.
+    writer.write(
+        ReconstructOutput(
+            product=_grid_product(initial, scale=1.0 + 1e-9), progress=2, progress_goal=6
+        )
+    )
+    assert _image_names(tmp_path) == [
+        'loss.000002.png',
+        'object_amplitude.000002.png',
+        'object_phase.000002.png',
+        'probe_amplitude.000002.png',
+        'probe_phase.000002.png',
+    ]
+
+    for progress, scale in ((4, 1.02), (6, 1.03)):
+        writer.write(
+            ReconstructOutput(
+                product=_grid_product(initial, scale=scale), progress=progress, progress_goal=6
+            )
+        )
+
+    names = _image_names(tmp_path)
+    assert 'probe_positions.000002.png' not in names
+    assert {'probe_positions.000004.png', 'probe_positions.000006.png'} <= set(names)
+    assert {'probe_positions_affine.000004.png', 'probe_positions_affine.000006.png'} <= set(names)
+
+
+def test_the_writer_adds_layer_images_for_a_multislice_product(tmp_path: Path) -> None:
+    single = _grid_product(_make_reconstruct_input().product, scale=1.0)
+    rng = numpy.random.default_rng(5)
+    layers = numpy.exp(1j * rng.uniform(-0.2, 0.2, (3, OBJ_HEIGHT_PX, OBJ_WIDTH_PX)))
+    multislice = replace(
+        single,
+        object_=Object(
+            array=layers.astype(numpy.complex64),
+            pixel_geometry=single.object_.get_pixel_geometry(),
+            center=single.object_.get_center(),
+            layer_spacing_m=[1.0e-6, 1.0e-6],
+        ),
+    )
+
+    CheckpointImageWriter(tmp_path / 'single', single).write(
+        ReconstructOutput(product=single, progress=2, progress_goal=2)
+    )
+    CheckpointImageWriter(tmp_path / 'multi', multislice).write(
+        ReconstructOutput(product=multislice, progress=2, progress_goal=2)
+    )
+
+    assert not [name for name in _image_names(tmp_path / 'single') if 'layer' in name]
+    assert [name for name in _image_names(tmp_path / 'multi') if 'layer' in name] == sorted(
+        f'object_layer{number:02d}_{quantity}.000002.png'
+        for number in range(3)
+        for quantity in ('amplitude', 'phase')
+    )

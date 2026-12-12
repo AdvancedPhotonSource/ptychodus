@@ -64,6 +64,19 @@ def test_the_provider_s_default_language_model_stands_in(monkeypatch: pytest.Mon
     assert endpoint.api_key == 'jdoe'
 
 
+def test_a_protocol_option_overrides_the_native_protocol(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('ALCF_ACCESS_TOKEN', 't')
+    settings = _settings(
+        provider='ALCFTara',
+        model_id='openai/gpt-oss-120b',
+        provider_options={'protocol': 'openai-chat-completions'},
+    )
+
+    endpoint = resolve_endpoint(settings, _provider(settings.provider))
+
+    assert endpoint.protocol == WireProtocol.OPENAI_CHAT_COMPLETIONS
+
+
 def test_undeclared_provider_options_are_refused() -> None:
     settings = _settings(provider='OpenAICompatible', model_id='m', provider_options={'bse': 'x'})
 

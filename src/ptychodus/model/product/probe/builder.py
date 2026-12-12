@@ -21,12 +21,11 @@ from ptychodus.api.probe import (
     Probe,
     ProbeEnsemble,
     ProbeFileReader,
-    ProbeExtent,
     ProbeGeometryProvider,
     conform_opr_weights,
-    estimate_probe_extent,
     resample_probe_ensemble,
 )
+from ptychodus.api.probe_metrics import ProbeExtent, estimate_probe_extent
 
 from ...parameters import ParameterGroup
 from .settings import ProbeSettings
@@ -155,7 +154,7 @@ class ProbeEnsembleBuilder(ParameterGroup):
             logger.warning('No diffraction moments to estimate the probe size from.')
             return None
 
-        if not geometry_provider.far_field:
+        if geometry_provider.exit_wave_propagation.is_near_field:
             logger.warning(
                 'The probe size is estimated from the far-field bright field; a near-field '
                 'pattern is a hologram and does not hold it.'

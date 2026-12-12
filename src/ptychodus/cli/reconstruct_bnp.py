@@ -1,9 +1,16 @@
 #!/usr/bin/env python
 """Reconstruct one APS 2-ID-D Bionanoprobe ptychography dataset through the ptychodus api.
 
-The Bionanoprobe writes one Eiger HDF5 per scan line beside an EPICS MDA file. Its positions
-are in micrometers, where the 2-ID-E microprobe uses millimeters, and its frames carry enough
-invalid-pixel markers that the beam center cannot be estimated without cutting them first.
+The Bionanoprobe writes one detector HDF5 per scan line beside an EPICS MDA file: named
+``scanNNN_NNN.h5`` and counted from 1 until 2021, ``bnp_flyNNNN_NNNNNN.h5`` and counted from 0
+since. Its positions are in micrometers, where the 2-ID-E microprobe uses millimeters, and its
+frames carry enough invalid-pixel markers that the beam center cannot be estimated without
+cutting them first.
+
+Patterns and positions pair line-major, so a line's patterns pair only with its own row. Line
+files that record a different line, files past the scan's last row, and lines shorter than a
+full line are left out, as the beamline's own preprocessing leaves them; the log names them.
+I0 is the upstream ion chamber over the elapsed time, from the MDA.
 
 Scope and limitations
 ---------------------
@@ -35,8 +42,14 @@ PROFILE = InstrumentProfile(
     product_name='bnp-reconstruct',
     diffraction_reader='APS_BNP',
     position_reader='APS_BNP',
-    diffraction_file_help='Any member of the bnp_flyNNNN_NNNNNN.h5 series; the rest are globbed.',
-    position_file_help='EPICS MDA file, normally mda/bnp_flyNNNN.mda.',
+    diffraction_file_help=(
+        'Any member of the bnp_flyNNNN_NNNNNN.h5 (or older scanNNN_NNN.h5) series; the rest are '
+        'globbed.'
+    ),
+    position_file_help=(
+        'EPICS MDA file, normally mda/bnp_flyNNNN.mda, or for a pre-APS-U scan its XRF map, '
+        'img.dat/bnp_flyNNNN.mda.h5.'
+    ),
     fzp_preset_help=(
         'Zone-plate preset to generate the initial probe from. None is verified for this '
         'instrument. Empty by default, so the initial probe is generated from the mean pattern. '

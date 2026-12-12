@@ -31,7 +31,6 @@ from ptychodus.api.diffraction import (
     SimpleDiffractionDataset,
 )
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
-from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.probe_positions import (
     ProbePosition,
     ProbePositionFileReader,
@@ -39,11 +38,10 @@ from ptychodus.api.probe_positions import (
     ProbePositionSequence,
 )
 
-from .h5_diffraction_file import H5DiffractionPatternArray
+from ..h5_diffraction_file import H5DiffractionPatternArray
 
 logger = logging.getLogger(__name__)
 
-_SIMPLE_NAME: Final[str] = 'APS_PtychoSAXS_Processed'
 
 _DATA_PATH: Final[str] = '/dp'
 _POSITIONS_PATH: Final[str] = '/positions'
@@ -51,6 +49,23 @@ _BEAM_CENTER_ATTR: Final[str] = 'beam_center_YX'
 
 # Pilatus pitch at this instrument; these files carry no detector geometry.
 _DETECTOR_PIXEL_SIZE_M: Final[float] = 172e-6
+
+
+def is_processed_scan(file_path: Path) -> bool:
+    """Whether `file_path` belongs to a processed scan rather than a raw one.
+
+    A line file holds ``/dp``, and a raw master or frame file holds ``/entry``. A processed
+    master holds at most the beam center attribute and may be empty, so a master without
+    ``/entry`` is processed. Anything else is taken as raw.
+    """
+    with h5py.File(file_path, 'r') as h5_file:
+        if '/dp' in h5_file:
+            return True
+
+        if '/entry' in h5_file:
+            return False
+
+    return file_path.stem.endswith('_master')
 
 
 def _line_files(file_path: Path) -> list[Path]:
@@ -202,14 +217,3 @@ class APS12IDProcessedPositionFileReader(ProbePositionFileReader):
                 )
 
         return ProbePositionSequence(point_list)
-
-
-def register_plugins(registry: PluginRegistry) -> None:
-    registry.diffraction_file_readers.register_plugin(
-        APS12IDProcessedDiffractionFileReader(),
-        simple_name=_SIMPLE_NAME,
-    )
-    registry.probe_position_file_readers.register_plugin(
-        APS12IDProcessedPositionFileReader(),
-        simple_name=_SIMPLE_NAME,
-    )

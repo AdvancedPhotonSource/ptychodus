@@ -1,8 +1,11 @@
+import math
+
 from ptychodus.api.plugins import PluginRegistry
 
 from .mda_position_file import (
     RASTER_LINE_INDEX_STRIDE,
     MDADetectorChannelPositionFileReader,
+    MDAI0Source,
     MDAPositionFileReader,
 )
 
@@ -12,44 +15,25 @@ def register_plugins(registry: PluginRegistry) -> None:
         MDAPositionFileReader(scale_to_meters=1.0e-6, description='EPICS MDA Files'),
         simple_name='MDA',
     )
-    registry.probe_position_file_readers.register_plugin(
-        MDAPositionFileReader(scale_to_meters=1.0e-3, description='APS 2-ID-D Microprobe Files'),
-        simple_name='APS_2IDD',
-    )
     # The XFM fly scan drives the positioner over two more points per line than the Eiger
     # records, so numbering positions by running count places them two further along with
     # every line. The count is not stated anywhere in the file -- the MCS scalers stop a
     # point earlier still -- so the positions are numbered line-major and the surplus is
     # left unclaimed by whatever per-line frame count the detector turns out to have.
+    #
+    # The sample faces the beam at 15 degrees, so x is foreshortened by its cosine, as the
+    # beamline's preprocessing applies it. I0 is the upstream ion chamber, MCS channel 2,
+    # over the elapsed time MCS channel 1 counts at 25 MHz: MAPS's US_IC to 1e-7 in every
+    # era from 2022-3 to 2026-3. The surplus points count no time and are left out.
     registry.probe_position_file_readers.register_plugin(
         MDAPositionFileReader(
             scale_to_meters=1.0e-3,
             description='APS 2-ID-E Microprobe Files',
             line_index_stride=RASTER_LINE_INDEX_STRIDE,
+            x_scale_to_meters=1.0e-3 * math.cos(math.radians(15.0)),
+            i0_sources=[MDAI0Source('2xfm:mcs:mca2.VAL', '2xfm:mcs:mca1.VAL', 25.0e6)],
         ),
         simple_name='APS_2IDE',
-    )
-    # MDAFile is an XDR reader, so the filter names the format it can actually open.
-    # Pre-APS-U scans keep their positions in the XRF map instead; see
-    # ptychodus.plugins.aps02id_bnp_position_file.
-    registry.probe_position_file_readers.register_plugin(
-        MDAPositionFileReader(scale_to_meters=1.0e-6, description='APS 2-ID-D Bionanoprobe Files'),
-        simple_name='APS_BNP',
-    )
-    # ISN fly scans expose one positioner -- the X setpoint -- and record both axis
-    # encoders as detector channels, so the positions are read from the channels.
-    # Descriptions observed on real 19idAERO files; the index fallbacks match them and are
-    # used only if the descriptions ever change.
-    registry.probe_position_file_readers.register_plugin(
-        MDADetectorChannelPositionFileReader(
-            scale_to_meters=1.0e-3,
-            description='APS 19-ID-E In-situ Nanoprobe Files',
-            x_channel='X Axis',
-            y_channel='Piezo Y',
-            x_index_fallback=1,
-            y_index_fallback=0,
-        ),
-        simple_name='APS_ISN_MDA',
     )
     # 26-ID-C records the zone-plate piezo encoders as detector channels in every era --
     # in the rank-1 spirals and in each row of the rank-2 rasters, whose outer axis is X in

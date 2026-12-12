@@ -596,6 +596,10 @@ class LengthParameterViewController(ParameterViewController, Observer):
     The parameter is the only place the value lives; the widgets carry the display unit and
     the magnitude rendered in it. Values auto-scale to the largest SI-prefixed unit that
     keeps them at or above one, until the user picks a unit, after which their choice sticks.
+
+    *is_negated* shows and edits the parameter's negation, for a length stored with the
+    opposite sign convention to the one shown; the parameter's maximum then bounds what is
+    shown from below, so it decides the signedness.
     """
 
     def __init__(
@@ -603,13 +607,21 @@ class LengthParameterViewController(ParameterViewController, Observer):
         parameter: RealParameter,
         *,
         is_signed: bool | None = None,
+        is_negated: bool = False,
         default_unit: LengthUnit = LengthUnit.METER,
         tool_tip: str = '',
     ) -> None:
         super().__init__()
         self._parameter = parameter
         self._unit_is_explicit = False
-        signed = _is_signed(parameter, is_signed)
+        self._sign = Decimal(-1) if is_negated else Decimal(1)
+
+        if is_negated and is_signed is None:
+            maximum = parameter.get_maximum()
+            signed = maximum is None or maximum > 0.0
+        else:
+            signed = _is_signed(parameter, is_signed)
+
         self._line_edit = DecimalLineEdit.create_instance(is_signed=signed)
 
         if not signed:
@@ -660,10 +672,16 @@ class LengthParameterViewController(ParameterViewController, Observer):
         # Read back rather than trusting the payload: DecimalLineEdit emits its raw input,
         # while get_value applies the minimum that the unsigned case installs.
         magnitude = self._line_edit.get_value()
-        self._parameter.set_value(float(magnitude * self._current_unit.decimal_meters_per_unit))
+        length_m = self._sign * magnitude * self._current_unit.decimal_meters_per_unit
+        # Adding zero keeps a negated zero from being stored as -0.
+        self._parameter.set_value(float(length_m) + 0.0)
 
     def __sync_model_to_view(self) -> None:
-        length_m = Decimal(str(self._parameter.get_value()))
+        length_m = self._sign * Decimal(str(self._parameter.get_value()))
+
+        if length_m.is_zero():
+            # A zero shows unsigned, whichever sign it was stored or negated with.
+            length_m = abs(length_m)
 
         # Zero carries no magnitude to infer a unit from, so default_unit is what shows.
         if not self._unit_is_explicit and not length_m.is_zero():

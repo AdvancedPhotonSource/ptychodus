@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import subprocess
+import sys
 import warnings
 
 import numpy
@@ -856,6 +858,28 @@ class TestComputeRFactor:
         b = numpy.zeros((4, 5))
         with pytest.raises(ValueError, match='shape'):
             compute_r_factor(a, b)
+
+
+_SKIMAGE_METRICS_PROBE = """
+import sys
+
+import ptychodus.api.analyze
+
+print(sorted(name for name in sys.modules if name.startswith('skimage.metrics.')))
+"""
+
+
+def test_importing_the_metrics_loads_no_skimage_metrics_submodule() -> None:
+    """skimage.metrics loads its submodules on first use, so importing the reports must not."""
+    completed = subprocess.run(
+        [sys.executable, '-c', _SKIMAGE_METRICS_PROBE],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == '[]'
 
 
 class TestComputePeakSignalToNoiseRatio:

@@ -51,19 +51,25 @@ from ptychodus.api.diffraction import (
 )
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
 from ptychodus.api.interpolate import interpolate_at_indexes
-from ptychodus.api.object import ObjectGeometry, ObjectGeometryProvider, compute_object_geometry
-from ptychodus.api.options import apply_options_document
-from ptychodus.api.defocus import (
-    ParallaxEstimate,
-    estimate_defocus_by_autofocus,
-    estimate_defocus_from_parallax,
+from ptychodus.api.object import (
+    Object,
+    ObjectGeometry,
+    ObjectGeometryProvider,
+    compute_object_geometry,
 )
+from ptychodus.api.simulate.object import generate_uniform_object
+from ptychodus.api.options import apply_options_document
+from ptychodus.api.defocus import DefocusMethod, estimate_defocus
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.preprocess.diffraction import BinningStep, DiffractionPrepPipeline
 from ptychodus.api.probe import ProbeEnsemble, ProbeGeometry, ProbeGeometryProvider
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
-from ptychodus.api.propagate import ProductGeometry, compute_product_geometry
+from ptychodus.api.propagate import (
+    ExitWavePropagation,
+    ProductGeometry,
+    compute_product_geometry,
+)
 from ptychodus.api.reconstruct import (
     ReconstructOutput,
     Reconstructor,
@@ -193,9 +199,9 @@ class StreamConfiguration(BaseModel):
     parallax_bin_size_px: int = Field(4, ge=0)
     parallax_min_significance: float = Field(3.0, ge=0.0)
     parallax_min_defocus_dof: float = Field(1.0, ge=0.0)
-    # Each scan's final estimate refines a resolved parallax defocus by autofocus, from all
-    # its patterns; periodic estimates, which see moments only, use the parallax alone.
-    defocus_estimate: Literal['autofocus', 'parallax'] = 'autofocus'
+    # 'autofocus' refines each scan's final estimate of a resolved parallax defocus, from
+    # all its patterns; periodic estimates, which see moments only, use the parallax alone.
+    defocus_estimate: Literal['autofocus', 'parallax'] = 'parallax'
 
     # Timing
     estimate_period_s: float = Field(5.0, gt=0.0)
@@ -640,18 +646,45 @@ class ProbePositionStream:
     def __init__(self, axes: Collection[Axis]) -> None:
         self._lock = threading.Lock()
         self._axes = {axis: _AxisSamples() for axis in axes}
+        self._num_samples_invalid = dict.fromkeys(self._axes, 0)
+        self._is_i0_left_out = False
+
+    @property
+    def num_samples_invalid(self) -> int:
+        with self._lock:
+            return sum(self._num_samples_invalid.values())
 
     def append(self, update: PositionUpdate, arrival_s: float) -> None:
+        """Add the samples of `update`, discarding those that are invalid.
+
+        A sample that is not finite, or an I0 that is negative, is treated as never sent:
+        it is never an anchor, so the axis interpolates across it. The first of an axis is
+        logged, and every one is counted.
+        """
         samples = self._axes.get(update.axis)
 
         if samples is None:
             return
 
+        indexes = numpy.asarray(update.indexes, dtype=numpy.int64)
+        values = numpy.asarray(update.values, dtype=numpy.float64)
+        valid = numpy.isfinite(values)
+
+        if update.axis is Axis.I0:
+            valid &= values >= 0.0
+
+        num_invalid = valid.size - int(numpy.count_nonzero(valid))
+
         with self._lock:
-            samples.extend(
-                numpy.asarray(update.indexes, dtype=numpy.int64),
-                numpy.asarray(update.values, dtype=numpy.float64),
-                arrival_s,
+            samples.extend(indexes[valid], values[valid], arrival_s)
+            is_first_invalid = num_invalid > 0 and self._num_samples_invalid[update.axis] == 0
+            self._num_samples_invalid[update.axis] += num_invalid
+
+        if is_first_invalid:
+            requirement = 'finite and non-negative' if update.axis is Axis.I0 else 'finite'
+            logger.warning(
+                f'{num_invalid} {update.axis.upper()} sample(s) are not {requirement}; they '
+                'and any later ones are discarded, and the axis interpolates across them.'
             )
 
     def _snapshot(self) -> dict[Axis, _AxisSamples]:
@@ -679,8 +712,9 @@ class ProbePositionStream:
         """The positions at `indexes`, and the mask of those x and y both cover.
 
         Each axis is interpolated by :func:`interpolate_at_indexes`. I0 is attached
-        when it covers every covered index, and otherwise left out with a warning, since
-        a position sequence carries I0 on every position or on none.
+        when it covers every covered index and otherwise left out, since a position
+        sequence carries I0 on every position or on none. I0 commonly trails x and y, so
+        leaving it out, and attaching it again, is logged only as information.
         """
         targets = numpy.asarray(indexes, dtype=numpy.int64)
         resampled: dict[Axis, tuple[BooleanArrayType, RealArrayType]] = {}
@@ -699,11 +733,21 @@ class ProbePositionStream:
 
         if Axis.I0 in resampled:
             i0_in_range, i0_values = resampled[Axis.I0]
+            is_i0_left_out = not (i0_in_range | ~covered).all()
 
-            if (i0_in_range | ~covered).all():
+            if not is_i0_left_out:
                 i0 = i0_values
-            else:
-                logger.warning('I0 does not cover every paired frame; leaving it out.')
+
+            with self._lock:
+                is_i0_changed = is_i0_left_out != self._is_i0_left_out
+                self._is_i0_left_out = is_i0_left_out
+
+            if is_i0_changed:
+                logger.info(
+                    'I0 does not cover every paired frame; leaving it out.'
+                    if is_i0_left_out
+                    else 'I0 covers every paired frame; using it.'
+                )
 
         positions = [
             ProbePosition(
@@ -810,7 +854,7 @@ class ScanSnapshot(ProbeGeometryProvider, ObjectGeometryProvider):
             exposure_time_s=self.metadata.exposure_time_s,
             detector_distance_m=self.metadata.detector_distance_m,
             focus_object_distance_m=self.metadata.focus_object_distance_m,
-            far_field=self.metadata.far_field,
+            exit_wave_propagation=self.metadata.exit_wave_propagation,
             detector_extent=self._detector_extent,
             detector_pixel_geometry=self._detector_pixel_geometry,
         )
@@ -820,8 +864,8 @@ class ScanSnapshot(ProbeGeometryProvider, ObjectGeometryProvider):
         return self.metadata.detector_distance_m
 
     @property
-    def far_field(self) -> bool:
-        return self.metadata.far_field
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        return self.metadata.exit_wave_propagation
 
     @property
     def focus_object_distance_m(self) -> float:
@@ -849,7 +893,7 @@ class ScanSnapshot(ProbeGeometryProvider, ObjectGeometryProvider):
 
     @property
     def exit_wave_propagation_distance_m(self) -> float:
-        if self.metadata.far_field:
+        if not self.metadata.exit_wave_propagation.is_near_field:
             return self.metadata.detector_distance_m
 
         return self._derived().object_plane_propagation_distance_m
@@ -916,6 +960,10 @@ class ScanSession:
     @property
     def num_frames_pending(self) -> int:
         return sum(block.data.get_num_patterns() for block in self._pending)
+
+    @property
+    def num_samples_invalid(self) -> int:
+        return self.positions.num_samples_invalid
 
     @property
     def has_frames(self) -> bool:
@@ -1185,13 +1233,15 @@ def estimate_product(
 
     1. The incident beam -- photon count and mean transmission -- from the detector sums,
        corrected for beam decay by the positions' I0.
-    2. When the configuration states no focus, the patterns are far field and the moments
-       were binned, the parallax defocus; a resolved estimate sets the focus, and an
-       unresolved one leaves it at zero. Given the scan's *assembled_data* and the
-       configuration's `defocus_estimate` of `autofocus`, a resolved defocus is first
-       refined by :func:`~ptychodus.api.defocus.estimate_defocus_by_autofocus`.
+    2. When the configuration states no focus and the propagation is Fraunhofer or the
+       Fresnel transform, the defocus by :func:`~ptychodus.api.defocus.estimate_defocus`:
+       the parallax where the moments were binned and it resolves, refined by autofocus
+       given the scan's *assembled_data* and the configuration's `defocus_estimate` of
+       `autofocus`; otherwise the defocus at which the probe fills half its window.
     3. The probe from the mean pattern, scaled to the incident photon count.
-    4. The object by STXM-DPC, with that probe; uniform in near field.
+    4. The object by STXM-DPC, with that probe; uniform in near field, and uniform at the
+       mean transmission where the defocus is the window prior, whose probe phase STXM-DPC
+       cannot correct for.
     """
     configuration = setup.configuration
     moments = snapshot.get_diffraction_moments()
@@ -1207,45 +1257,60 @@ def estimate_product(
         metadata, mean_amplitude_transmission=beam.mean_amplitude_transmission
     )
 
-    if (
-        metadata.far_field
-        and configuration.focus_object_distance_m is None
-        and moments.binning is not None
-    ):
-        parallax = _estimate_parallax(snapshot, beam.moments)
+    defocus_method: DefocusMethod | None = None
 
-        if parallax is not None and parallax.is_resolved(
+    if (
+        not metadata.exit_wave_propagation.is_near_field
+        and configuration.focus_object_distance_m is None
+    ):
+        estimate = estimate_defocus(
+            beam.moments,
+            positions,
+            snapshot.get_object_geometry(),
+            snapshot.get_probe_geometry(),
+            photon_wavelength_m=snapshot.photon_wavelength_m,
+            detector_distance_m=metadata.detector_distance_m,
+            assembled_data=(
+                assembled_data if configuration.defocus_estimate == 'autofocus' else None
+            ),
             minimum_significance=configuration.parallax_min_significance,
             minimum_defocus_dof=configuration.parallax_min_defocus_dof,
-        ):
-            defocus_m = parallax.defocus_distance_m
+        )
 
-            if assembled_data is not None and configuration.defocus_estimate == 'autofocus':
-                defocus_m = _refine_by_autofocus(snapshot, assembled_data, parallax)
-
-            metadata = replace(metadata, focus_object_distance_m=-defocus_m)
-            snapshot = snapshot.with_metadata(
-                metadata, mean_amplitude_transmission=beam.mean_amplitude_transmission
-            )
-        else:
+        if estimate.method in (DefocusMethod.WINDOW, DefocusMethod.NONE) or estimate.is_floored:
             logger.warning(
-                'No resolved parallax defocus; the focus is zero. Set focus_object_distance_m '
-                'to state the focus.'
+                f'The defocus is {estimate.defocus_distance_m * 1e3:.4g} mm by the '
+                f'{estimate.method} estimate{" (floored)" if estimate.is_floored else ""}. '
+                'Set focus_object_distance_m to state the focus.'
             )
+
+        defocus_method = estimate.method
+        metadata = replace(metadata, focus_object_distance_m=-estimate.defocus_distance_m)
+        snapshot = snapshot.with_metadata(
+            metadata, mean_amplitude_transmission=beam.mean_amplitude_transmission
+        )
 
     probe_generator = AveragePatternProbeGenerator()
     probe = rescale_probe_intensity(
         probe_generator.generate(probe_generator.get_default_options(), snapshot),
         metadata.probe_photon_count,
     )
-    object_generator = STXMDPCObjectGenerator()
-    object_ = object_generator.generate(
-        object_generator.get_default_options(),
-        snapshot,
-        # STXM-DPC draws nothing at random.
-        rng=numpy.random.default_rng(),
-        probe=probe,
-    )
+    object_: Object
+
+    if defocus_method is DefocusMethod.WINDOW:
+        # STXM-DPC corrects for the probe's own phase, which a window prior does not know.
+        object_ = generate_uniform_object(
+            snapshot.get_object_geometry(), amplitude=beam.mean_amplitude_transmission
+        )
+    else:
+        object_generator = STXMDPCObjectGenerator()
+        object_ = object_generator.generate(
+            object_generator.get_default_options(),
+            snapshot,
+            # STXM-DPC draws nothing at random.
+            rng=numpy.random.default_rng(),
+            probe=probe,
+        )
     return Product(
         metadata=metadata,
         probe_positions=positions,
@@ -1253,59 +1318,6 @@ def estimate_product(
         object_=object_,
         losses=[],
     )
-
-
-def _refine_by_autofocus(
-    snapshot: ScanSnapshot, assembled_data: AssembledDiffractionData, parallax: ParallaxEstimate
-) -> float:
-    """The autofocus defocus from the scan's patterns, or the parallax one where autofocus
-    keeps it or fails."""
-    try:
-        refined = estimate_defocus_by_autofocus(
-            assembled_data,
-            snapshot.get_probe_positions(),
-            snapshot.get_object_geometry(),
-            snapshot.get_probe_geometry(),
-            photon_wavelength_m=snapshot.photon_wavelength_m,
-            detector_distance_m=snapshot.metadata.detector_distance_m,
-            initial_defocus_m=parallax.defocus_distance_m,
-            depth_of_focus_m=parallax.depth_of_focus_m,
-        )
-    except ValueError as exc:
-        logger.warning(f'Autofocus failed ({exc}); keeping the parallax defocus.')
-        return parallax.defocus_distance_m
-
-    if refined.kept_initial:
-        logger.info('Autofocus keeps the parallax defocus, which lies near focus.')
-    else:
-        logger.info(f'Autofocus defocus {refined.defocus_distance_m * 1e3:.4g} mm.')
-
-    return refined.defocus_distance_m
-
-
-def _estimate_parallax(
-    snapshot: ScanSnapshot, moments: DiffractionMoments
-) -> ParallaxEstimate | None:
-    try:
-        estimate = estimate_defocus_from_parallax(
-            moments,
-            snapshot.get_probe_positions(),
-            snapshot.get_object_geometry(),
-            snapshot.get_probe_geometry(),
-            photon_wavelength_m=snapshot.photon_wavelength_m,
-        )
-    except ValueError as exc:
-        logger.warning(f'No parallax estimate: {exc}')
-        return None
-
-    if estimate is not None:
-        logger.info(
-            f'Parallax defocus {estimate.defocus_distance_m * 1e3:.4g} '
-            f'+/- {estimate.standard_error_m * 1e3:.2g} mm, '
-            f'Fresnel number {estimate.fresnel_number:.3g}.'
-        )
-
-    return estimate
 
 
 # ---------------------------------------------------------------------------
@@ -1552,6 +1564,9 @@ class ScanPipeline:
             'num_frames_duplicated': finished.get('duplicated', 0) + session.num_frames_duplicated,
             'num_frames_regressed': finished.get('regressed', 0) + session.num_frames_regressed,
             'num_frames_discarded': self._num_frames_discarded,
+            'num_samples_invalid': (
+                finished.get('samples_invalid', 0) + session.num_samples_invalid
+            ),
             'num_trigger_failures': self._num_trigger_failures,
             'num_ingest_errors': self._num_ingest_errors,
             'num_estimates': self._num_estimates,
@@ -1732,6 +1747,7 @@ class ScanPipeline:
             'filtered': counts.get('filtered', 0) + session.num_frames_filtered,
             'duplicated': counts.get('duplicated', 0) + session.num_frames_duplicated,
             'regressed': counts.get('regressed', 0) + session.num_frames_regressed,
+            'samples_invalid': counts.get('samples_invalid', 0) + session.num_samples_invalid,
         }
 
     def _on_configure(self, setup: ScanSetup) -> None:
@@ -1864,6 +1880,14 @@ class ScanPipeline:
         if product is not None:
             final = product
             self._publish(lambda: self._publisher.publish_estimate(final))
+
+            has_i0_axis = session.setup.configuration.i0_name is not None
+
+            if has_i0_axis and product.probe_positions.get_i0() is None:
+                logger.warning(
+                    f'The final estimate of "{label}" has no I0, which does not cover every '
+                    'paired frame.'
+                )
 
         layout = session.setup.layout
         diffraction_uuid: UUID | None = None

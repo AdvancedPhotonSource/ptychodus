@@ -45,6 +45,7 @@ from parallax_scan_fixtures import (
 from ptychodus.api.accumulate import DiffractionMoments, compute_diffraction_moments
 from ptychodus.api.affine import AffineTransform
 from ptychodus.api.defocus import (
+    DefocusMethod,
     ParallaxEstimate,
     estimate_defocus_from_assembled_data,
     estimate_defocus_from_parallax,
@@ -99,12 +100,15 @@ def test_the_assembled_data_estimate_is_the_binned_moments_estimate() -> None:
         OBJECT_GEOMETRY,
         PROBE_GEOMETRY,
         photon_wavelength_m=WAVELENGTH_M,
+        detector_distance_m=METADATA.detector_distance_m,
         bin_size_px=2,
     )
 
-    assert estimate is not None and expected is not None
+    assert estimate is not None and estimate.parallax is not None and expected is not None
+    assert estimate.parallax.defocus_distance_m == pytest.approx(expected.defocus_distance_m)
+    assert estimate.parallax.standard_error_m == pytest.approx(expected.standard_error_m)
+    assert estimate.method is DefocusMethod.PARALLAX
     assert estimate.defocus_distance_m == pytest.approx(expected.defocus_distance_m)
-    assert estimate.standard_error_m == pytest.approx(expected.standard_error_m)
 
 
 def _estimate_capped(defocus_m: float, **kwargs: int) -> ParallaxEstimate | None:

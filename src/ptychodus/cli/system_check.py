@@ -11,6 +11,7 @@ from pathlib import Path
 from types import ModuleType
 
 from ptychodus.api.devices import enumerate_devices
+from ptychodus.cli import add_version_argument
 
 
 def read_driver_cuda_version() -> str | None:
@@ -92,6 +93,7 @@ def main() -> int:
         help='Exit non-zero if an NVIDIA GPU is present but PyTorch cannot use it. '
         'Without a GPU this has no effect, so it is safe in CI and on CPU hosts.',
     )
+    add_version_argument(parser)
     args = parser.parse_args()
 
     for key, value in platform.uname()._asdict().items():

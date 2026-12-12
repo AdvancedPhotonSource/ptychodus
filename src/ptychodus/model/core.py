@@ -15,6 +15,7 @@ except ModuleNotFoundError:
 import h5py
 import numpy
 
+from ptychodus import VERSION_STRING
 from ptychodus.api.plugins import PluginRegistry
 
 from .analysis import AnalysisCore
@@ -40,7 +41,7 @@ def configure_logger(*, log_level: int) -> None:
     )
     logging.getLogger('matplotlib').setLevel(logging.WARNING)
 
-    logger.info('Ptychodus ' + version('ptychodus'))
+    logger.info(VERSION_STRING)
     logger.info('NumPy ' + version('numpy'))
     logger.info('Matplotlib ' + version('matplotlib'))
     logger.info('Colorcet ' + version('colorcet'))

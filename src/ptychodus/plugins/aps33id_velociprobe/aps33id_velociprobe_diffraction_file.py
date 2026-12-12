@@ -1,3 +1,19 @@
+"""Reader for VelociProbe master files, at 2-ID-D before APS-U and at 33-ID-C since.
+
+The master is a Dectris NXmx file whose ``/entry/data`` links to the data files. Three
+quirks of the 2-ID-D era are handled here:
+
+- The acquisition script requested ten times the images a scan needed and aborted when the
+  motion finished, so a master links to data files that were never written. Those after
+  the last written file are left out. One missing between written files keeps its place:
+  its frames would have been numbered, so later frames keep their numbers.
+- 2021 masters record the detector distance in millimetres under a unit of metres
+  (``2335.0``). A distance no ptychography instrument reaches is read as millimetres.
+  Some 2018 masters record ``0.0``, which is reported as unknown.
+- Frames recorded after the acquisition stopped hold the fill value and run past the last
+  trigger, so pairing by index leaves them without positions.
+"""
+
 from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
@@ -24,6 +40,10 @@ from ..h5_diffraction_file import H5DiffractionPatternArray, H5DiffractionFileTr
 
 logger = logging.getLogger(__name__)
 
+# No ptychography instrument puts its detector this far away, so a distance recorded above
+# it is the 2021 masters' millimetres under a unit of metres.
+_MILLIMETER_DISTANCE_THRESHOLD_M = 100.0
+
 
 @dataclass(frozen=True)
 class DataGroup:
@@ -31,12 +51,10 @@ class DataGroup:
 
     @classmethod
     def read(cls, group: h5py.Group, num_patterns_per_array: int) -> DataGroup:
-        array_list: list[DiffractionArray] = list()
         master_file_path = Path(group.file.filename)
+        members: list[tuple[str, Path, str, int | None]] = list()
 
-        offset = 0
-
-        for name, h5_item in sorted(group.items()):
+        for name, _ in sorted(group.items()):
             h5_item = group.get(name, getlink=True)
 
             if isinstance(h5_item, h5py.ExternalLink):
@@ -47,23 +65,51 @@ class DataGroup:
                 # Each member is measured rather than assumed to hold
                 # `num_patterns_per_array`: a scan whose last file is short otherwise gets
                 # indexes that overrun it, and assembly drops the array with only a
-                # warning. A member that cannot be opened keeps the nominal length, so a
-                # missing file still fails where it is read rather than here.
+                # warning.
                 try:
                     with h5py.File(external_path, 'r') as external_file:
-                        num_patterns = external_file[str(h5_item.path)].shape[0]
+                        num_patterns: int | None = external_file[str(h5_item.path)].shape[0]
                 except (OSError, KeyError):
-                    logger.warning('Cannot size "%s"; assuming nominal length.', external_path)
-                    num_patterns = num_patterns_per_array
+                    num_patterns = None
 
-                array = H5DiffractionPatternArray(
-                    label=name,
-                    indexes=numpy.arange(num_patterns) + offset,
-                    file_path=external_path,
-                    data_path=str(h5_item.path),
-                )
-                array_list.append(array)
-                offset += num_patterns
+                members.append((name, external_path, str(h5_item.path), num_patterns))
+
+        written = [k for k, (*_, num_patterns) in enumerate(members) if num_patterns is not None]
+        num_trailing = len(members) - (written[-1] + 1 if written else 0)
+        num_missing = 0
+        array_list: list[DiffractionArray] = list()
+        offset = 0
+
+        for name, external_path, data_path, num_patterns in members[: len(members) - num_trailing]:
+            if num_patterns is None:
+                # Its frames would have been numbered, so later frames keep their numbers.
+                num_missing += 1
+                offset += num_patterns_per_array
+                continue
+
+            array = H5DiffractionPatternArray(
+                label=name,
+                indexes=numpy.arange(num_patterns) + offset,
+                file_path=external_path,
+                data_path=data_path,
+            )
+            array_list.append(array)
+            offset += num_patterns
+
+        if num_trailing:
+            logger.info(
+                'Left out %d data files the master "%s" links to after the last one written.',
+                num_trailing,
+                master_file_path,
+            )
+
+        if num_missing:
+            logger.warning(
+                'Skipped %d data files of "%s" missing between written ones; later frames'
+                ' keep their numbers.',
+                num_missing,
+                master_file_path,
+            )
 
         return cls(array_list)
 
@@ -115,7 +161,7 @@ class DetectorSpecificGroup:
 @dataclass(frozen=True)
 class DetectorGroup:
     detector_specific: DetectorSpecificGroup
-    detector_distance_m: float
+    detector_distance_m: float | None
     beam_center_x_px: int
     beam_center_y_px: int
     x_pixel_size_m: float
@@ -134,9 +180,24 @@ class DetectorGroup:
         assert h5_x_pixel_size.attrs['units'] == b'm'
         h5_y_pixel_size = group['y_pixel_size']
         assert h5_y_pixel_size.attrs['units'] == b'm'
+        detector_distance_m: float | None = float(h5_detector_distance[()])
+
+        if detector_distance_m == 0.0:
+            logger.warning('The master records a detector distance of 0 m; it is left unknown.')
+            detector_distance_m = None
+        elif (
+            detector_distance_m is not None
+            and detector_distance_m > _MILLIMETER_DISTANCE_THRESHOLD_M
+        ):
+            logger.warning(
+                'The master records a detector distance of %g m; reading it as millimetres.',
+                detector_distance_m,
+            )
+            detector_distance_m /= 1000.0
+
         return cls(
             detector_specific,
-            float(h5_detector_distance[()]),
+            detector_distance_m,
             int(h5_beam_center_x[()]),
             int(h5_beam_center_y[()]),
             float(h5_x_pixel_size[()]),
@@ -240,7 +301,7 @@ class VelociprobeDiffractionFileReader(DiffractionFileReader):
         self.stage_rotation_deg = 0.0  # TODO This is a hack; remove when able!
 
     def get_file_description(self) -> str:
-        return 'APS 33-ID-C VelociProbe Files'
+        return 'APS VelociProbe (2-ID-D, 33-ID-C) Files'
 
     def get_file_extensions(self) -> set[str]:
         return {'.h5', '.hdf5'}
@@ -275,6 +336,16 @@ class VelociprobeDiffractionFileReader(DiffractionFileReader):
             num_patterns_per_array_list = [
                 len(array.get_indexes()) for array in entry.data.array_list
             ]
+            num_triggers = detector_specific.ntrigger
+
+            if 1 < num_triggers and sum(num_patterns_per_array_list) < num_triggers:
+                logger.warning(
+                    '"%s" holds %d frames for %d triggers; which frames were dropped is not'
+                    ' recorded, so pairing after the first drop is uncertain.',
+                    file_path,
+                    sum(num_patterns_per_array_list),
+                    num_triggers,
+                )
 
             metadata = DiffractionMetadata(
                 num_patterns_per_array=num_patterns_per_array_list,

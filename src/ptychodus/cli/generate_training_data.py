@@ -39,7 +39,6 @@ import sys
 import numpy
 from pydantic import BaseModel
 
-import ptychodus
 from ptychodus.api.assemble import AssembledDiffractionData
 from ptychodus.api.accumulate import DiffractionMoments
 from ptychodus.api.exit_codes import ExitCode
@@ -48,7 +47,7 @@ from ptychodus.api.object import ObjectGeometry, ObjectGeometryProvider, compute
 from ptychodus.api.plugins import Plugin, PluginCatalog, PluginRegistry
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
-from ptychodus.api.propagate import compute_product_geometry
+from ptychodus.api.propagate import ExitWavePropagation, compute_product_geometry
 from ptychodus.api.reconstruct import (
     PositionIndexFilter,
     ReconstructInput,
@@ -64,7 +63,13 @@ from ptychodus.api.storage import (
     StorageLayout,
     resolve_storage_inputs,
 )
-from ptychodus.cli import DirectoryType, add_log_level_argument, configure_logging, positive_int
+from ptychodus.cli import (
+    DirectoryType,
+    add_log_level_argument,
+    add_version_argument,
+    configure_logging,
+    positive_int,
+)
 from ptychodus.api.options import OptionsError, apply_options_document, read_options_document
 from ptychodus.cli._options import format_options_document
 
@@ -98,7 +103,7 @@ class _CanvasGeometryProvider(ObjectGeometryProvider):
 
     @property
     def exit_wave_propagation_distance_m(self) -> float:
-        if self._metadata.far_field:
+        if not self._metadata.exit_wave_propagation.is_near_field:
             return self._metadata.detector_distance_m
 
         geometry = compute_product_geometry(
@@ -107,13 +112,13 @@ class _CanvasGeometryProvider(ObjectGeometryProvider):
             exposure_time_s=self._metadata.exposure_time_s,
             detector_distance_m=self._metadata.detector_distance_m,
             focus_object_distance_m=self._metadata.focus_object_distance_m,
-            far_field=self._metadata.far_field,
+            exit_wave_propagation=self._metadata.exit_wave_propagation,
         )
         return geometry.object_plane_propagation_distance_m
 
     @property
-    def far_field(self) -> bool:
-        return self._metadata.far_field
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        return self._metadata.exit_wave_propagation
 
     def get_probe_positions(self) -> Sequence[ProbePosition]:
         return self._positions
@@ -362,12 +367,7 @@ def _build_parser(registry: PluginRegistry) -> argparse.ArgumentParser:
         help='Print the default options of a synthetic generator as YAML and exit.',
     )
     add_log_level_argument(parser)
-    parser.add_argument(
-        '-v',
-        '--version',
-        action='version',
-        version=ptychodus.VERSION_STRING,
-    )
+    add_version_argument(parser)
     return parser
 
 
@@ -464,6 +464,7 @@ def _synthesize(
         diffraction_patterns=data.get_patterns(),
         bad_pixels=data.get_bad_pixels(),
         product=truth,
+        detector_pixel_geometry=data.get_pixel_geometry(),
     )
 
 

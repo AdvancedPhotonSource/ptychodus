@@ -1,11 +1,11 @@
 ---
 name: pre-release
-description: Run a comprehensive pre-release verification of the ptychodus repository — API docs coverage, minimal docstring presence, reader-plugin docs, README/CLAUDE.md/pyproject.toml consistency, install-instruction freshness, Markdown hygiene, zero-warning Sphinx build, full CI gate, entry-point smoke tests, distribution-artifact contents, and the test suite against a bare install of the built wheel. Report every finding and offer per-issue fixes. Use when the user says "pre-release check", "release audit", "before we cut a release", or "verify the repo is release-ready".
+description: Run a comprehensive pre-release verification of the ptychodus repository — API docs coverage, minimal docstring presence, reader-plugin docs, README/CLAUDE.md/pyproject.toml consistency, install-instruction freshness, Markdown hygiene, zero-warning Sphinx build, full CI gate, the web UI in a browser, entry-point smoke tests, distribution-artifact contents, and the test suite against a bare install of the built wheel. Report every finding and offer per-issue fixes. Use when the user says "pre-release check", "release audit", "before we cut a release", or "verify the repo is release-ready".
 ---
 
 # pre-release
 
-Comprehensive gate for cutting a release. Runs ten verification sections in order, reports pass/fail for each, and — for every failure — proposes a specific fix and asks the user before applying it. **Never fixes silently. Never commits.**
+Comprehensive gate for cutting a release. Runs its verification sections in order, reports pass/fail for each, and — for every failure — proposes a specific fix and asks the user before applying it. **Never fixes silently. Never commits.**
 
 ## How to run the check
 
@@ -43,7 +43,7 @@ uv sync --extra docs --extra gui --extra globus --extra ptychi --extra webapp
 
 If the developer deliberately runs an editable sibling checkout (pty-chi is the usual one), skip the sync entirely and pass `--no-sync` to every `uv run` below, as the `pre-push` skill does — an exact sync silently swaps that checkout for the published release.
 
-Then run Sections 6, 7, 9 and 10 in order. They must not overlap — with each other or with Phase A. See "Why the phases" below.
+Then run Sections 6, 7, 7.5, 9 and 10 in order. They must not overlap — with each other or with Phase A. See "Why the phases" below.
 
 ---
 
@@ -417,14 +417,18 @@ Invoke the `pre-push` skill. Both of its tiers must be green — Tier 1 (ruff ch
 
 `PASS` if `pre-push` finishes clean. `FAIL` on any failing step; hand the failure back to the user without attempting fixes here (the `pre-push` skill knows how to offer format fixes; deeper fixes belong outside the release gate).
 
-Then run the web UI tier, which `pre-push` offers only for webapp diffs and a release runs regardless, since the compiled UI ships in the wheel:
+### Section 7.5 — Web UI in a browser
+
+`pre-push` offers this tier only for webapp diffs. A release always runs it, because the compiled UI ships in the wheel. It is also the only check of `ui/src/format.ts` against the GUI's number notation and length units: `test_format_browser.py` holds the compiled TypeScript to the same `tests/data/number_format_cases.json` that `tests/test_number_format.py` holds the Python to. Run it after Section 7, never alongside it:
 
 ```sh
-(cd src/ptychodus/webapp/ui && tsc)
+uv run tsc -p src/ptychodus/webapp/ui
 uv run pytest -m browser tests/webapp/browser -q
 ```
 
-`PASS` if it is green. `SKIP` with the reason if no browser launches — neither `google-chrome` on `PATH` nor a Chromium from `uv run playwright install chromium`. `FAIL` on any failing test.
+`uv run` puts the environment's `tsc` on `PATH`; a bare `tsc` finds it only if the shell already does. The browser tests refuse a `dist/` older than `src/`, so compile first.
+
+`PASS` if it is green. `FAIL` on any failing test. If no browser launches — neither `google-chrome` on `PATH` nor a Chromium — install one with `uv run playwright install chromium` and run it again. If that is impossible, report `NOT RUN` with the reason. `NOT RUN` is not a pass: the gate is not clean until the tier has run or the user explicitly accepts shipping without it.
 
 ---
 
@@ -536,12 +540,13 @@ Print a summary in this exact format after all sections have run:
 5.5 Markdown hygiene           PASS|FAIL   (<n> rst files, <n> lint findings, <n> style findings)
 6. Sphinx build (zero warns)   PASS|FAIL   (first warning if any)
 7. Full CI gate                PASS|FAIL
+7.5 Web UI in a browser        PASS|FAIL|NOT RUN   (<passed>/<total>, or why not run)
 8. Entry-point smoke tests     PASS|FAIL   (<pass>/<total>)
 9. Distribution artifacts      PASS|FAIL   (ui .js sdist/wheel vs .ts count)
 10. Bare install               PASS|FAIL   (<passing Pythons>/3; first error if any)
 ```
 
-Then, and only then, walk through each `FAIL` with the user: state the finding, propose the fix, ask "apply it?" per item, and Edit/Write only after they confirm.
+Then, and only then, walk through each `FAIL` and `NOT RUN` with the user: state the finding, propose the fix, ask "apply it?" per item, and Edit/Write only after they confirm.
 
 Once the gate is clean (or the user accepts the outstanding findings), run the **Draft release notes** step below.
 

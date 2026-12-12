@@ -7,12 +7,12 @@ import threading
 
 from ptychodus.api.diffraction import Polarization
 from ptychodus.api.defocus import (
-    AutofocusEstimate,
-    ParallaxEstimate,
-    estimate_defocus_by_autofocus,
+    DefocusEstimate,
+    DefocusMethod,
     estimate_defocus_from_assembled_data,
 )
 from ptychodus.api.probe import OPRWeightPolicy
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.scattering.geometry import ScatteringGeometry
 from ptychodus.api.product import (
     Product,
@@ -458,7 +458,7 @@ class ProductAPI:
         Otherwise, insert a pending stub, then enqueue construction to run after the
         dataset's load task finishes (via the shared FIFO background worker).
 
-        With *estimate_defocus*, a product that states no focus has it measured where the
+        With *estimate_defocus*, a product that states no focus has it estimated where the
         settings ask; without, the product keeps the focus it was built with.
         """
         if dataset is None or not dataset.is_load_in_progress():
@@ -549,7 +549,7 @@ class ProductAPI:
         tomography_angle_deg: float | None = None,
         tilt_angle_deg: float | None = None,
         polarization: Polarization | None = None,
-        far_field: bool | None = None,
+        exit_wave_propagation: ExitWavePropagation | None = None,
         i0_photons_per_count: float | None = None,
         scattering_geometry: ScatteringGeometry | None = None,
         dataset: AssembledDiffractionDataset | None = None,
@@ -568,7 +568,7 @@ class ProductAPI:
                 tomography_angle_deg=tomography_angle_deg,
                 tilt_angle_deg=tilt_angle_deg,
                 polarization=polarization,
-                far_field=far_field,
+                exit_wave_propagation=exit_wave_propagation,
                 i0_photons_per_count=i0_photons_per_count,
                 scattering_geometry=scattering_geometry,
                 dataset=dataset,
@@ -638,22 +638,20 @@ class ProductAPI:
         minimum_significance: float | None = None,
         minimum_defocus_dof: float | None = None,
         autofocus: bool | None = None,
-        on_finished: Callable[[ParallaxEstimate | None, AutofocusEstimate | None, bool], None]
-        | None = None,
+        on_finished: Callable[[DefocusEstimate | None, bool], None] | None = None,
     ) -> None:
-        """Measure the defocus from the patterns and set the product's focus position.
+        """Estimate the defocus from the patterns and set the product's focus position.
 
         One pass over the bound patterns, binned *bin_size_px* detector pixels a side and
         corrected for beam decay by I0, gives :func:`estimate_defocus_from_assembled_data`'s
-        parallax estimate. When :meth:`ParallaxEstimate.is_resolved` holds for the
-        thresholds, *autofocus* refines it by
-        :func:`~ptychodus.api.defocus.estimate_defocus_by_autofocus` (which keeps
-        it near focus), and the product's focus position is set to the negated defocus; a
-        focus the product already stated is replaced, and a disagreement reported. Every
-        threshold, and *autofocus*, defaults to the corresponding product setting.
-        *on_finished* receives the parallax estimate (None when none could be made), the
-        autofocus estimate (None when autofocus did not run or failed), and whether a
-        defocus was applied. Far field only.
+        estimate. A parallax defocus resolved at the thresholds, refined by autofocus with
+        *autofocus*, is a measurement: it replaces a focus the product already stated, and
+        a disagreement is reported. Otherwise the estimate is the defocus at which the probe
+        fills half its window, which measures nothing, so it is applied only where the
+        product states no focus. Either way the probe is made to span the step between probe
+        positions. Every threshold, and *autofocus*, defaults to the corresponding product
+        setting. *on_finished* receives the estimate (None when none could be made) and
+        whether it was applied. Unavailable under angular-spectrum (near-field) propagation.
 
         The work runs in the background unless *block*, which runs it inline so the focus
         position is set by the time this returns.
@@ -677,20 +675,18 @@ class ProductAPI:
         dataset = item.get_dataset()
         metadata = item.get_metadata_item().get_metadata()
 
-        def finish(
-            estimate: ParallaxEstimate | None, refined: AutofocusEstimate | None, applied: bool
-        ) -> None:
+        def finish(estimate: DefocusEstimate | None, applied: bool) -> None:
             if on_finished is not None:
-                on_finished(estimate, refined, applied)
+                on_finished(estimate, applied)
 
         if dataset is None:
             logger.warning('No diffraction data to estimate the defocus from.')
-            finish(None, None, False)
+            finish(None, False)
             return
 
-        if not metadata.far_field:
-            logger.warning('The defocus is estimated from far-field data only.')
-            finish(None, None, False)
+        if metadata.exit_wave_propagation.is_near_field:
+            logger.warning('The defocus is not estimated from near-field data.')
+            finish(None, False)
             return
 
         data = dataset.get_assembled_data()
@@ -700,8 +696,7 @@ class ProductAPI:
         probe_geometry = geometry.get_probe_geometry()
 
         def estimate_in_background() -> Callable[[], None]:
-            estimate: ParallaxEstimate | None = None
-            refined: AutofocusEstimate | None = None
+            estimate: DefocusEstimate | None = None
 
             try:
                 estimate = estimate_defocus_from_assembled_data(
@@ -710,63 +705,55 @@ class ProductAPI:
                     object_geometry,
                     probe_geometry,
                     photon_wavelength_m=metadata.photon_wavelength_m,
+                    detector_distance_m=metadata.detector_distance_m,
                     i0_photons_per_count=metadata.i0_photons_per_count,
                     bin_size_px=bins,
+                    autofocus=refine,
+                    minimum_significance=significance,
+                    minimum_defocus_dof=defocus_dof,
                 )
             except Exception:
-                logger.exception('Failed to estimate the defocus from the parallax!')
-
-            resolved = estimate is not None and estimate.is_resolved(
-                minimum_significance=significance,
-                minimum_defocus_dof=defocus_dof,
-            )
-
-            if resolved and refine and estimate is not None:
-                try:
-                    refined = estimate_defocus_by_autofocus(
-                        data,
-                        positions,
-                        object_geometry,
-                        probe_geometry,
-                        photon_wavelength_m=metadata.photon_wavelength_m,
-                        detector_distance_m=metadata.detector_distance_m,
-                        initial_defocus_m=estimate.defocus_distance_m,
-                        depth_of_focus_m=estimate.depth_of_focus_m,
-                    )
-                except Exception:
-                    logger.exception('Autofocus failed; keeping the parallax defocus.')
+                logger.exception('Failed to estimate the defocus!')
 
             def apply_in_foreground() -> None:
+                applied = False
+
                 if estimate is None:
-                    logger.warning('The parallax gives no defocus estimate.')
-                elif resolved:
+                    logger.warning('No defocus estimate.')
+                elif estimate.method in (DefocusMethod.PARALLAX, DefocusMethod.AUTOFOCUS):
                     defocus_m = estimate.defocus_distance_m
-                    logger.info(
-                        f'Parallax defocus {defocus_m * 1e3:.4g} '
-                        f'+/- {estimate.standard_error_m * 1e3:.2g} mm.'
-                    )
 
-                    if refined is not None and not refined.kept_initial:
-                        defocus_m = refined.defocus_distance_m
-                        logger.info(f'Autofocus defocus {defocus_m * 1e3:.4g} mm.')
-
-                    if refined is not None and refined.on_edge:
+                    if estimate.autofocus is not None and estimate.autofocus.on_edge:
                         logger.warning(
                             'The autofocus minimum lies on its outermost candidate; the '
                             'defocus may lie further from the parallax estimate.'
                         )
 
+                    if estimate.is_floored:
+                        logger.warning(
+                            f'The {estimate.method} defocus leaves gaps between the probe '
+                            f'positions; raised to {abs(defocus_m) * 1e3:.4g} mm.'
+                        )
+
                     logger.info('Setting the focus position.')
                     self._warn_if_defocus_disagrees(metadata, defocus_m)
                     item.get_metadata_item().focus_object_distance_m.set_value(-defocus_m)
-                else:
+                    applied = True
+                elif estimate.method is DefocusMethod.WINDOW and (
+                    metadata.focus_object_distance_m == 0.0
+                ):
                     logger.warning(
-                        f'Parallax defocus {estimate.defocus_distance_m * 1e3:.4g} '
-                        f'+/- {estimate.standard_error_m * 1e3:.2g} mm is not resolved; '
-                        'leaving the focus position.'
+                        'No resolved defocus; setting the focus position where the probe '
+                        f'fills half its window, {estimate.defocus_distance_m * 1e3:.4g} mm.'
                     )
+                    item.get_metadata_item().focus_object_distance_m.set_value(
+                        -estimate.defocus_distance_m
+                    )
+                    applied = True
+                else:
+                    logger.warning('No resolved defocus; leaving the focus position.')
 
-                finish(estimate, refined, resolved)
+                finish(estimate, applied)
 
             return apply_in_foreground
 
@@ -814,7 +801,7 @@ class ProductAPI:
 
         metadata = item.get_metadata_item().get_metadata()
 
-        if metadata.focus_object_distance_m != 0.0 or not metadata.far_field:
+        if metadata.focus_object_distance_m != 0.0 or metadata.exit_wave_propagation.is_near_field:
             return
 
         self.estimate_defocus(product_index, block=block)

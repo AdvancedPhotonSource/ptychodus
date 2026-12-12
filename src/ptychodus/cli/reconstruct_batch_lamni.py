@@ -84,6 +84,7 @@ from ptychodus.api.geometry import ImageExtent
 from ptychodus.api.io import StandardFileLayout
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.preprocess.diffraction import FilterValuesStep
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.cli._batch_lamni_settings import (
     Batch,
     BatchSettings,
@@ -105,11 +106,12 @@ from ptychodus.cli._batch_lamni_settings import (
     select_label,
     select_records,
 )
-from ptychodus.cli import CancellationToken, install_signal_handlers
+from ptychodus.cli import CancellationToken, add_version_argument, install_signal_handlers
 from ptychodus.cli._reconstruct_common import (
     add_options_argument,
     add_print_options_argument,
     default_reconstruction,
+    get_simulated_intensity_binning_factor,
     invalid_count_threshold,
     ptychi_reconstruction,
     read_reconstruction,
@@ -315,6 +317,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         help='Python logging level, overriding misc.log_level in the settings file.',
     )
+    add_version_argument(parser)
     return parser
 
 
@@ -426,9 +429,13 @@ def reconstruct_batch_lamni(
     selected = plan_batch_lamni(settings)
     registry = PluginRegistry.load_plugins()
     libraries = registry.reconstructor_libraries
+    stated_propagation = settings.metadata_overrides.exit_wave_propagation
     resolved = (
         default_reconstruction(
-            libraries, far_field=settings.metadata_overrides.far_field is not False
+            libraries,
+            exit_wave_propagation=(
+                ExitWavePropagation.FRAUNHOFER if stated_propagation is None else stated_propagation
+            ),
         )
         if options is None
         else ptychi_reconstruction(libraries, options)
@@ -456,7 +463,8 @@ def reconstruct_batch_lamni(
             settings.diffraction.bad_pixels_file_type
         ).read(settings.diffraction.bad_pixels_file)
 
-    # The initial probe file's extent is the crop when crop_extent_px is unset.
+    # The initial probe file's extent, over the binning factor, is the crop when
+    # crop_extent_px is unset.
     warm_start_extent: ImageExtent | None = None
 
     if settings.initial_probe.probe_source == 'file':
@@ -505,6 +513,7 @@ def reconstruct_batch_lamni(
         bad_pixels=bad_pixels,
         value_filter=value_filter,
         warm_start_extent=warm_start_extent,
+        binning_factor=get_simulated_intensity_binning_factor(resolved),
         subject='first scan',
     )
     del first_dataset, bad_pixels

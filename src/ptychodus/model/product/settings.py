@@ -40,7 +40,10 @@ class ProductSettings(Observable, Observer):
         # and unrelated to the scattering geometry below.
         self.tilt_angle_deg = self._group.create_real_parameter('TiltAngleInDegrees', 0.0)
         self.polarization = self._group.create_string_parameter('Polarization', '')
-        self.far_field = self._group.create_boolean_parameter('FarField', True)
+        # An ExitWavePropagation value; an unknown one reads as Fraunhofer.
+        self.exit_wave_propagation = self._group.create_string_parameter(
+            'ExitWavePropagation', 'fraunhofer'
+        )
         # Zero means the I0 the probe positions carry is uncalibrated.
         self.i0_photons_per_count = self._group.create_real_parameter(
             'I0PhotonsPerCount', 0.0, minimum=0.0
@@ -57,9 +60,11 @@ class ProductSettings(Observable, Observer):
             'IncidenceAngleInDegrees', 90.0, minimum=-180.0, maximum=180.0
         )
 
-        # Measure the defocus from the parallax between bright-field images when a new
-        # far-field product states no focus, which sets focus_object_distance_m above, the
-        # one statement of the defocus. On by default, because the defocus is a guess no
+        # Estimate the defocus from the data when a new product that is not near field
+        # states no focus, which sets focus_object_distance_m above, the one statement of the
+        # defocus: the parallax between bright-field images where it resolves, else the
+        # defocus at which the probe fills half its window, floored so the probe spans the
+        # step between probe positions. On by default, because the defocus is a guess no
         # instrument knows in advance; it costs one binned pass over the patterns.
         self.estimate_defocus_from_parallax = self._group.create_boolean_parameter(
             'EstimateDefocusFromParallax', True
@@ -75,9 +80,10 @@ class ProductSettings(Observable, Observer):
         )
         self.parallax_rtol = self._group.create_real_parameter('ParallaxRtol', 0.5, minimum=0.0)
         # Refine a resolved parallax defocus to the one whose average-pattern probe best
-        # explains the patterns; it keeps the parallax value near focus.
+        # explains the patterns; it keeps the parallax value near focus. Off by default:
+        # it costs a minute or more, and the reconstruction refines the probe regardless.
         self.refine_defocus_by_autofocus = self._group.create_boolean_parameter(
-            'RefineDefocusByAutofocus', True
+            'RefineDefocusByAutofocus', False
         )
 
     def _update(self, observable: Observable) -> None:

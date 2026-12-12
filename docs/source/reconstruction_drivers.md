@@ -10,15 +10,16 @@ Ten commands differ only in which instrument they read. The last four differ in 
 
 | Command | Instrument | Diffraction input | Position input |
 | --- | --- | --- | --- |
-| `ptychodus-reconstruct-2ide` | APS 2-ID-E XFM | `fly###_data_NNN.h5` series | EPICS MDA, `mda/2xfm_NNNN.mda` |
+| `ptychodus-reconstruct-2idd` | APS 2-ID-D Microprobe, before APS-U | `scanNNN_master.h5`, `spiralNNN_master.h5` or VelociProbe `flyNNN_master.h5`; or a per-line `scanNNN_NNNNNN.h5` series | EPICS MDA, `mda/2idd_NNNN.mda`, or for a VelociProbe scan its encoder file, `positions/flyNNN_0.txt` |
+| `ptychodus-reconstruct-2ide` | APS 2-ID-E XFM, every era | `fly###_data_NNN.h5` series | EPICS MDA, `mda/2xfm_NNNN.mda` |
 | `ptychodus-reconstruct-12ide` | APS 12-ID-E Ptycho-SAXS | `<sample>_<scan>_master.h5` or any frame file (2026_2 layout onward) | The same master; positions are read from it |
 | `ptychodus-reconstruct-26idc` | CNM/APS 26-ID-C Hard X-ray Nanoprobe | Any `scan_N_img_F.tif`/`.tif.gz` frame, or `scan_N_F.h5` member | EPICS MDA, `26idbSOFT_NNNN.mda` |
 | `ptychodus-reconstruct-34ide` | APS 34-ID-E Microdiffraction | One scan's TIFF series | EPICS MDA, `mda_files/34ide_NNNNNN.mda` |
-| `ptychodus-reconstruct-bnp` | APS 2-ID-D Bionanoprobe | `bnp_flyNNNN_NNNNNN.h5` series | EPICS MDA, `mda/bnp_flyNNNN.mda` |
-| `ptychodus-reconstruct-isn` | APS 19-ID-E In-situ Nanoprobe | `PTYCHO/scan_NNNN_FFFFF.h5` series | `Processed/SOCKETSERVER/Scan_NNNN_position.h5` |
+| `ptychodus-reconstruct-bnp` | APS 2-ID-D Bionanoprobe, 2017 onward | `bnp_flyNNNN_NNNNNN.h5` (or older `scanNNN_NNN.h5`) series | EPICS MDA, `mda/bnp_flyNNNN.mda`, or for a pre-APS-U scan its XRF map, `img.dat/bnp_flyNNNN.mda.h5` |
+| `ptychodus-reconstruct-isn` | APS 19-ID-E In-situ Nanoprobe | `PTYCHO/scan_NNNN_FFFFF.h5` series | `Processed/SOCKETSERVER/Scan_NNNN_position.h5`, or for an older scan its EPICS MDA, `mda/19ide_NNNN.mda` |
 | `ptychodus-reconstruct-lamni` | APS 31-ID-E LamNI | Raw LamNI HDF5 | LamNI `.dat` (Orchestra or softGlueZynq) |
-| `ptychodus-reconstruct-polar` | APS 4-ID-B,G,H POLAR | `scan_NNNNNN_master.hdf` | The same master file |
-| `ptychodus-reconstruct-velociprobe` | APS 33-ID-C VelociProbe | `fly###_master.h5` | Encoder text file, `fly###_0.txt` |
+| `ptychodus-reconstruct-polar` | APS 4-ID-B,G,H POLAR | `scan_NNNNNN_master.hdf` | The same master file, or its `pos_stream` file |
+| `ptychodus-reconstruct-velociprobe` | APS VelociProbe, at 2-ID-D and 33-ID-C | `fly###_master.h5` | Encoder text file, `fly###_0.txt` |
 | `ptychodus-reconstruct-foldslice` | Any, via fold_slice | Preprocessed `..._dp.hdf5` | Matching `..._para.hdf5` |
 | `ptychodus-reconstruct-pear` | Any, via a PEAR parameter file | Named in the parameter file | Named in the parameter file |
 | `ptychodus-reconstruct-batch-lamni` | APS 31-ID-E LamNI, a whole tomogram | Named in the settings file | Named in the settings file |
@@ -43,7 +44,7 @@ Only one member of a multi-file detector series need be named; the reader globs 
 The remaining arguments fall into four groups.
 
 `--crop-extent-px`, `--beam-center-x-px`, `--beam-center-y-px`
-: Cut a square region out of each raw frame about the beam centre. The centre comes from the flags, then from the data file when it records one, and is estimated from the patterns otherwise. Cropping is usually what decides reconstruction time, since it sets the array size. Left out, the crop is the extent of `--probe-file` when one is given, so a warm start from an earlier scan matches it; otherwise it is `auto`, the smallest power-of-two side that holds the mean pattern's signal above its noise floor, capped at the largest that fits. When nothing rises above the noise floor, an omitted crop reads the whole frame with a warning, while an explicit `auto` is an error. Pass a side in pixels to choose one, or `full` to read the whole frame. `crop_extent_px` in a batch settings file takes the same values and behaves the same way, sized from `initial_probe.probe_from_file` when left out.
+: Cut a square region out of each raw frame about the beam centre. The centre comes from the flags, then from the data file when it records one, and is estimated from the patterns otherwise. Cropping is usually what decides reconstruction time, since it sets the array size. Left out, the crop is the extent of `--probe-file` when one is given, divided by the [binning factor](#reconstructing-on-a-finer-grid), so a warm start from an earlier scan matches it; otherwise it is `auto`, the smallest power-of-two side that holds the mean pattern's signal above its noise floor, capped at the largest that fits. When nothing rises above the noise floor, an omitted crop reads the whole frame with a warning, while an explicit `auto` is an error. Pass a side in pixels to choose one, or `full` to read the whole frame. `crop_extent_px` in a batch settings file takes the same values and behaves the same way, sized from `initial_probe.probe_from_file` when left out.
 
 `--detector-distance-m`, `--photon-energy-eV`, `--detector-pixel-size-m`, `--probe-photon-count`, `--tomography-angle-deg`
 : Override metadata the data file records wrongly or not at all. Each is used only when given. The last three are offered only by the commands whose file layout needs them.
@@ -58,18 +59,18 @@ The remaining arguments fall into four groups.
 : Shape the initial guesses. The initial probe is read from `--probe-file` when one is given, generated from the zone-plate preset `--fzp-preset` names (the optic that formed the probe, empty by default), and otherwise generated by back-propagating the mean pattern, which reproduces the measured beam whatever optic formed it.
 
 `--initial-object`
-: What the initial object is generated from. `stxm_dpc` (the default) reads the transmission and phase gradients of the patterns by STXM differential phase contrast; `uniform` takes the mean transmission alone. Near-field data and Bragg or Laue geometry always generate a uniform object, and STXM-DPC falls back to uniform with a warning when the patterns give it nothing to work with. Either is scaled to the mean amplitude transmission the patterns imply, so the exit wave predicts the detector sums recorded.
+: What the initial object is generated from. `stxm_dpc` (the default) reads the transmission and phase gradients of the patterns by STXM differential phase contrast; `uniform` takes the mean transmission alone. Omitted, it is `uniform` wherever the defocus is only the window prior (see [Measuring the Defocus](initial_guesses.md#measuring-the-defocus)): STXM-DPC removes the probe's own phase gradient from every centroid, and that gradient, many times the sample's, is unknown when the defocus was not measured. Near-field data and Bragg or Laue geometry always generate a uniform object, and STXM-DPC falls back to uniform with a warning when the patterns give it nothing to work with. Either is scaled to the mean amplitude transmission the patterns imply, so the exit wave predicts the detector sums recorded.
 
 `--focus-object-distance-m`
-: The signed focus position, negative upstream of the object. Its negation is the defocus every generated initial probe is propagated to, the average-pattern cold start included, and in near field it sets the magnification besides. Unset, it is read from the data file; failing that, far field estimates it from the data (below) and near field stops with an error, since nothing measures it there (0 states a parallel beam).
+: The signed focus position, negative upstream of the object. Its negation is the defocus every generated initial probe is propagated to, the average-pattern cold start included, and under angular-spectrum (near-field) propagation it sets the magnification besides. Unset, it is read from the data file; failing that, Fraunhofer and Fresnel-transform propagation estimate it from the data (below) and the angular spectrum stops with an error, since nothing measures it there (0 states a parallel beam).
 
 `--parallax-bin-size-px`, `--parallax-min-significance`, `--parallax-min-defocus-dof`
-: When far-field data states no focus, the defocus is measured from the parallax between bright-field images, as the GUI's **Estimate Defocus** does (see [Measuring the Defocus](initial_guesses.md#measuring-the-defocus)), at the cost of one binned pass over the patterns. It is applied only when resolved by the significance and depth-of-focus thresholds; otherwise the focus is zero and a warning says so. Stating `--focus-object-distance-m`, 0 included, skips the measurement.
+: When far-field data states no focus, the defocus is estimated as the GUI's **Estimate Defocus** does (see [Measuring the Defocus](initial_guesses.md#measuring-the-defocus)), from the parallax between bright-field images binned as the patterns are assembled. A parallax defocus resolved by the significance and depth-of-focus thresholds is applied; otherwise the defocus is the one at which the probe fills half its window, and a warning says so. Either way the probe is made to span the step between probe positions. Stating `--focus-object-distance-m`, 0 included, skips the estimate, as does `--probe-file`, whose probe uses no focus; the focus is then zero unless the data file records one.
 
 `--defocus-estimate`
-: `autofocus` (the default) refines a resolved parallax defocus by autofocus, which keeps the parallax value near focus (see [Measuring the Defocus](initial_guesses.md#measuring-the-defocus)); `parallax` applies the parallax estimate alone.
+: `parallax` (the default) applies the parallax estimate; `autofocus` refines a resolved one by autofocus, which keeps the parallax value near focus and costs a minute or more (see [Measuring the Defocus](initial_guesses.md#measuring-the-defocus)).
 
-Five more control the run itself: `--options` chooses the reconstruction algorithm and its options, `--num-sync-epochs` overrides how often the run checkpoints and reports progress, `--dry-run` reports the resolved configuration without reconstructing, `--prepare-only` writes a prepared directory and stops (see [Preparing and reconstructing separately](#preparing-and-reconstructing-separately)), and `--log-level` takes a Python logging level as an integer (`10` for DEBUG, `20` for INFO).
+Six more control the run itself: `--options` chooses the reconstruction algorithm and its options, `--num-sync-epochs` overrides how often the run checkpoints and reports progress, `--save-images` writes PNG images at each checkpoint (see [Checkpoint images](#checkpoint-images)), `--dry-run` reports the resolved configuration without reconstructing, `--prepare-only` writes a prepared directory and stops (see [Preparing and reconstructing separately](#preparing-and-reconstructing-separately)), and `--log-level` takes a Python logging level as an integer (`10` for DEBUG, `20` for INFO).
 
 ```{note}
 A profile can add or remove arguments. `ptychodus-reconstruct-foldslice` has no cropping, bad-pixel, background or flat-field options, because it reads patterns that are already prepared. `ptychodus-reconstruct-polar` adds statistical pattern filters. Run any command with `--help` for the list it actually accepts.
@@ -86,6 +87,7 @@ fly054/
   product.000100.h5      # a checkpoint every num_sync_epochs epochs
   reconstruct_options.yaml  # the options the run was given
   reconstruct.log        # every log record the run wrote
+  images/                # with --save-images, PNG images at each checkpoint
 ```
 
 `product.h5` is the reconstructed product: it carries the object, the probe, the refined probe positions, and the metadata the reconstruction used. It opens in the GUI and reads back through the Python API. `ptychodus-enhance-xrf` takes it with a fluorescence dataset from the same scan, as {doc}`fluorescence` describes.
@@ -95,6 +97,26 @@ fly054/
 `diffraction.h5` is written before the reconstruction starts, so an interrupted run still leaves the one file that cannot be rebuilt without the raw files. It can run to several gigabytes; `--no-save-diffraction` skips it.
 
 `ptychodus-reconstruct-batch-lamni` writes one such directory per scan, and adds `batch_settings.yaml` and `affine_fit.yaml` to each. The fit's `scale`, `asymmetry`, `rotation_deg` and `shear_deg` follow pty-chi's convention for the same transform, in `(x, y)`: a positive rotation turns x towards y, a positive asymmetry magnifies y relative to x, and a positive shear moves x in proportion to y. `linear_transform` holds the matrix itself.
+
+### Checkpoint images
+
+With `--save-images`, each checkpoint is followed by PNG images of it in `images/`, numbered by progress like the products: `images/object_phase.000100.png` shows `product.000100.h5`. They are for a quick look at a run in progress; the checkpoint product holds the values. `ptychodus-reconstruct-pear` and `ptychodus-reconstruct-batch-lamni` write them by default (`--no-save-images`, or `misc.save_images: false` in batch settings, turns them off); every other driver writes them only when asked.
+
+| Image | Shows | Colormap | Color range |
+|---|---|---|---|
+| `object_phase` | unwrapped phase of the object, in radians | `gray` | 1st to 99th percentile, clipped |
+| `object_amplitude` | amplitude of the object | `gray` | 1st to 99th percentile, clipped |
+| `object_layerNN_phase` | unwrapped phase of layer NN of a multislice object, in radians | `gray` | 1st to 99th percentile of all layers, clipped |
+| `object_layerNN_amplitude` | amplitude of layer NN of a multislice object | `gray` | 1st to 99th percentile of all layers, clipped |
+| `probe_phase` | wrapped phase of the probe, in radians | `cyclic_grey_15_85_c0_s25` | −π to π |
+| `probe_amplitude` | amplitude of the probe | `gray` | 0 to the maximum |
+| `loss` | loss against epoch, on a log scale | | |
+| `probe_positions` | initial and refined probe positions | | |
+| `probe_positions_affine` | scale, asymmetry, rotation and shear of the position refinement, across checkpoints | | |
+
+The object images show the object's phase offset and linear phase ramp removed, estimated over the region the scan illuminated, and are cropped to the bounding box of the probe positions. A multislice object is shown as the product of its layers, and each layer is shown on its own as well, numbered from 00 at the entrance, with its own phase offset and ramp removed and one color range shared by all layers, so equal gray levels mean equal values from layer to layer. The probe images show the probe that stands for the whole scan, its incoherent modes side by side on one scale; its phase is left wrapped, since outside the probe it is noise, and the cyclic colormap shows phase 0 brightest and ±π darkest, so a wrap is a dark band with no edge. Object and probe images have one PNG pixel per array pixel and no colorbar, so each records its mapping as PNG text — `Colormap`, `ColorRange`, `PixelSize`, `Progress` and `NonFinitePixels` — which ImageJ, exiftool and PIL display.
+
+A NaN or infinite value, as a diverging reconstruction produces, becomes a fully transparent pixel and is left out of every color range, and the log warns once per checkpoint with the count. The two probe position plots appear only once some position has moved by more than a hundredth of an object pixel, which tells position correction from round-off.
 
 A driver run with `--prepare-only` writes a smaller directory, which holds the initial guesses rather than what a reconstruction produced:
 
@@ -108,7 +130,7 @@ fly054-prepared/
 
 ## Choosing the algorithm
 
-With no `--options`, a driver runs stock LSQML, or BH for a near-field product. To run anything else, or to change any reconstruction option, pass an options document.
+With no `--options`, a driver runs stock LSQML, or BH for an angular-spectrum (near-field) product. To run anything else, or to change any reconstruction option, pass an options document.
 
 Obtain one by asking a driver to print the defaults:
 
@@ -139,6 +161,12 @@ A hand-written file must also spell scientific notation `1.0e-3` rather than `1e
 
 `-` reads the document from standard input.
 
+### Reconstructing on a finer grid
+
+pty-chi can reconstruct on a wave grid finer than the detector: with `task.reconstructor_options.forward_model_options.simulated_intensity_binning_factor` set to `U` above one, it sums each `U` × `U` block of simulated intensity into one detector pixel before comparing it with the patterns. The drivers, `reconstruct_batch_lamni` included, then build the probe and the object on that grid, the probe `U` times the crop along each axis while the patterns keep their size. Under Fraunhofer and Fresnel-transform propagation the pixel size stays the same and the probe window grows `U` times, which holds a probe too large for the detector's window; under the angular spectrum the window stays the same and the pixel size shrinks `U` times. A `--probe-file` warm start must be `U` times the crop, and sets the crop to its own extent divided by `U` when `--crop-extent-px` is left out. A prepared directory carries the factor in its `reconstruct_options.yaml`, and reconstructing it with a document that names another factor is refused, since its probe was built for the first one.
+
+A detector pixel is centred on the beam axis, while pty-chi starts each block there, `(U − 1) / 2` wave-grid pixels off it. Under Fraunhofer and Fresnel-transform propagation the reconstruction compensates exactly, with a phase ramp on the probe going in and its inverse coming out. Under the angular spectrum it offsets the probe positions instead, so the object stays where the positions put it, and the reconstructed probe comes back translated `(U − 1) / 2` wave-grid pixels off its beam axis.
+
 ## Reconstructing a whole tomogram
 
 `ptychodus-reconstruct-batch-lamni` reconstructs a range of LamNI projections in one command. It takes all of its settings from a YAML file, so a run is reproducible from something that can be archived, and it copies that file into each scan's output directory.
@@ -160,6 +188,8 @@ diffraction:
 initial_object:
   object_padding_px: 512
 ```
+
+`initial_object.num_layers` and `initial_object.total_thickness_m` make the reconstruction multislice: the object becomes `num_layers` layers evenly spaced over the thickness, from the first layer to the last, which needs `num_layers` above one and a positive thickness. A generated initial object spreads the measured transmission across the layers, so the whole stack still transmits what the patterns imply. A warm start from `initial_object.object_from_file` keeps the depths its file records, or spreads its layers over the thickness when it records none, and is then resliced onto the requested layers with its layer product, and so its total transmission, preserved; its phase is unwrapped first, so a wrapped phase is divided cleanly. Multislice regularization and the layer that position correction uses are pty-chi options, set in the options document.
 
 `initial_probe.probe_source` chooses the initial probe: `average_pattern` (the default) generates it from each scan's mean pattern, `simulated` from the `initial_probe.simulated_probe.fzp_preset` zone plate, and `file` reads `initial_probe.probe_from_file`.
 
@@ -252,7 +282,7 @@ $ ptychodus-reconstruct -i ./fly054-prepared -o ./fly054
 
 The split lets the preparation run where the raw data are, on a beamline workstation, and the reconstruction run where the GPUs are. It also lets one scan be reconstructed several times with different options without assembling the raw data again, which for a large scan is most of the wall-clock time. Every argument that shapes the data or the initial guesses — cropping, filtering, geometry, `--seed`, the probe options, `--options` and `--num-sync-epochs` — takes effect at preparation, and the options are carried into the prepared directory.
 
-`ptychodus-reconstruct` reads no raw beamline files and knows nothing about any instrument. It takes its options from the prepared directory's `reconstruct_options.yaml` unless `--options` names another document, and falls back to stock pty-chi LSQML, or BH for a near-field product, when there is neither. The document names the library, so the same prepared directory reconstructs with any installed library — `--print-options cdtools` writes cdtools' defaults, for one — and a trainable reconstructor loads the `model` file the directory holds. The input directory is never modified, and the output must be a different directory, since the final `product.h5` would otherwise overwrite the initial one. `--dry-run` loads and pairs the inputs and reports what would run.
+`ptychodus-reconstruct` reads no raw beamline files and knows nothing about any instrument. It takes its options from the prepared directory's `reconstruct_options.yaml` unless `--options` names another document, and falls back to stock pty-chi LSQML, or BH for an angular-spectrum (near-field) product, when there is neither. The document names the library, so the same prepared directory reconstructs with any installed library — `--print-options cdtools` writes cdtools' defaults, for one — and a trainable reconstructor loads the `model` file the directory holds. The input directory is never modified, and the output must be a different directory, since the final `product.h5` would otherwise overwrite the initial one. `--dry-run` loads and pairs the inputs and reports what would run, and `--save-images` writes the [checkpoint images](#checkpoint-images) into the output directory; a run into the storage root with `--product` does not take it.
 
 `ptychodus-reconstruct-subprocess` reconstructs the same input for a launching process. It reports progress as newline-delimited JSON — one object per line: `started`, naming the `library` and `algorithm`; `epoch`, for each product it yields with its `num_epochs` goal; `checkpoint`; `finished` — which makes it usable as a child process of a launcher that wants to follow a reconstruction. Use `--event-file` to send that stream to a file and leave standard output alone.
 
@@ -264,7 +294,7 @@ The split lets the preparation run where the raw data are, on a beamline worksta
 $ ptychodus-reconstruct-pear --params ./scan0054_params.json --dry-run
 ```
 
-The output directory is derived from the parameter file, following the same convention PEAR uses, so results land where that workflow expects them.
+The output directory is derived from the parameter file, following the same convention PEAR uses, so results land where that workflow expects them. In place of PEAR's per-iteration TIFF stacks and plots it writes the [checkpoint images](#checkpoint-images), unless `--no-save-images` is given.
 
 ## Training a reconstructor
 

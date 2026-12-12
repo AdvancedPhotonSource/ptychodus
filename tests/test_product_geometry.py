@@ -7,13 +7,14 @@ small error but an inversion.
 """
 
 from unittest.mock import MagicMock
+import logging
 import math
 
 import pytest
 
 from ptychodus.api.constants import energy_eV_to_wavelength_m
 from ptychodus.api.geometry import GeometryNotDefinedError, ImageExtent, PixelGeometry
-from ptychodus.api.propagate import compute_magnification
+from ptychodus.api.propagate import ExitWavePropagation, compute_magnification
 from ptychodus.model.settings import SettingsRegistry
 from ptychodus.model.product.geometry import ProductGeometryProvider
 from ptychodus.model.product.metadata import MetadataRepositoryItem, UniqueNameFactory
@@ -25,6 +26,7 @@ _DETECTOR_PITCH_M = 75e-6
 _PHOTON_ENERGY_EV = 10000.0
 _DETECTOR_DISTANCE_M = 1.0
 _WAVELENGTH_M = energy_eV_to_wavelength_m(_PHOTON_ENERGY_EV)
+_NEAR_FIELD = ExitWavePropagation.ANGULAR_SPECTRUM
 
 
 class _NameFactory(UniqueNameFactory):
@@ -36,7 +38,7 @@ def _make_geometry(
     *,
     detector_distance_m: float = _DETECTOR_DISTANCE_M,
     focus_object_distance_m: float = 0.0,
-    far_field: bool = True,
+    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
     bind_detector: bool = True,
 ) -> ProductGeometryProvider:
     metadata_item = MetadataRepositoryItem(
@@ -45,7 +47,7 @@ def _make_geometry(
         detector_distance_m=detector_distance_m,
         focus_object_distance_m=focus_object_distance_m,
         photon_energy_eV=_PHOTON_ENERGY_EV,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
     )
     geometry = ProductGeometryProvider(metadata_item, MagicMock())
 
@@ -163,7 +165,9 @@ class TestConeBeamGeometry:
         assert derived.object_plane_propagation_distance_m == pytest.approx(expected_m)
 
     def test_object_plane_pixel_is_the_demagnified_detector_pixel(self) -> None:
-        geometry = _make_geometry(focus_object_distance_m=self._CONVERGING_FOCUS_M, far_field=False)
+        geometry = _make_geometry(
+            focus_object_distance_m=self._CONVERGING_FOCUS_M, exit_wave_propagation=_NEAR_FIELD
+        )
         expected_m = _DETECTOR_PITCH_M / self._CONVERGING_MAGNIFICATION
 
         pixel_geometry = geometry.get_object_plane_pixel_geometry()
@@ -204,14 +208,18 @@ class TestConeBeamGeometry:
         assert geometry.exit_wave_propagation_distance_m == _DETECTOR_DISTANCE_M
 
     def test_near_field_exit_waves_propagate_over_the_equivalent_distance(self) -> None:
-        geometry = _make_geometry(focus_object_distance_m=self._CONVERGING_FOCUS_M, far_field=False)
+        geometry = _make_geometry(
+            focus_object_distance_m=self._CONVERGING_FOCUS_M, exit_wave_propagation=_NEAR_FIELD
+        )
 
         assert geometry.exit_wave_propagation_distance_m == pytest.approx(
             _DETECTOR_DISTANCE_M / self._CONVERGING_MAGNIFICATION
         )
 
     def test_fresnel_number_uses_the_equivalent_parallel_beam_distance(self) -> None:
-        geometry = _make_geometry(focus_object_distance_m=self._CONVERGING_FOCUS_M, far_field=False)
+        geometry = _make_geometry(
+            focus_object_distance_m=self._CONVERGING_FOCUS_M, exit_wave_propagation=_NEAR_FIELD
+        )
         magnification = self._CONVERGING_MAGNIFICATION
         width_m = _NUM_PX * _DETECTOR_PITCH_M / magnification
         expected = width_m**2 / (_WAVELENGTH_M * _DETECTOR_DISTANCE_M / magnification)
@@ -220,7 +228,9 @@ class TestConeBeamGeometry:
 
     def test_fresnel_number_reports_near_field_for_a_magnifying_geometry(self) -> None:
         """The indicator must actually flip regime, not merely change value."""
-        geometry = _make_geometry(focus_object_distance_m=self._CONVERGING_FOCUS_M, far_field=False)
+        geometry = _make_geometry(
+            focus_object_distance_m=self._CONVERGING_FOCUS_M, exit_wave_propagation=_NEAR_FIELD
+        )
 
         assert _make_geometry().get_derived_values().fresnel_number < 1.0
         assert geometry.get_derived_values().fresnel_number > 1.0
@@ -233,7 +243,9 @@ class TestConeBeamGeometry:
         the zero pitch the provider reads as undetermined, the second a path limit that
         really is zero.
         """
-        geometry = _make_geometry(focus_object_distance_m=_DETECTOR_DISTANCE_M, far_field=False)
+        geometry = _make_geometry(
+            focus_object_distance_m=_DETECTOR_DISTANCE_M, exit_wave_propagation=_NEAR_FIELD
+        )
 
         assert geometry.get_derived_values().object_plane_propagation_distance_m == math.inf
         assert geometry.get_derived_values().object_plane_pixel_geometry == PixelGeometry(0.0, 0.0)
@@ -254,32 +266,38 @@ class TestNearFieldSampling:
     _MAGNIFICATION = 199.0
 
     def test_parallel_beam_object_pixel_is_the_detector_pixel(self) -> None:
-        pixel_geometry = _make_geometry(far_field=False).get_object_plane_pixel_geometry()
+        pixel_geometry = _make_geometry(
+            exit_wave_propagation=_NEAR_FIELD
+        ).get_object_plane_pixel_geometry()
 
         assert pixel_geometry.width_m == pytest.approx(_DETECTOR_PITCH_M)
         assert pixel_geometry.height_m == pytest.approx(_DETECTOR_PITCH_M)
 
     def test_parallel_beam_does_not_return_the_far_field_value(self) -> None:
         """The two differ by orders of magnitude here, so the branch is unambiguous."""
-        near = _make_geometry(far_field=False).get_object_plane_pixel_geometry()
-        far = _make_geometry(far_field=True).get_object_plane_pixel_geometry()
+        near = _make_geometry(exit_wave_propagation=_NEAR_FIELD).get_object_plane_pixel_geometry()
+        far = _make_geometry(
+            exit_wave_propagation=ExitWavePropagation.FRAUNHOFER
+        ).get_object_plane_pixel_geometry()
 
         assert near.width_m != pytest.approx(far.width_m)
 
     def test_cone_beam_object_pixel_is_demagnified(self) -> None:
-        geometry = _make_geometry(focus_object_distance_m=self._FOCUS_M, far_field=False)
+        geometry = _make_geometry(
+            focus_object_distance_m=self._FOCUS_M, exit_wave_propagation=_NEAR_FIELD
+        )
 
         pixel_geometry = geometry.get_object_plane_pixel_geometry()
 
         assert pixel_geometry.width_m == pytest.approx(_DETECTOR_PITCH_M / self._MAGNIFICATION)
 
     def test_probe_geometry_carries_the_near_field_pitch(self) -> None:
-        geometry = _make_geometry(far_field=False)
+        geometry = _make_geometry(exit_wave_propagation=_NEAR_FIELD)
 
         assert geometry.get_probe_geometry().pixel_width_m == pytest.approx(_DETECTOR_PITCH_M)
 
     def test_object_geometry_carries_the_near_field_pitch(self) -> None:
-        geometry = _make_geometry(far_field=False)
+        geometry = _make_geometry(exit_wave_propagation=_NEAR_FIELD)
         positions_item = geometry._probe_positions_item
         positions_item.get_probe_positions.return_value = []  # type: ignore[attr-defined]
 
@@ -288,8 +306,11 @@ class TestNearFieldSampling:
     def test_parallel_beam_fresnel_number_reports_near_field(self) -> None:
         """Declaring near field on this geometry is self-consistent: 256 x 75 um at
         1 m is deeply near field, where the far-field declaration reads 0.022."""
-        assert _make_geometry(far_field=True).get_derived_values().fresnel_number < 1.0
-        assert _make_geometry(far_field=False).get_derived_values().fresnel_number > 1.0
+        far = _make_geometry(exit_wave_propagation=ExitWavePropagation.FRAUNHOFER)
+        near = _make_geometry(exit_wave_propagation=_NEAR_FIELD)
+
+        assert far.get_derived_values().fresnel_number < 1.0
+        assert near.get_derived_values().fresnel_number > 1.0
 
     def test_flipping_the_regime_notifies_observers(self) -> None:
         """The probe and object rebuild off this notification, so the sampling change
@@ -298,9 +319,57 @@ class TestNearFieldSampling:
         observer = MagicMock()
         geometry.add_observer(observer)
 
-        geometry._metadata_item.far_field.set_value(False)
+        geometry._metadata_item.set_exit_wave_propagation(_NEAR_FIELD)
 
         observer._update.assert_called_once_with(geometry)
+
+
+class TestFresnelTransformSampling:
+    """The Fresnel transform keeps Fraunhofer's lab frame, grid and distance."""
+
+    _FOCUS_M = 5e-3
+
+    def test_object_pixel_is_the_fraunhofer_pixel(self) -> None:
+        fresnel = _make_geometry(
+            focus_object_distance_m=self._FOCUS_M,
+            exit_wave_propagation=ExitWavePropagation.FRESNEL_TRANSFORM,
+        )
+        fraunhofer = _make_geometry(focus_object_distance_m=self._FOCUS_M)
+
+        assert (
+            fresnel.get_object_plane_pixel_geometry()
+            == fraunhofer.get_object_plane_pixel_geometry()
+        )
+
+    def test_exit_waves_propagate_over_the_detector_distance(self) -> None:
+        geometry = _make_geometry(
+            focus_object_distance_m=self._FOCUS_M,
+            exit_wave_propagation=ExitWavePropagation.FRESNEL_TRANSFORM,
+        )
+
+        assert geometry.exit_wave_propagation_distance_m == _DETECTOR_DISTANCE_M
+
+
+class TestExitWavePropagationSetting:
+    def test_an_unknown_value_reads_as_fraunhofer_with_a_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        geometry = _make_geometry(exit_wave_propagation=_NEAR_FIELD)
+        geometry._metadata_item.exit_wave_propagation.set_value('far')
+
+        with caplog.at_level(logging.WARNING):
+            propagation = geometry.exit_wave_propagation
+
+        assert propagation is ExitWavePropagation.FRAUNHOFER
+        assert "'far'" in caplog.text
+
+    def test_the_value_round_trips_through_product_metadata(self) -> None:
+        for propagation in ExitWavePropagation:
+            geometry = _make_geometry(exit_wave_propagation=propagation)
+
+            metadata = geometry._metadata_item.get_metadata()
+
+            assert metadata.exit_wave_propagation is propagation
 
 
 class TestReportedMagnification:
@@ -310,14 +379,14 @@ class TestReportedMagnification:
     """
 
     def test_no_focusing_optic_gives_exactly_one(self) -> None:
-        values = _make_geometry(far_field=False).get_derived_values()
+        values = _make_geometry(exit_wave_propagation=_NEAR_FIELD).get_derived_values()
 
         assert values.magnification == 1.0
 
     def test_it_matches_compute_magnification(self) -> None:
         focus_m = -5e-3
         values = _make_geometry(
-            far_field=False, focus_object_distance_m=focus_m
+            exit_wave_propagation=_NEAR_FIELD, focus_object_distance_m=focus_m
         ).get_derived_values()
 
         assert values.magnification == pytest.approx(
@@ -326,7 +395,9 @@ class TestReportedMagnification:
 
     def test_it_pairs_with_the_propagation_distance(self) -> None:
         """z = z_d / M is the identity the equivalent parallel-beam geometry rests on."""
-        values = _make_geometry(far_field=False, focus_object_distance_m=-5e-3).get_derived_values()
+        values = _make_geometry(
+            exit_wave_propagation=_NEAR_FIELD, focus_object_distance_m=-5e-3
+        ).get_derived_values()
 
         assert values.object_plane_propagation_distance_m == pytest.approx(
             _DETECTOR_DISTANCE_M / values.magnification
@@ -335,19 +406,21 @@ class TestReportedMagnification:
     def test_an_upstream_focus_magnifies_more_than_a_downstream_one(self) -> None:
         """The sign is the geometry, not a magnitude to take the absolute value of."""
         upstream = _make_geometry(
-            far_field=False, focus_object_distance_m=-5e-3
+            exit_wave_propagation=_NEAR_FIELD, focus_object_distance_m=-5e-3
         ).get_derived_values()
         downstream = _make_geometry(
-            far_field=False, focus_object_distance_m=+5e-3
+            exit_wave_propagation=_NEAR_FIELD, focus_object_distance_m=+5e-3
         ).get_derived_values()
 
         assert upstream.magnification > downstream.magnification
 
     def test_it_is_reported_in_far_field_too(self) -> None:
-        """far_field and magnification are independent: an optic says where the waist
-        sits, not which regime the detector samples.
+        """The propagation and magnification are independent: an optic says where the
+        waist sits, not which propagation the detector samples.
         """
-        values = _make_geometry(far_field=True, focus_object_distance_m=-5e-3).get_derived_values()
+        values = _make_geometry(
+            exit_wave_propagation=ExitWavePropagation.FRAUNHOFER, focus_object_distance_m=-5e-3
+        ).get_derived_values()
 
         assert values.magnification == pytest.approx(
             compute_magnification(_DETECTOR_DISTANCE_M, -5e-3)

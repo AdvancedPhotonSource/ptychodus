@@ -30,24 +30,40 @@ import argparse
 import logging
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast, Final, Literal
+from typing import TYPE_CHECKING, Any, cast, Final, Literal, TypeVar
 
 import numpy
 from pydantic import BaseModel
 
 from ptychodus.api.accumulate import (
     AssemblyMomentAccumulator,
+    DiffractionMoments,
     IncidentBeamEstimate,
     estimate_incident_beam,
 )
+from ptychodus.api.affine import AffineTransformComponents, estimate_refinement_affine
+from ptychodus.api.analyze import compute_probe_positions_comparison_report
 from ptychodus.api.assemble import (
     AssembledDiffractionData,
     DetectorCorrections,
     DiffractionSummary,
     suggest_crop_region,
     summarize_dataset,
+)
+from ptychodus.api.checkpoint_images import (
+    CheckpointImageRecord,
+    crop_object_for_display,
+    crop_object_layers_for_display,
+    save_affine_history_plot,
+    save_loss_plot,
+    save_object_images,
+    save_object_layer_images,
+    save_probe_images,
+    save_probe_positions_plot,
+    standardize_layers_for_display,
+    standardize_product_for_display,
 )
 from ptychodus.api.diffraction import (
     BadPixels,
@@ -57,7 +73,7 @@ from ptychodus.api.diffraction import (
     DiffractionPattern,
     DiffractionPatternDType,
 )
-from ptychodus.api.geometry import ImageExtent
+from ptychodus.api.geometry import ImageExtent, PixelGeometry
 from ptychodus.api.io import StandardFileLayout, save_diffraction_data, save_product
 from ptychodus.api.object import ObjectGeometry
 from ptychodus.api.options import (
@@ -67,7 +83,9 @@ from ptychodus.api.options import (
     parse_options_document,
 )
 from ptychodus.api.defocus import (
-    estimate_defocus_by_autofocus,
+    DefocusEstimate,
+    DefocusMethod,
+    estimate_defocus,
     estimate_defocus_from_assembled_data,
 )
 from ptychodus.api.plugins import PluginCatalog
@@ -76,6 +94,7 @@ from ptychodus.api.probe import Probe, ProbeGeometry
 from ptychodus.api.simulate.probe import generate_average_pattern_probe, rescale_probe_intensity
 from ptychodus.api.probe_positions import ProbePositionSequence
 from ptychodus.api.product import Product
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.reconstruct import (
     PositionIndexFilter,
     ReconstructInput,
@@ -93,6 +112,7 @@ if TYPE_CHECKING:
     from ptychodus.plugins.ptychi.options import PtyChiOptions
 
 __all__ = [
+    'CheckpointImageWriter',
     'ResolvedReconstruction',
     'add_options_argument',
     'add_print_options_argument',
@@ -101,6 +121,7 @@ __all__ = [
     'estimate_dataset_beam_center',
     'estimate_incident_beam_from_assembled_data',
     'find_options_document',
+    'get_simulated_intensity_binning_factor',
     'invalid_count_threshold',
     'is_main_process',
     'load_trained_model',
@@ -119,6 +140,8 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+_SettingT = TypeVar('_SettingT')
 
 
 def _group_rank() -> int:
@@ -245,17 +268,17 @@ def resolve_quantity(
 def resolve_flag(
     logger: logging.Logger,
     quantity: str,
-    override: bool | None,
-    from_file: bool | None,
-    fallback: bool,
+    override: _SettingT | None,
+    from_file: _SettingT | None,
+    fallback: _SettingT,
     flag: str,
     *,
     level: int = logging.INFO,
-) -> bool:
-    """Pick a boolean from the command line, the file, or a fallback, and say which.
+) -> _SettingT:
+    """Pick a setting from the command-line *flag*, the file, or a fallback, and say which.
 
-    The boolean sibling of :func:`resolve_quantity`, with the same precedence and the
-    same reason for reporting it: a run that guessed the propagation regime must stay
+    The non-numeric sibling of :func:`resolve_quantity`, with the same precedence and the
+    same reason for reporting it: a run that guessed the exit-wave propagation must stay
     distinguishable from one that read it off the instrument. Unlike a geometry
     quantity there is always a fallback, so this never raises.
     """
@@ -336,99 +359,106 @@ def estimate_focus_object_distance_m(
     bin_size_px: int = 4,
     minimum_significance: float = 3.0,
     minimum_defocus_dof: float = 1.0,
-    autofocus: bool = True,
-) -> float:
-    """The focus position the far-field data measure, or zero when they resolve none.
+    autofocus: bool = False,
+    moments: DiffractionMoments | None = None,
+    window_geometry: ProbeGeometry | None = None,
+) -> tuple[float, DefocusMethod]:
+    """The focus position the far-field data imply, by :func:`ptychodus.api.defocus.estimate_defocus`,
+    and what decided it.
 
-    The parallax gives the defocus in one binned pass over the patterns (see
-    :func:`ptychodus.api.defocus.estimate_defocus_from_assembled_data`). It is applied
-    only when it reaches *minimum_significance* standard errors and *minimum_defocus_dof*
-    depths of focus; otherwise the focus is zero -- indistinguishable from the focus at
-    those thresholds -- and a warning names *source*, where a value can be stated instead.
-    With *autofocus*, a resolved defocus is then refined by
-    :func:`ptychodus.api.defocus.estimate_defocus_by_autofocus`, which keeps it
-    near focus and is skipped, with a warning, if it fails.
+    *probe_geometry* is the grid the patterns sample, and *window_geometry* the grid the
+    probe is built on, where that differs. Given *moments* binned as the patterns were
+    assembled and corrected for beam decay by I0, the estimate makes no pass over the
+    patterns; otherwise one pass bins them *bin_size_px* detector pixels a side
+    (:func:`ptychodus.api.defocus.estimate_defocus_from_assembled_data`). A parallax defocus
+    is applied when it reaches *minimum_significance* standard errors and
+    *minimum_defocus_dof* depths of focus, refined by autofocus with *autofocus*, and
+    floored where its probe would leave gaps between the positions. Otherwise the probe
+    fills half its window. A warning names *source*, where a value can be stated instead,
+    whenever the focus is not a measurement.
     """
     remedy = f'Set {source} to state the focus.'
+    estimate: DefocusEstimate | None
 
-    try:
+    if moments is not None and moments.binning is not None:
+        estimate = estimate_defocus(
+            moments,
+            positions,
+            object_geometry,
+            probe_geometry,
+            photon_wavelength_m=photon_wavelength_m,
+            detector_distance_m=detector_distance_m,
+            assembled_data=assembled_data if autofocus else None,
+            window_geometry=window_geometry,
+            minimum_significance=minimum_significance,
+            minimum_defocus_dof=minimum_defocus_dof,
+        )
+    else:
         estimate = estimate_defocus_from_assembled_data(
             assembled_data,
             positions,
             object_geometry,
             probe_geometry,
             photon_wavelength_m=photon_wavelength_m,
+            detector_distance_m=detector_distance_m,
             i0_photons_per_count=i0_photons_per_count,
             bin_size_px=bin_size_px,
+            autofocus=autofocus,
+            window_geometry=window_geometry,
+            minimum_significance=minimum_significance,
+            minimum_defocus_dof=minimum_defocus_dof,
         )
-    except ValueError as exc:
-        logger.warning('No parallax defocus estimate (%s); the focus is zero. %s', exc, remedy)
-        return 0.0
 
     if estimate is None:
-        logger.warning('The parallax gives no defocus estimate; the focus is zero. %s', remedy)
-        return 0.0
+        logger.warning('No patterns to estimate the defocus from; the focus is zero. %s', remedy)
+        return 0.0, DefocusMethod.NONE
 
-    logger.info(
-        'Parallax defocus (m): %g +/- %g, Fresnel number %.3g',
-        estimate.defocus_distance_m,
-        estimate.standard_error_m,
-        estimate.fresnel_number,
-    )
+    refined = estimate.autofocus
 
-    if estimate.is_resolved(
-        minimum_significance=minimum_significance, minimum_defocus_dof=minimum_defocus_dof
-    ):
-        defocus_m = estimate.defocus_distance_m
-        method = 'parallax'
+    if refined is not None and refined.kept_initial:
+        logger.info('Autofocus keeps the parallax defocus, which lies near focus.')
 
-        if autofocus:
-            try:
-                refined = estimate_defocus_by_autofocus(
-                    assembled_data,
-                    positions,
-                    object_geometry,
-                    probe_geometry,
-                    photon_wavelength_m=photon_wavelength_m,
-                    detector_distance_m=detector_distance_m,
-                    initial_defocus_m=defocus_m,
-                    depth_of_focus_m=estimate.depth_of_focus_m,
-                )
-            except ValueError as exc:
-                logger.warning('Autofocus failed (%s); keeping the parallax defocus.', exc)
-            else:
-                if refined.kept_initial:
-                    logger.info('Autofocus keeps the parallax defocus, which lies near focus.')
-                else:
-                    defocus_m = refined.defocus_distance_m
-                    method = 'autofocus'
-                    logger.info(
-                        'Autofocus defocus (m): %g, over %d patterns',
-                        defocus_m,
-                        refined.num_patterns,
-                    )
-
-                if refined.on_edge:
-                    logger.warning(
-                        'The autofocus minimum lies on its outermost candidate; the defocus '
-                        'may lie further from the parallax estimate. %s',
-                        remedy,
-                    )
-
-        focus_object_distance_m = -defocus_m
-        logger.info(
-            'Focus-object distance (m): %g (from the %s estimate)', focus_object_distance_m, method
+    if refined is not None and refined.on_edge:
+        logger.warning(
+            'The autofocus minimum lies on its outermost candidate; the defocus may lie '
+            'further from the parallax estimate. %s',
+            remedy,
         )
-        return focus_object_distance_m
 
-    logger.warning(
-        'The parallax defocus is not resolved at %g standard errors and %g depths of focus; '
-        'the focus is zero. %s',
-        minimum_significance,
-        minimum_defocus_dof,
-        remedy,
+    sampling = estimate.sampling
+
+    if estimate.is_floored and sampling is not None:
+        logger.warning(
+            'The %s defocus leaves gaps between the probe positions; raised to %g m, where '
+            'the probe spans the %g m coverage step. %s',
+            estimate.method,
+            abs(estimate.defocus_distance_m),
+            sampling.coverage_step_m,
+            remedy,
+        )
+    elif estimate.method is DefocusMethod.WINDOW and sampling is not None:
+        logger.warning(
+            'The parallax defocus is not resolved at %g standard errors and %g depths of '
+            'focus; the defocus is %g m, where the probe fills half its %g m window. %s',
+            minimum_significance,
+            minimum_defocus_dof,
+            estimate.defocus_distance_m,
+            sampling.window_m,
+            remedy,
+        )
+    elif estimate.method is DefocusMethod.NONE:
+        logger.warning(
+            'Neither the parallax nor the mean pattern gives a defocus; the focus is zero. %s',
+            remedy,
+        )
+
+    focus_object_distance_m = -estimate.defocus_distance_m
+    logger.info(
+        'Focus-object distance (m): %g (from the %s estimate)',
+        focus_object_distance_m,
+        estimate.method,
     )
-    return 0.0
+    return focus_object_distance_m, estimate.method
 
 
 def _estimate_crop_region(
@@ -505,15 +535,17 @@ def resolve_crop_region(
     value_filter: FilterValuesStep | None,
     corrections: DetectorCorrections | None = None,
     warm_start_extent: ImageExtent | None = None,
+    binning_factor: int = 1,
     subject: str = 'dataset',
 ) -> CropRegion | None:
     """The detector region to read, or None to read the whole frame.
 
     `crop_extent_px` is a square side in pixels, ``auto`` to estimate one, ``full`` to read
     the whole frame, or None when none was asked for. None takes `warm_start_extent`, the
-    extent of an initial probe read from a file, which the patterns must match; without one
-    it is ``auto``. Every extent but ``full`` is centered on the beam center, taken from the
-    arguments, then the file, then an estimate from the data.
+    extent of an initial probe read from a file, divided by `binning_factor`: the probe
+    grid is that many times the patterns. Without one it is ``auto``. Every extent but
+    ``full`` is centered on the beam center, taken from the arguments, then the file, then
+    an estimate from the data.
 
     An ``auto`` extent is the smallest power-of-two square about the beam center that holds
     the signal above the noise floor of the mean pattern, capped at the largest that fits.
@@ -525,7 +557,24 @@ def resolve_crop_region(
     `subject` names what the beam center is estimated over, for the two log lines that say
     so: a caller that settles one region for a whole run of scans is not summarizing the
     same thing as a caller handling a single dataset.
+
+    Raises:
+        ValueError: if a crop runs off the detector, an explicit ``auto`` finds no extent,
+            or the crop would come from a `warm_start_extent` that `binning_factor` does
+            not divide.
     """
+    if crop_extent_px is None and warm_start_extent is not None:
+        if (
+            warm_start_extent.width_px % binning_factor
+            or warm_start_extent.height_px % binning_factor
+        ):
+            raise ValueError(
+                f'The {warm_start_extent.width_px}x{warm_start_extent.height_px} px initial '
+                f'probe is not a whole multiple of the simulated_intensity_binning_factor '
+                f'{binning_factor}, so it sets no crop. Give a probe that is, or '
+                '--crop-extent-px.'
+            )
+
     if crop_extent_px == 'full':
         logger.info('Reading the whole detector frame')
         return None
@@ -552,7 +601,10 @@ def resolve_crop_region(
     logger.info('Beam center: (%d, %d) from %s', beam_center.x_px, beam_center.y_px, center_source)
 
     if crop_extent_px is None and warm_start_extent is not None:
-        extent = warm_start_extent
+        extent = ImageExtent(
+            width_px=warm_start_extent.width_px // binning_factor,
+            height_px=warm_start_extent.height_px // binning_factor,
+        )
         logger.info(
             'Crop extent: %dx%d px from the initial probe file',
             extent.width_px,
@@ -808,22 +860,29 @@ def parse_reconstruction(
 
 
 def default_reconstruction(
-    libraries: PluginCatalog[ReconstructorLibrary], *, far_field: bool
+    libraries: PluginCatalog[ReconstructorLibrary], *, exit_wave_propagation: ExitWavePropagation
 ) -> ResolvedReconstruction:
-    """The run made when no options are given: stock pty-chi, its algorithm by regime.
+    """The run made when no options are given: stock pty-chi, its algorithm by propagation.
+
+    Angular-spectrum (near-field) propagation falls back to BH; Fraunhofer and the
+    Fresnel transform to LSQML.
 
     Raises:
         OptionsError: if pty-chi is not installed, since only an options document can then
             say what to run.
     """
-    algorithm = _DEFAULT_FAR_FIELD_ALGORITHM if far_field else _DEFAULT_NEAR_FIELD_ALGORITHM
+    algorithm = (
+        _DEFAULT_NEAR_FIELD_ALGORITHM
+        if exit_wave_propagation.is_near_field
+        else _DEFAULT_FAR_FIELD_ALGORITHM
+    )
 
     try:
         plugin, reconstructor = resolve_reconstructor(libraries, _DEFAULT_LIBRARY, algorithm)
     except OptionsError as exc:
         raise OptionsError(f'{exc} Pass --options to name a library that is.') from exc
 
-    if not far_field:
+    if exit_wave_propagation.is_near_field:
         logger.info('No options given; using %s for a near-field reconstruction.', algorithm)
 
     return ResolvedReconstruction(
@@ -891,11 +950,24 @@ def require_ptychi_options(resolved: ResolvedReconstruction) -> PtyChiOptions:
     return resolved.options
 
 
+def get_simulated_intensity_binning_factor(resolved: ResolvedReconstruction) -> int:
+    """pty-chi's `simulated_intensity_binning_factor`: the probe grid is that many times the
+    patterns along each axis (:meth:`ptychodus.api.probe.ProbeGeometry.from_detector`).
+
+    Raises:
+        OptionsError: if `resolved` names another library.
+    """
+    forward_model_options = require_ptychi_options(
+        resolved
+    ).task.reconstructor_options.forward_model_options
+    return int(forward_model_options.simulated_intensity_binning_factor)
+
+
 def resolve_ptychi_reconstruction(
     libraries: PluginCatalog[ReconstructorLibrary],
     options_file: Path | None,
     *,
-    far_field: bool,
+    exit_wave_propagation: ExitWavePropagation,
     num_sync_epochs: int | None = None,
 ) -> ResolvedReconstruction:
     """The pty-chi run a pty-chi driver makes: from `options_file`, else the default.
@@ -907,7 +979,7 @@ def resolve_ptychi_reconstruction(
         OptionsError: if the document is unusable or names another library.
     """
     resolved = (
-        default_reconstruction(libraries, far_field=far_field)
+        default_reconstruction(libraries, exit_wave_propagation=exit_wave_propagation)
         if options_file is None
         else read_reconstruction(libraries, options_file)
     )
@@ -1024,11 +1096,12 @@ def estimate_incident_beam_from_assembled_data(
 def generate_average_pattern_initial_probe(
     logger: logging.Logger,
     probe_geometry: ProbeGeometry,
-    assembled_data: AssembledDiffractionData,
+    moments: DiffractionMoments,
     *,
+    detector_pixel_geometry: PixelGeometry,
     photon_wavelength_m: float,
     detector_distance_m: float,
-    far_field: bool,
+    exit_wave_propagation: ExitWavePropagation,
     focus_object_distance_m: float,
     probe_photon_count: float,
     propagation_distance_m: float = 0.0,
@@ -1036,27 +1109,30 @@ def generate_average_pattern_initial_probe(
     """The cold-start probe, back-propagated from the mean pattern and normalized.
 
     Back-propagating the mean pattern estimates the probe without asserting an optic at
-    all, so one command shape serves zone plates, KB mirrors and pinholes alike. In far
-    field the estimate is the beam at its waist, carried to the object by the defocus the
-    product states; in near field the back-propagation already lands it in the object
-    plane of the equivalent geometry. *propagation_distance_m* moves it further, to refine
+    all, so one command shape serves zone plates, KB mirrors and pinholes alike. Under
+    Fraunhofer and the Fresnel transform the estimate is the beam at its waist, carried to
+    the object by the defocus the product states; under the angular spectrum the
+    back-propagation already lands it in the object plane of the equivalent geometry. *propagation_distance_m* moves it further, to refine
     where the probe plane sits. The mean pattern carries the mean transmitted photons,
     which is less than the incident photon count wherever the sample absorbs, so the
     probe is rescaled to *probe_photon_count*, the illumination it states.
+
+    The mean pattern is the one *moments* accumulated, so no pass over the patterns is
+    made. It is already corrected for any background and flat field, each pattern clipped at
+    zero before averaging, and its mask holds the pixels those maps leave unusable.
     """
     logger.info('Generating the initial probe by back-propagating the mean pattern')
     probe = generate_average_pattern_probe(
         probe_geometry,
-        assembled_data.get_mean_pattern(),
-        detector_pixel_geometry=assembled_data.get_pixel_geometry(),
-        bad_pixels=assembled_data.get_bad_pixels(),
-        background=assembled_data.get_background(),
-        flat_field=assembled_data.get_flat_field(),
+        moments.mean_pattern,
+        detector_pixel_geometry=detector_pixel_geometry,
+        bad_pixels=moments.bad_pixels,
         photon_wavelength_m=photon_wavelength_m,
         detector_distance_m=detector_distance_m,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         defocus_distance_m=(
-            (-focus_object_distance_m if far_field else 0.0) + propagation_distance_m
+            (0.0 if exit_wave_propagation.is_near_field else -focus_object_distance_m)
+            + propagation_distance_m
         ),
     )
     return rescale_probe_intensity(probe, probe_photon_count)
@@ -1103,6 +1179,107 @@ def save_reconstruct_options(
         options_file.write_text(resolved.dump())
 
 
+class CheckpointImageWriter:
+    """Write the :class:`~ptychodus.api.io.CheckpointImage` previews of a reconstruction's checkpoints.
+
+    Holds what spans checkpoints: the initial product the probe positions are compared
+    against, and the history of the position refinement's affine part, plotted as it grows.
+    The two probe position plots are written only for a checkpoint whose positions moved by
+    more than `min_refinement_px` object pixels, which tells refinement from the round-off a
+    library leaves converting positions to pixels and back. `seed` fixes the affine fits, so
+    the plots are reproducible.
+    """
+
+    def __init__(
+        self,
+        output_directory: Path,
+        initial_product: Product,
+        *,
+        seed: int = 0,
+        min_refinement_px: float = 0.01,
+    ) -> None:
+        self._output_directory = output_directory
+        self._initial_product = initial_product
+        self._rng = numpy.random.default_rng(seed)
+        self._min_refinement_px = min_refinement_px
+        self._affine_progresses: list[int] = []
+        self._affine_components: list[AffineTransformComponents] = []
+
+    def write(self, output: ReconstructOutput) -> None:
+        """Write every image for the checkpoint at `output.progress`."""
+        progress = output.progress
+        standardized = standardize_product_for_display(output.product)
+        records = save_object_images(
+            self._output_directory,
+            progress,
+            crop_object_for_display(standardized),
+            standardized.object_.get_pixel_geometry(),
+        )
+        records += save_probe_images(self._output_directory, progress, standardized.probes)
+
+        if output.product.object_.num_layers > 1:
+            # Each layer is standardized on its own, since the layer product's correction
+            # lands on the first layer alone.
+            layered = replace(
+                output.product, object_=standardize_layers_for_display(output.product)
+            )
+            records += save_object_layer_images(
+                self._output_directory,
+                progress,
+                crop_object_layers_for_display(layered),
+                layered.object_.get_pixel_geometry(),
+            )
+
+        save_loss_plot(self._output_directory, progress, standardized.losses)
+        self._write_probe_position_plots(progress, output.product)
+        _warn_if_nonfinite(progress, records)
+
+    def _write_probe_position_plots(self, progress: int, product: Product) -> None:
+        pixel_geometry = product.object_.get_pixel_geometry()
+        min_refinement_m = self._min_refinement_px * min(
+            pixel_geometry.width_m, pixel_geometry.height_m
+        )
+
+        try:
+            report = compute_probe_positions_comparison_report(self._initial_product, product)
+        except ValueError as exc:
+            logger.debug('No probe position plots: %s', exc)
+            return
+
+        # Written as a negation so that a NaN displacement also counts as no refinement.
+        if not report.scalars.maximum_magnitude_m > min_refinement_m:
+            return
+
+        save_probe_positions_plot(self._output_directory, progress, report)
+        fit = estimate_refinement_affine(
+            self._initial_product.probe_positions,
+            product.probe_positions,
+            min_refinement_m=min_refinement_m,
+            rng=self._rng,
+        )
+
+        if fit is not None:
+            self._affine_progresses.append(progress)
+            self._affine_components.append(fit.components)
+            save_affine_history_plot(
+                self._output_directory, progress, self._affine_progresses, self._affine_components
+            )
+
+
+def _warn_if_nonfinite(progress: int, records: Sequence[CheckpointImageRecord]) -> None:
+    flagged = [
+        f'{record.label} {record.num_nonfinite_pixels}/{record.num_pixels}'
+        + ('' if record.is_written else ' (not written)')
+        for record in records
+        if record.num_nonfinite_pixels > 0
+    ]
+
+    if flagged:
+        logger.warning(
+            'Non-finite pixels at progress %d, left transparent: %s', progress, ', '.join(flagged)
+        )
+
+
 def run_reconstruction(
     logger: logging.Logger,
     resolved: ResolvedReconstruction,
@@ -1112,6 +1289,7 @@ def run_reconstruction(
     cancellation: CancellationToken | None = None,
     on_sync: Callable[[ReconstructOutput, Path | None], None] | None = None,
     published_progress: int | None = None,
+    save_images: bool = False,
 ) -> Product | None:
     """Run `resolved` to completion in this process, and write the outputs.
 
@@ -1135,6 +1313,11 @@ def run_reconstruction(
     only when the request arrived before any output, since there is no product in that
     case; an *uncancelled* run that produces nothing is still an error.
 
+    With `save_images`, each checkpoint is followed by its
+    :class:`~ptychodus.api.io.CheckpointImage` previews in ``images/``, written by a
+    :class:`CheckpointImageWriter`. An image that fails is logged and skipped: the
+    previews are a convenience, and the checkpoint they show is already on disk.
+
     `on_sync` is called at each output with it and the checkpoint path written for it,
     which is `None` where none was written: on a rank that writes nothing, or for an output
     that does not advance the progress. It is how a caller reports progress without
@@ -1142,6 +1325,11 @@ def run_reconstruction(
     """
     main_process = is_main_process()
     product_file = StandardFileLayout.PRODUCT.path(output_directory)
+    image_writer = (
+        CheckpointImageWriter(output_directory, reconstruct_input.product)
+        if save_images and main_process
+        else None
+    )
 
     if published_progress is None:
         save_reconstruct_options(logger, resolved, output_directory)
@@ -1175,6 +1363,16 @@ def run_reconstruction(
             )
             save_product(checkpoint_file, output.product)
             last_written_progress = output.progress
+
+            if image_writer is not None:
+                try:
+                    image_writer.write(output)
+                except Exception:
+                    logger.warning(
+                        'Could not write the images for progress %d.',
+                        output.progress,
+                        exc_info=True,
+                    )
 
         if on_sync is not None:
             on_sync(output, checkpoint_file)

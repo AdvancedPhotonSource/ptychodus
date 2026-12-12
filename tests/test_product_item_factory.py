@@ -22,6 +22,7 @@ import pytest
 
 from ptychodus.api.diffraction import DiffractionMetadata, Polarization
 from ptychodus.api.product import Product, ProductMetadata
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.model.product import item_factory as item_factory_module
 from ptychodus.model.product.api import ProductAPI
 from ptychodus.model.product.item_factory import (
@@ -44,7 +45,7 @@ DISTINCTIVE_METADATA = ProductMetadata(
     focus_object_distance_m=-2.5e-3,
     tilt_angle_deg=61.0,
     polarization=Polarization.RIGHT_CIRCULAR,
-    far_field=False,
+    exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
 )
 
 

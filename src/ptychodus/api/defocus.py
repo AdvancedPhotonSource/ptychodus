@@ -1,16 +1,20 @@
 """Estimates of the probe's defocus from far-field diffraction data.
 
-Two estimators, the second refining the first. :func:`estimate_defocus_from_parallax` fits
-the defocus to the shifts between bright-field images that
-:func:`~ptychodus.api.parallax.measure_parallax_shifts` measures, in one binned pass over
-the patterns. :func:`estimate_defocus_by_autofocus` asks every pattern which defocus makes
-the average-pattern probe explain the measured amplitudes best.
+:func:`estimate_defocus_from_parallax` fits the defocus to the shifts between bright-field
+images that :func:`~ptychodus.api.parallax.measure_parallax_shifts` measures, in one binned
+pass over the patterns. :func:`estimate_defocus_by_autofocus` refines it, asking every
+pattern which defocus makes the average-pattern probe explain the measured amplitudes best.
+:func:`estimate_defocus_from_sampling` measures nothing about the defocus itself; it gives
+the defocus at which the probe fills the share of its window an experiment is designed
+for, and the defocus below which the probe would leave gaps between the positions.
+:func:`estimate_defocus` chains the three.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from enum import StrEnum
 from functools import partial
 import logging
 import math
@@ -21,12 +25,14 @@ from scipy.fft import set_workers
 from .accumulate import DiffractionMoments, compute_diffraction_moments, estimate_incident_beam
 from .assemble import AssembledDiffractionData, DetectorCorrections
 from .geometry import ImageExtent
+from .illumination import estimate_coverage_step_m
 from .object import ObjectGeometry
 from .parallax import measure_parallax_shifts
 from .patch import accumulate_probe_intensity_on, resolve_probe_patch_bounds_on
 from .preprocess.diffraction import BinningStep
-from .probe import Probe, ProbeEnsemble, ProbeGeometry, estimate_probe_extent
-from .probe_positions import ProbePosition, ProbePositionSequence
+from .probe import Probe, ProbeEnsemble, ProbeGeometry
+from .probe_metrics import estimate_probe_extent
+from .probe_positions import ProbePosition, ProbePositionSequence, select_central_positions
 from .propagate import FresnelTransformPropagator, PropagatorParameters
 from .simulate.object import compute_stxm_dpc_signals, generate_stxm_dpc_object
 from .simulate.probe import generate_average_pattern_probe
@@ -37,14 +43,19 @@ from .spectral import (
     SpectralPreprocessing,
     measure_corrected_intensities,
 )
-from .typing import IntegerArrayType, RealArrayType
+from .typing import RealArrayType
 
 __all__ = [
     'AutofocusEstimate',
+    'DefocusEstimate',
+    'DefocusMethod',
     'ParallaxEstimate',
+    'SamplingDefocusEstimate',
+    'estimate_defocus',
     'estimate_defocus_by_autofocus',
     'estimate_defocus_from_assembled_data',
     'estimate_defocus_from_parallax',
+    'estimate_defocus_from_sampling',
 ]
 
 logger = logging.getLogger(__name__)
@@ -103,25 +114,29 @@ def estimate_defocus_from_assembled_data(
     probe_geometry: ProbeGeometry,
     *,
     photon_wavelength_m: float,
+    detector_distance_m: float,
     i0_photons_per_count: float = 0.0,
     bin_size_px: int = 4,
+    autofocus: bool = False,
+    window_geometry: ProbeGeometry | None = None,
+    minimum_significance: float = 3.0,
+    minimum_defocus_dof: float = 1.0,
+    window_fraction: float = 0.5,
+    max_positions: int = 20000,
     max_bins: int = 64,
     chunk_bins: int = 8,
-) -> ParallaxEstimate | None:
+) -> DefocusEstimate | None:
     """Estimate the defocus from assembled far-field patterns, in one binned pass.
 
     The patterns are binned *bin_size_px* detector pixels a side as their moments are
     accumulated, with the data's own bad pixels, background and flat field; the detector sums are
     corrected for beam decay by the I0 the positions carry, converted at
     *i0_photons_per_count* (see :func:`estimate_incident_beam`); and the corrected moments
-    go to :func:`estimate_defocus_from_parallax`, which keeps at most *max_bins* of the
-    bright-field bins and maps them *chunk_bins* at a time. Larger bins cost less memory
-    but leave fewer inside the bright field.
+    go to :func:`estimate_defocus`, with *data* for autofocus when *autofocus* asks for it.
+    Larger bins cost less memory but leave fewer inside the bright field. The remaining
+    tunables are :func:`estimate_defocus`'s.
 
-    Returns None when there are no patterns or the parallax gives no estimate.
-
-    Raises:
-        ValueError: where :func:`estimate_defocus_from_parallax` refuses the inputs.
+    Returns None when there are no patterns.
     """
     moments = compute_diffraction_moments(
         data.get_indexes(),
@@ -140,12 +155,19 @@ def estimate_defocus_from_assembled_data(
         probe_positions.get_i0_by_index(),
         i0_photons_per_count=i0_photons_per_count,
     ).moments
-    return estimate_defocus_from_parallax(
+    return estimate_defocus(
         corrected,
         probe_positions,
         object_geometry,
         probe_geometry,
         photon_wavelength_m=photon_wavelength_m,
+        detector_distance_m=detector_distance_m,
+        assembled_data=data if autofocus else None,
+        window_geometry=window_geometry,
+        minimum_significance=minimum_significance,
+        minimum_defocus_dof=minimum_defocus_dof,
+        window_fraction=window_fraction,
+        max_positions=max_positions,
         max_bins=max_bins,
         chunk_bins=chunk_bins,
     )
@@ -173,7 +195,7 @@ def estimate_defocus_from_parallax(
     1. The shifts are fitted by least squares to ``s_b = a - lambda * z * q_b``. The
        offset ``a``, shared by every bin, absorbs both a common shift and wherever the
        beam centre lies, so ``q_b`` is measured from the DC pixel ``N // 2``.
-    2. The depth of focus is :func:`~ptychodus.api.probe.estimate_probe_extent`'s, from
+    2. The depth of focus is :func:`~ptychodus.api.probe_metrics.estimate_probe_extent`'s, from
        the mean pattern.
 
     A featureless sample gives shifts that are noise about zero, and a probe within the
@@ -252,18 +274,6 @@ class AutofocusEstimate:
     """Whether the minimum lay on the outermost candidate, short of a bracketed minimum."""
 
 
-def _select_central_rows(positions: ProbePositionSequence, fraction: float) -> IntegerArrayType:
-    """The rows of *positions* inside a box centred on the scan holding *fraction* of its area."""
-    xy = numpy.array([[position.x_m, position.y_m] for position in positions])
-
-    if fraction >= 1.0:
-        return numpy.arange(len(xy))
-
-    centre = 0.5 * (xy.min(axis=0) + xy.max(axis=0))
-    half = 0.5 * (xy.max(axis=0) - xy.min(axis=0)) * math.sqrt(fraction)
-    return numpy.flatnonzero(numpy.all(numpy.abs(xy - centre) <= half, axis=1))
-
-
 def _fit_parabola_vertex(x: RealArrayType, y: RealArrayType) -> float:
     """The vertex abscissa of the parabola through three points, clipped to their span."""
     x0, x1, x2 = (float(v) for v in x)
@@ -308,7 +318,7 @@ class _AutofocusResidual:
             raise ValueError('No probe position pairs with any diffraction pattern index!')
 
         rows = numpy.flatnonzero(paired)
-        keep = _select_central_rows(positions, min(1.0, max_patterns / rows.size))
+        keep = select_central_positions(positions, max_patterns)
         self._pattern_rows = rows[keep]
         self._positions = ProbePositionSequence([positions[i] for i in keep])
         self._geometry = geometry
@@ -525,4 +535,266 @@ def estimate_defocus_by_autofocus(
         num_patterns=residual.num_patterns,
         kept_initial=kept_initial,
         on_edge=on_edge,
+    )
+
+
+@dataclass(frozen=True)
+class SamplingDefocusEstimate:
+    """The defocus magnitudes the sampling implies, by :func:`estimate_defocus_from_sampling`."""
+
+    window_defocus_magnitude_m: float
+    """Where the probe fills the designed share of its window, or the floor if larger."""
+    floor_defocus_magnitude_m: float
+    """Where the probe spans the coverage step, its diameter capped at the window; zero
+    where the waist already spans it or no step was measured."""
+    window_m: float
+    """The probe window, the narrower side of the probe grid."""
+    coverage_step_m: float | None
+    """The paired positions' coverage step; None where it could not be measured."""
+    is_floor_capped: bool
+    """Whether the coverage step asked for a probe wider than the window."""
+
+
+def estimate_defocus_from_sampling(
+    moments: DiffractionMoments,
+    probe_positions: ProbePositionSequence,
+    probe_geometry: ProbeGeometry,
+    *,
+    photon_wavelength_m: float,
+    window_geometry: ProbeGeometry | None = None,
+    window_fraction: float = 0.5,
+    max_positions: int = 20000,
+) -> SamplingDefocusEstimate:
+    """The defocus magnitudes at which the probe fills its window and spans the positions.
+
+    Neither is a measurement of the defocus. Both turn a probe diameter ``D`` into the
+    defocus magnitude whose beam width is ``D / 4`` -- the second moment of a uniform disk
+    of diameter ``D``, and the participation-ratio diameter of a Gaussian -- through the
+    angular spread of the mean pattern (:meth:`ProbeExtent.compute_defocus_magnitude_m`).
+    *probe_geometry* is the grid the patterns sample.
+
+    The window is the narrower side of *window_geometry*, the grid the probe is built on,
+    *probe_geometry* where it is None. Under Fraunhofer and Fresnel-transform propagation it
+    is ``lambda * z / dx_det`` whatever the crop. A far-field probe of half that diameter
+    samples each speckle twice, the usual design target, and *window_fraction* is that
+    share. On four scans from four instruments the probes reconstructed spanned 0.32 to 0.61
+    of the window. A scan made with a tightly focused probe and fine steps gets an
+    oversized probe from it. Under a forward model that sums ``U x U`` blocks of simulated
+    intensity into each detector pixel, the probe grid is ``U`` times wider; that case is
+    unvalidated.
+
+    The floor is the defocus at which the probe spans the coverage step
+    (:func:`~ptychodus.api.illumination.estimate_coverage_step_m`) of the positions that pair
+    with the patterns by index, of which at most *max_positions* are measured. A step wider
+    than the window is capped at it, with a warning: the step is too coarse for the probe
+    window, or the positions are in the wrong units. A scan whose step cannot be measured
+    has no floor.
+
+    Strong sample scattering widens the mean pattern, which reads as a larger aperture and
+    so a smaller defocus.
+
+    Raises:
+        ValueError: if the mean pattern does not match *probe_geometry* or holds no signal
+            above its noise floor.
+    """
+    extent = estimate_probe_extent(
+        moments.mean_pattern,
+        probe_geometry,
+        photon_wavelength_m=photon_wavelength_m,
+        # Only the angular spread is read; a nonzero defocus avoids the warning about focus.
+        defocus_distance_m=1.0,
+        bad_pixels=moments.bad_pixels,
+    )
+    grid = probe_geometry if window_geometry is None else window_geometry
+    window_m = min(grid.width_px * grid.pixel_width_m, grid.height_px * grid.pixel_height_m)
+    _, paired_positions = probe_positions.interpolate_at_indexes(moments.indexes)
+    coverage_step_m: float | None = None
+
+    try:
+        coverage_step_m = estimate_coverage_step_m(paired_positions, max_positions=max_positions)
+    except ValueError as exc:
+        logger.info(f'No coverage floor for the defocus: {exc}')
+
+    floor_diameter_m = 0.0 if coverage_step_m is None else coverage_step_m
+    is_floor_capped = floor_diameter_m > window_m
+
+    if is_floor_capped:
+        logger.warning(
+            f'The coverage step {floor_diameter_m * 1e6:.4g} um exceeds the probe window '
+            f'{window_m * 1e6:.4g} um: the step is too coarse for the window, or the probe '
+            'positions are in the wrong units. The floor is capped at the window.'
+        )
+        floor_diameter_m = window_m
+
+    floor_m = extent.compute_defocus_magnitude_m(floor_diameter_m / 4.0)
+    window_prior_m = extent.compute_defocus_magnitude_m(window_fraction * window_m / 4.0)
+    return SamplingDefocusEstimate(
+        window_defocus_magnitude_m=max(window_prior_m, floor_m),
+        floor_defocus_magnitude_m=floor_m,
+        window_m=window_m,
+        coverage_step_m=coverage_step_m,
+        is_floor_capped=is_floor_capped,
+    )
+
+
+class DefocusMethod(StrEnum):
+    """What decided a :class:`DefocusEstimate`."""
+
+    PARALLAX = 'parallax'
+    """A resolved parallax estimate."""
+    AUTOFOCUS = 'autofocus'
+    """Autofocus, refining a resolved parallax estimate."""
+    WINDOW = 'window'
+    """No resolved estimate; the probe fills the designed share of its window."""
+    NONE = 'none'
+    """No resolved estimate and no sampling estimate; the focus is zero."""
+
+
+@dataclass(frozen=True)
+class DefocusEstimate:
+    """The defocus :func:`estimate_defocus` chose, and every estimate it chose from."""
+
+    defocus_distance_m: float
+    method: DefocusMethod
+    parallax: ParallaxEstimate | None
+    """None where the moments were not binned or the parallax gave no estimate."""
+    autofocus: AutofocusEstimate | None
+    """None where autofocus did not run or failed."""
+    sampling: SamplingDefocusEstimate | None
+    """None where the mean pattern gave no angular spread."""
+    is_floored: bool
+    """Whether a resolved defocus was raised to the coverage floor."""
+
+
+def estimate_defocus(
+    moments: DiffractionMoments,
+    probe_positions: ProbePositionSequence,
+    object_geometry: ObjectGeometry,
+    probe_geometry: ProbeGeometry,
+    *,
+    photon_wavelength_m: float,
+    detector_distance_m: float,
+    assembled_data: AssembledDiffractionData | None = None,
+    window_geometry: ProbeGeometry | None = None,
+    minimum_significance: float = 3.0,
+    minimum_defocus_dof: float = 1.0,
+    window_fraction: float = 0.5,
+    max_positions: int = 20000,
+    max_bins: int = 64,
+    chunk_bins: int = 8,
+) -> DefocusEstimate:
+    """Choose the defocus a far-field initial probe is built at.
+
+    *moments* are corrected for beam decay by I0, and *probe_geometry* is the grid the
+    patterns sample.
+
+    1. Where *moments* were accumulated with a binning step, the parallax estimates the
+       defocus (:func:`estimate_defocus_from_parallax`, with *max_bins* and *chunk_bins*). It
+       is applied when :meth:`ParallaxEstimate.is_resolved` holds for
+       *minimum_significance* and *minimum_defocus_dof*.
+    2. Given *assembled_data*, a resolved estimate is refined by
+       :func:`estimate_defocus_by_autofocus`, which keeps the parallax value near focus.
+    3. :func:`estimate_defocus_from_sampling` gives the window prior and the coverage floor,
+       with *window_geometry*, *window_fraction* and *max_positions*.
+
+    A resolved defocus whose probe would not span the coverage step is raised to the floor,
+    keeping its sign. Otherwise the defocus is the window prior: a probe at focus gives a
+    parallax estimate near zero, which is insignificant, so an unresolved estimate is no
+    evidence of focus. Its sign is the parallax estimate's where one was made, else
+    positive, the object downstream of the focus. Without a sampling estimate an
+    unresolved defocus is zero.
+
+    A parallax or autofocus estimate that refuses its inputs is logged and treated as
+    absent, as is a sampling estimate the mean pattern cannot give.
+    """
+    parallax: ParallaxEstimate | None = None
+
+    if moments.binning is not None:
+        try:
+            parallax = estimate_defocus_from_parallax(
+                moments,
+                probe_positions,
+                object_geometry,
+                probe_geometry,
+                photon_wavelength_m=photon_wavelength_m,
+                max_bins=max_bins,
+                chunk_bins=chunk_bins,
+            )
+        except ValueError as exc:
+            logger.warning(f'No parallax estimate of the defocus: {exc}')
+
+    if parallax is not None:
+        logger.info(
+            f'Parallax defocus {parallax.defocus_distance_m * 1e3:.4g} '
+            f'+/- {parallax.standard_error_m * 1e3:.2g} mm, '
+            f'Fresnel number {parallax.fresnel_number:.3g}.'
+        )
+
+    is_resolved = parallax is not None and parallax.is_resolved(
+        minimum_significance=minimum_significance, minimum_defocus_dof=minimum_defocus_dof
+    )
+    autofocus: AutofocusEstimate | None = None
+
+    if is_resolved and parallax is not None and assembled_data is not None:
+        try:
+            autofocus = estimate_defocus_by_autofocus(
+                assembled_data,
+                probe_positions,
+                object_geometry,
+                probe_geometry,
+                photon_wavelength_m=photon_wavelength_m,
+                detector_distance_m=detector_distance_m,
+                initial_defocus_m=parallax.defocus_distance_m,
+                depth_of_focus_m=parallax.depth_of_focus_m,
+            )
+        except ValueError as exc:
+            logger.warning(f'Autofocus failed ({exc}); keeping the parallax defocus.')
+        else:
+            logger.info(
+                f'Autofocus defocus {autofocus.defocus_distance_m * 1e3:.4g} mm over '
+                f'{autofocus.num_patterns} patterns.'
+            )
+
+    sampling: SamplingDefocusEstimate | None = None
+
+    try:
+        sampling = estimate_defocus_from_sampling(
+            moments,
+            probe_positions,
+            probe_geometry,
+            photon_wavelength_m=photon_wavelength_m,
+            window_geometry=window_geometry,
+            window_fraction=window_fraction,
+            max_positions=max_positions,
+        )
+    except ValueError as exc:
+        logger.warning(f'No sampling estimate of the defocus: {exc}')
+
+    if is_resolved and parallax is not None:
+        method = DefocusMethod.PARALLAX
+        defocus_m = parallax.defocus_distance_m
+
+        if autofocus is not None and not autofocus.kept_initial:
+            method = DefocusMethod.AUTOFOCUS
+            defocus_m = autofocus.defocus_distance_m
+
+        floor_m = 0.0 if sampling is None else sampling.floor_defocus_magnitude_m
+        is_floored = abs(defocus_m) < floor_m
+
+        if is_floored:
+            defocus_m = math.copysign(floor_m, defocus_m)
+
+        return DefocusEstimate(defocus_m, method, parallax, autofocus, sampling, is_floored)
+
+    if sampling is None:
+        return DefocusEstimate(0.0, DefocusMethod.NONE, parallax, None, None, False)
+
+    sign = 1.0 if parallax is None else math.copysign(1.0, parallax.defocus_distance_m)
+    return DefocusEstimate(
+        sign * sampling.window_defocus_magnitude_m,
+        DefocusMethod.WINDOW,
+        parallax,
+        None,
+        sampling,
+        False,
     )

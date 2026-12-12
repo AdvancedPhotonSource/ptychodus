@@ -12,9 +12,11 @@ import logging
 
 import pytest
 
+from ptychodus import __version__
 from ptychodus.cli import (
     DirectoryType,
     add_log_level_argument,
+    add_version_argument,
     crop_extent_px,
     positive_int,
 )
@@ -71,6 +73,19 @@ def test_log_level_argument_defaults_to_info() -> None:
     add_log_level_argument(parser)
     assert parser.parse_args([]).log_level == logging.INFO
     assert parser.parse_args(['--log-level', '10']).log_level == logging.DEBUG
+
+
+def test_version_argument_prints_the_command_and_version(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parser = argparse.ArgumentParser(prog='ptychodus-example')
+    add_version_argument(parser)
+
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(['--version'])
+
+    assert excinfo.value.code == 0
+    assert capsys.readouterr().out == f'ptychodus-example {__version__}\n'
 
 
 def test_module_imports_nothing_from_an_optional_extra() -> None:

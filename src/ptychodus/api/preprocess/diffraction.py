@@ -40,7 +40,7 @@ from ..diffraction import (
     SimpleDiffractionArray,
 )
 from ..geometry import ImageExtent, PixelGeometry
-from ..inpaint import BiharmonicInpainter
+from .inpaint import BiharmonicInpainter
 from ..moments import compute_intensity_moments, compute_ring_indexes
 from ..typing import AnyArrayType, RealArrayType
 from .noise import RobustStatistics, estimate_filtered_noise_floor, subtract_noise_floor
@@ -406,7 +406,7 @@ def inpaint_bad_pixels(
     interpolate between them.
 
     Returns the input unchanged when `bad_pixels` is None or all-False. Otherwise
-    the result is a new array, from a :class:`~ptychodus.api.inpaint.BiharmonicInpainter`
+    the result is a new array, from a :class:`~ptychodus.api.preprocess.inpaint.BiharmonicInpainter`
     built for this one call; one built once serves many calls under the same mask. A
     stack shares the mask across all its patterns, so the biharmonic system is solved
     once for the whole stack rather than once per pattern; the result is identical

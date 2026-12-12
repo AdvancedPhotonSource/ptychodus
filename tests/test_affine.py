@@ -6,13 +6,18 @@ import math
 import numpy
 import pytest
 
-from ptychodus.api.affine import estimate_affine_transform, transform_probe_positions
+from ptychodus.api.affine import (
+    estimate_affine_transform,
+    estimate_refinement_affine,
+    transform_probe_positions,
+)
 from ptychodus.api.affine import AffineTransform, AffineTransformComponents
 from ptychodus.api.object import Object, ObjectGeometry, compute_object_geometry
 from ptychodus.api.probe import ProbeGeometry, ProbeEnsemble
 from ptychodus.api.typing import ComplexArrayType, RealArrayType
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata, transform_product
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.model.analysis.affine import AffineTransformEstimator
 from ptychodus.model.analysis.settings import AffineTransformEstimatorSettings
 from ptychodus.model.product import ProbePositionsRepository
@@ -1344,12 +1349,34 @@ def test_a_focused_far_field_product_calibrates_like_an_unfocused_one() -> None:
     assert focused.metadata.focus_object_distance_m == -0.01
 
 
+def test_a_fresnel_transform_product_calibrates_like_a_fraunhofer_one() -> None:
+    """Both object pixels are lambda z_d / (N dx_d), proportional to the detector distance."""
+    positions = _grid_positions(4, 1.0e-6, (0.0, 0.0))
+    transform = AffineTransform.from_components(_CALIBRATION_COMPONENTS)
+    base = _make_product(positions, focus_object_distance_m=-0.01)
+    fresnel = replace(
+        base,
+        metadata=replace(
+            base.metadata, exit_wave_propagation=ExitWavePropagation.FRESNEL_TRANSFORM
+        ),
+    )
+
+    fraunhofer_metadata = transform_product(base, transform).metadata
+    fresnel_metadata = transform_product(fresnel, transform).metadata
+
+    assert fresnel_metadata.detector_distance_m == fraunhofer_metadata.detector_distance_m
+    assert fresnel_metadata.exit_wave_propagation is ExitWavePropagation.FRESNEL_TRANSFORM
+
+
 def test_transform_product_rejects_cone_beam_near_field() -> None:
     """With a focusing optic in near field the object pixel follows the magnification."""
     base = _make_product(_grid_positions(4, 1.0e-6, (0.0, 0.0)), focus_object_distance_m=-0.01)
-    product = replace(base, metadata=replace(base.metadata, far_field=False))
+    product = replace(
+        base,
+        metadata=replace(base.metadata, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM),
+    )
 
-    with pytest.raises(ValueError, match='far-field'):
+    with pytest.raises(ValueError, match='angular-spectrum'):
         transform_product(product, AffineTransform.from_components(_CALIBRATION_COMPONENTS))
 
 
@@ -1361,10 +1388,13 @@ def test_transform_product_rejects_parallel_beam_near_field() -> None:
     refused, reached by a geometry whose focus-object distance is the default of zero.
     """
     base = _make_product(_grid_positions(4, 1.0e-6, (0.0, 0.0)))
-    product = replace(base, metadata=replace(base.metadata, far_field=False))
+    product = replace(
+        base,
+        metadata=replace(base.metadata, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM),
+    )
     assert product.metadata.focus_object_distance_m == 0.0
 
-    with pytest.raises(ValueError, match='far-field'):
+    with pytest.raises(ValueError, match='angular-spectrum'):
         transform_product(product, AffineTransform.from_components(_CALIBRATION_COMPONENTS))
 
 
@@ -1410,3 +1440,60 @@ def test_the_determinant_is_that_of_the_linear_part(transform: AffineTransform) 
     assert transform.determinant == pytest.approx(
         float(numpy.linalg.det(transform.get_linear_matrix())), abs=1e-15
     )
+
+
+# ---------------------------------------------------------------------------
+# estimate_refinement_affine: the guarded single-scan fit
+# ---------------------------------------------------------------------------
+
+
+def test_refinement_affine_recovers_the_refinement() -> None:
+    measured = _grid_positions(10, 1.0e-6, (0.0, 0.0))
+    refined = _apply(measured, AffineTransform.from_components(_CALIBRATION_COMPONENTS))
+
+    result = estimate_refinement_affine(
+        measured, refined, min_refinement_m=1.0e-12, rng=numpy.random.default_rng(0)
+    )
+
+    assert result is not None
+    numpy.testing.assert_allclose(
+        _components(result.components), _components(_CALIBRATION_COMPONENTS), atol=1e-12
+    )
+
+
+def test_refinement_affine_pairs_by_index_not_array_order() -> None:
+    # The same positions stored in reverse order were not refined; pairing by array order
+    # would see every point displaced and fit a transform that was never applied.
+    measured = _grid_positions(10, 1.0e-6, (0.0, 0.0))
+    reversed_positions = ProbePositionSequence(list(measured)[::-1])
+
+    assert (
+        estimate_refinement_affine(measured, reversed_positions, min_refinement_m=1.0e-12) is None
+    )
+
+
+def test_refinement_affine_ignores_displacements_up_to_the_threshold() -> None:
+    # A library that converts positions to float32 pixels and back leaves displacements like
+    # these without any refinement having happened.
+    measured = _grid_positions(10, 1.0e-6, (0.0, 0.0))
+    rounded = _apply(measured, AffineTransform.create_identity(), noise_m=1.0e-13)
+
+    assert estimate_refinement_affine(measured, rounded, min_refinement_m=1.0e-10) is None
+
+
+def test_refinement_affine_returns_none_when_the_fit_refuses() -> None:
+    measured = ProbePositionSequence(
+        [ProbePosition(index=i, x_m=i * 1.0e-6, y_m=0.0) for i in range(20)]
+    )
+    refined = _apply(measured, AffineTransform.from_components(_CALIBRATION_COMPONENTS))
+
+    assert estimate_refinement_affine(measured, refined, min_refinement_m=1.0e-12) is None
+
+
+def test_refinement_affine_returns_none_for_non_finite_positions() -> None:
+    measured = _grid_positions(10, 1.0e-6, (0.0, 0.0))
+    diverged = ProbePositionSequence(
+        [replace(point, x_m=math.nan) if point.index == 3 else point for point in measured]
+    )
+
+    assert estimate_refinement_affine(measured, diverged, min_refinement_m=1.0e-12) is None

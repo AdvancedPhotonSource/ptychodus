@@ -7,6 +7,7 @@ what the estimator sees; the probe's own intensity moments are the truth it must
 
 Behaviors verified:
   - the beam widths of a Gaussian follow the second-moment law exactly, at any defocus
+  - its focal waists are recovered at any defocus, and map to x and y as the widths do
   - defocused disk and rectangle apertures recover their geometric shadow sizes
   - the sign of the defocus does not change the extent
   - a background pedestal and a masked hot pixel do not change it
@@ -16,6 +17,7 @@ Behaviors verified:
 """
 
 from typing import Any
+import dataclasses
 import logging
 import math
 
@@ -23,7 +25,8 @@ import numpy
 import pytest
 
 from ptychodus.api.moments import compute_intensity_moments
-from ptychodus.api.probe import Probe, ProbeGeometry, estimate_probe_extent
+from ptychodus.api.probe import Probe, ProbeGeometry
+from ptychodus.api.probe_metrics import ProbeExtent, estimate_probe_extent
 from ptychodus.api.simulate.probe import propagate_probe
 from ptychodus.api.constants import PI
 
@@ -85,6 +88,48 @@ def test_a_gaussian_beam_follows_the_second_moment_law() -> None:
         assert extent.gaussian_fwhm_m == pytest.approx(
             2.0 * math.sqrt(2.0 * math.log(2.0)) * true_x_m, rel=2e-3
         )
+
+
+def test_an_astigmatic_gaussian_recovers_its_focal_waists_at_any_defocus() -> None:
+    qx, qy = _frequency_grid()
+    sigma_qx = 6.0 * _DQ
+    sigma_qy = 8.0 * _DQ
+    amplitude = numpy.exp(-(qx**2) / (4.0 * sigma_qx**2) - qy**2 / (4.0 * sigma_qy**2))
+    # The 1/e**2 radius of the waist is twice its intensity's standard deviation.
+    waist_x_m, waist_y_m = (
+        2.0 * sigma_m for sigma_m in _true_sigmas_m(_defocused_probe(amplitude, 0.0))
+    )
+
+    for defocus_m in (0.0, 2.0e-4, -5.0e-4):
+        extent = estimate_probe_extent(
+            _mean_pattern(_defocused_probe(amplitude, defocus_m)),
+            _GEOMETRY,
+            photon_wavelength_m=_WAVELENGTH_M,
+            defocus_distance_m=defocus_m,
+        )
+
+        # Deterministic, and within 9.1e-4 of the waist's own moments at every defocus; a
+        # far field narrower than about six frequency pixels lands further out.
+        assert extent.focal_waist_x_m == pytest.approx(waist_x_m, rel=2e-3)
+        assert extent.focal_waist_y_m == pytest.approx(waist_y_m, rel=2e-3)
+
+
+def test_a_tilted_focal_waist_maps_to_x_and_y_as_the_beam_width_does() -> None:
+    at_focus = ProbeExtent(
+        spread_major_per_m=3.0e6,
+        spread_minor_per_m=1.0e6,
+        major_axis_tilt_rad=0.4,
+        photon_wavelength_m=_WAVELENGTH_M,
+        defocus_distance_m=0.0,
+    )
+    defocused = dataclasses.replace(at_focus, defocus_distance_m=1.0e-3)
+
+    # At the focus the beam is its waist.
+    assert at_focus.focal_waist_x_m == pytest.approx(2.0 * at_focus.beam_sigma_x_m, rel=1e-12)
+    assert at_focus.focal_waist_y_m == pytest.approx(2.0 * at_focus.beam_sigma_y_m, rel=1e-12)
+    # And the waist does not move with the defocus.
+    assert defocused.focal_waist_x_m == at_focus.focal_waist_x_m
+    assert defocused.focal_waist_y_m == at_focus.focal_waist_y_m
 
 
 @pytest.mark.parametrize('defocus_m', [5.0e-4, -5.0e-4])
@@ -204,3 +249,31 @@ def test_a_mismatched_pattern_is_rejected() -> None:
             photon_wavelength_m=_WAVELENGTH_M,
             defocus_distance_m=1.0e-4,
         )
+
+
+@pytest.mark.parametrize('defocus_m', [3.0e-4, -1.0e-3])
+def test_the_defocus_magnitude_inverts_the_beam_width(defocus_m: float) -> None:
+    extent = ProbeExtent(
+        spread_major_per_m=3.0e6,
+        spread_minor_per_m=1.0e6,
+        major_axis_tilt_rad=0.4,
+        photon_wavelength_m=_WAVELENGTH_M,
+        defocus_distance_m=defocus_m,
+    )
+
+    assert extent.compute_defocus_magnitude_m(extent.beam_sigma_m) == pytest.approx(
+        abs(defocus_m), rel=1e-9
+    )
+
+
+def test_a_beam_width_within_the_waist_needs_no_defocus() -> None:
+    at_focus = ProbeExtent(
+        spread_major_per_m=3.0e6,
+        spread_minor_per_m=1.0e6,
+        major_axis_tilt_rad=0.0,
+        photon_wavelength_m=_WAVELENGTH_M,
+        defocus_distance_m=0.0,
+    )
+
+    assert at_focus.compute_defocus_magnitude_m(at_focus.beam_sigma_m) == 0.0
+    assert at_focus.compute_defocus_magnitude_m(0.5 * at_focus.beam_sigma_m) == 0.0

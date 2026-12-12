@@ -16,7 +16,7 @@ from scipy import ndimage
 from skimage.restoration import inpaint_biharmonic
 
 from ptychodus.api.diffraction import BadPixels
-from ptychodus.api.inpaint import BiharmonicInpainter
+from ptychodus.api.preprocess.inpaint import BiharmonicInpainter
 
 _SHAPE = (40, 48)
 

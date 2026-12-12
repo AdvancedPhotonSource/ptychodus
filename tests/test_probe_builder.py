@@ -43,6 +43,7 @@ from ptychodus.api.probe import (
     ProbeEnsemble,
 )
 from ptychodus.model.parameters import Parameter
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.plugins import PluginList, PluginRegistry
 from ptychodus.model.plugins import PluginChooser
 from ptychodus.model.settings import SettingsRegistry
@@ -141,13 +142,13 @@ class _StubProbeGeometryProvider(ProbeGeometryProvider):
         probe_photon_count: float = PROBE_PHOTON_COUNT,
         pixel_size_m: float = PIXEL_SIZE_M,
         focus_object_distance_m: float = 0.0,
-        far_field: bool = True,
+        exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
         assembled_data: AssembledDiffractionData | None = None,
     ) -> None:
         self._probe_photon_count = probe_photon_count
         self._pixel_size_m = pixel_size_m
         self._focus_object_distance_m = focus_object_distance_m
-        self._far_field = far_field
+        self._exit_wave_propagation = exit_wave_propagation
         self._assembled_data = assembled_data
 
     def get_assembled_data(self) -> AssembledDiffractionData | None:
@@ -172,8 +173,8 @@ class _StubProbeGeometryProvider(ProbeGeometryProvider):
         return 1.0
 
     @property
-    def far_field(self) -> bool:
-        return self._far_field
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        return self._exit_wave_propagation
 
     @property
     def focus_object_distance_m(self) -> float:
@@ -921,12 +922,14 @@ class TestProductDefocus:
         for builder in _every_builder(_make_settings()):
             assert 'defocus_distance_m' not in builder.parameters(), builder.get_name()
 
-    @pytest.mark.parametrize('far_field', [True, False])
-    def test_a_zone_plate_is_built_at_the_product_defocus(self, far_field: bool) -> None:
+    @pytest.mark.parametrize('exit_wave_propagation', list(ExitWavePropagation))
+    def test_a_zone_plate_is_built_at_the_product_defocus(
+        self, exit_wave_propagation: ExitWavePropagation
+    ) -> None:
         """Near field removes the focus curvature, for the equivalent parallel-beam frame."""
         defocus_m = 1.0e-3
         provider = _StubProbeGeometryProvider(
-            focus_object_distance_m=-defocus_m, far_field=far_field
+            focus_object_distance_m=-defocus_m, exit_wave_propagation=exit_wave_propagation
         )
         builder = _make_builder('fresnel_zone_plate', _make_settings())
         parameters = builder.parameters()
@@ -942,7 +945,7 @@ class TestProductDefocus:
                 photon_wavelength_m=provider.photon_wavelength_m,
                 defocus_distance_m=defocus_m,
             ),
-            far_field=far_field,
+            exit_wave_propagation=exit_wave_propagation,
             photon_wavelength_m=provider.photon_wavelength_m,
             defocus_distance_m=defocus_m,
         )
@@ -1124,7 +1127,8 @@ class TestParametricProbeDefocus:
 
         probe = builder.build(
             _StubProbeGeometryProvider(
-                focus_object_distance_m=-_PARAMETRIC_DEFOCUS_M, far_field=False
+                focus_object_distance_m=-_PARAMETRIC_DEFOCUS_M,
+                exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
             )
         )
 
@@ -1177,6 +1181,8 @@ def _make_estimating_builder(name: str) -> PluginProbeBuilder:
             builder = _make_builder('rectangular', _make_settings())
         case 'super_gaussian':
             builder = _make_builder('super_gaussian', _make_settings())
+        case 'hermite_gauss':
+            builder = _make_builder('hermite_gauss', _make_settings())
         case _:
             raise ValueError(name)
 
@@ -1227,6 +1233,27 @@ class TestSizeEstimateFromDiffraction:
         # Deterministic, and 0.34 % from the Gaussian beam's FWHM.
         assert builder.parameters()['full_width_at_half_maximum_m'].get_value() == pytest.approx(
             2.0 * math.sqrt(2.0 * math.log(2.0)) * sigma_m, rel=1e-2
+        )
+
+    def test_a_hermite_gauss_beam_takes_its_focal_waists(self) -> None:
+        qx, qy = _frequency_grid()
+        sigma_qx = 4.0 * _DQ
+        sigma_qy = 3.0 * _DQ
+        mean_pattern = 100.0 * numpy.exp(
+            -(qx**2) / (2.0 * sigma_qx**2) - qy**2 / (2.0 * sigma_qy**2)
+        )
+        builder = _make_estimating_builder('hermite_gauss')
+
+        assert builder.estimates_size
+        assert builder.estimate_size_from_diffraction(_defocused_provider_with(mean_pattern))
+
+        # The focal waist, 1 / (2 pi sigma_q), whatever the defocus. Deterministic, and 0.23 %
+        # and 0.63 % short at a far field four and three frequency pixels wide.
+        assert builder.parameters()['beam_waist_x_m'].get_value() == pytest.approx(
+            1.0 / (2.0 * PI * sigma_qx), rel=1e-2
+        )
+        assert builder.parameters()['beam_waist_y_m'].get_value() == pytest.approx(
+            1.0 / (2.0 * PI * sigma_qy), rel=1e-2
         )
 
     @pytest.mark.parametrize('name', _PARAMETRIC_BUILDER_NAMES)
@@ -1319,13 +1346,20 @@ class TestAveragePatternOptions:
         builder = self._builder()
         builder.parameters()['propagation_distance_m'].set_value(1.0e-6)
         provider = _provider_with(
-            self._mean_pattern(), focus_object_distance_m=-2.0e-6, far_field=False
+            self._mean_pattern(),
+            focus_object_distance_m=-2.0e-6,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
         )
 
         built = builder.build(provider).get_mean_probe().get_array()
 
         numpy.testing.assert_allclose(
-            built, self._expected(far_field=False, defocus_distance_m=1.0e-6), atol=1e-9
+            built,
+            self._expected(
+                exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+                defocus_distance_m=1.0e-6,
+            ),
+            atol=1e-9,
         )
 
     def test_the_bright_field_threshold_is_off_by_default_and_passes_through(self) -> None:

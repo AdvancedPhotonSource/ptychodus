@@ -1,7 +1,8 @@
 """Focusing optics: a Fresnel zone plate and a Kirkpatrick-Baez mirror pair.
 
 Each simulates the optic and carries its field to an object sampled the product's defocus
-past the focus. In near field the focus curvature is then divided out, leaving the probe in
+past the focus. Under angular-spectrum propagation the focus curvature is then divided out,
+leaving the probe in
 the Fresnel-scaled equivalent parallel-beam frame the magnification places it in.
 """
 
@@ -52,7 +53,7 @@ class FresnelZonePlateProbeGenerator(ProbeGenerator):
         )
         return to_reconstruction_frame(
             probe,
-            far_field=geometry_provider.far_field,
+            exit_wave_propagation=geometry_provider.exit_wave_propagation,
             photon_wavelength_m=geometry_provider.photon_wavelength_m,
             defocus_distance_m=geometry_provider.defocus_distance_m,
         )
@@ -119,7 +120,7 @@ class KBMirrorProbeGenerator(ProbeGenerator):
         )
         return to_reconstruction_frame(
             probe,
-            far_field=geometry_provider.far_field,
+            exit_wave_propagation=geometry_provider.exit_wave_propagation,
             photon_wavelength_m=geometry_provider.photon_wavelength_m,
             defocus_distance_m=geometry_provider.defocus_distance_m,
         )

@@ -686,6 +686,13 @@ class ProbeMetricsDialog(DashboardDialog):
             'Effective Probe Diameter [nm]'
         )
         self.effective_step_size_label = self.overlap_group.add_row('Effective Step Size [nm]')
+        self.coverage_overlap_label = self.overlap_group.add_row(
+            'Coverage Overlap [%]',
+            'Like the equivalent linear overlap, but lower where scan lines leave gaps',
+        )
+        self.coverage_step_size_label = self.overlap_group.add_row(
+            'Coverage Step Size [nm]', 'The step a probe must span to leave no gap'
+        )
         self.mean_pairwise_overlap_label = self.overlap_group.add_row('Pairwise Overlap Mean')
         self.median_pairwise_overlap_label = self.overlap_group.add_row('Pairwise Overlap Median')
         self.minimum_pairwise_overlap_label = self.overlap_group.add_row(

@@ -285,6 +285,61 @@ async def test_product_reports_every_gui_property(
     assert without_edge['object_plane_pixel_height_m'] is None
 
 
+async def test_product_exit_wave_propagation_sets_the_object_plane_pitch(
+    app_client: AsyncClient,
+    db_engine: AsyncEngine,
+    layout: StorageLayout,
+    seed_diffraction: Callable[..., UUID],
+    seed_product: Callable[..., UUID],
+):
+    """The stored propagation reaches the reader and the pitch it derives; none is null."""
+    import h5py
+
+    from ptychodus.api.geometry import ImageExtent, PixelGeometry
+    from ptychodus.api.propagate import ExitWavePropagation, compute_product_geometry
+
+    d = seed_diffraction()
+    near = seed_product(derived_from=[{'kind': 'diffraction', 'uuid': str(d)}])
+    unrecorded = seed_product(derived_from=[{'kind': 'diffraction', 'uuid': str(d)}])
+
+    with h5py.File(layout.resource_folder('product', near) / 'product.h5', 'a') as f:
+        f.attrs['exit_wave_propagation'] = 'angular_spectrum'
+
+    for m in (
+        layout.manifest_path('diffraction', d),
+        layout.manifest_path('product', near),
+        layout.manifest_path('product', unrecorded),
+    ):
+        await _ingest(app_client, db_engine, layout, m)
+
+    near_body = (await app_client.get(f'/api/v1/product/{near}')).json()
+    unrecorded_body = (await app_client.get(f'/api/v1/product/{unrecorded}')).json()
+
+    assert near_body['exit_wave_propagation'] == 'angular_spectrum'
+    assert unrecorded_body['exit_wave_propagation'] is None
+
+    for body, propagation in (
+        (near_body, ExitWavePropagation.ANGULAR_SPECTRUM),
+        # A product recording no propagation is derived as Fraunhofer, the default.
+        (unrecorded_body, ExitWavePropagation.FRAUNHOFER),
+    ):
+        pitch = compute_product_geometry(
+            photon_energy_eV=9000.0,
+            probe_photon_count=1.0e6,
+            exposure_time_s=0.1,
+            detector_distance_m=1.5,
+            exit_wave_propagation=propagation,
+            detector_extent=ImageExtent(width_px=12, height_px=8),
+            detector_pixel_geometry=PixelGeometry(width_m=55e-6, height_m=55e-6),
+        ).object_plane_pixel_geometry
+        assert body['object_plane_pixel_width_m'] == pytest.approx(pitch.width_m)
+        assert body['object_plane_pixel_height_m'] == pytest.approx(pitch.height_m)
+
+    assert near_body['object_plane_pixel_width_m'] != pytest.approx(
+        unrecorded_body['object_plane_pixel_width_m']
+    )
+
+
 async def test_derived_from_edges_carry_the_target_name(
     app_client: AsyncClient,
     db_engine: AsyncEngine,

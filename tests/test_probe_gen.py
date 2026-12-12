@@ -1,6 +1,7 @@
 """Unit tests for probe generation functions in ptychodus.api.simulate.probe."""
 
 from typing import Any
+import functools
 import math
 
 import numpy
@@ -28,7 +29,9 @@ from ptychodus.api.simulate.probe import (
     ProbeDerivativeStrategy,
     ProbeModeDecayType,
     ProbeMomentPolynomialStrategy,
+    _annulus_coverage,
     _gram_schmidt,
+    _interval_coverage,
     GaussianSchellStrategy,
     IncoherentModeStrategy,
     KirkpatrickBaezMirror,
@@ -50,6 +53,7 @@ from ptychodus.api.simulate.probe import (
 )
 from ptychodus.api.propagate import (
     AngularSpectrumPropagator,
+    ExitWavePropagation,
     FresnelTransformPropagator,
     compute_far_field_pixel_geometry,
     PropagatorParameters,
@@ -204,11 +208,16 @@ def _probe_geometry(height_px: int = 16, width_px: int = 16) -> ProbeGeometry:
 _HG_GEOMETRY = ProbeGeometry(width_px=257, height_px=257, pixel_width_m=20e-9, pixel_height_m=20e-9)
 _HG_WAIST_X_M = 25 * 20e-9
 _HG_WAIST_Y_M = 15 * 20e-9
+_HG_WAVELENGTH_M = 1.0e-10
 
 
 def _hermite_gauss(modes: list[HermiteMode]) -> numpy.ndarray:
     return generate_hermite_gauss_probe(
-        _HG_GEOMETRY, modes, beam_waist_x_m=_HG_WAIST_X_M, beam_waist_y_m=_HG_WAIST_Y_M
+        _HG_GEOMETRY,
+        modes,
+        beam_waist_x_m=_HG_WAIST_X_M,
+        beam_waist_y_m=_HG_WAIST_Y_M,
+        photon_wavelength_m=_HG_WAVELENGTH_M,
     ).get_array()[0]
 
 
@@ -220,14 +229,22 @@ class TestGenerateHermiteGaussProbe:
     def test_returns_probe_with_input_pixel_geometry(self) -> None:
         geometry = _probe_geometry()
         result = generate_hermite_gauss_probe(
-            geometry, [HermiteMode(1.0, 0, 0)], beam_waist_x_m=1e-7, beam_waist_y_m=1e-7
+            geometry,
+            [HermiteMode(1.0, 0, 0)],
+            beam_waist_x_m=1e-7,
+            beam_waist_y_m=1e-7,
+            photon_wavelength_m=_HG_WAVELENGTH_M,
         )
         assert result.get_pixel_geometry() == geometry.get_pixel_geometry()
 
     def test_returns_probe_with_geometry_shape(self) -> None:
         geometry = _probe_geometry(height_px=12, width_px=20)
         result = generate_hermite_gauss_probe(
-            geometry, [HermiteMode(1.0, 1, 2)], beam_waist_x_m=1e-7, beam_waist_y_m=1e-7
+            geometry,
+            [HermiteMode(1.0, 1, 2)],
+            beam_waist_x_m=1e-7,
+            beam_waist_y_m=1e-7,
+            photon_wavelength_m=_HG_WAVELENGTH_M,
         )
         array = result.get_array()
         # Probe packs incoherent modes in a leading dim: (num_modes, height, width).
@@ -237,7 +254,11 @@ class TestGenerateHermiteGaussProbe:
     def test_empty_modes_returns_zero_probe(self) -> None:
         geometry = _probe_geometry()
         result = generate_hermite_gauss_probe(
-            geometry, [], beam_waist_x_m=1e-7, beam_waist_y_m=1e-7
+            geometry,
+            [],
+            beam_waist_x_m=1e-7,
+            beam_waist_y_m=1e-7,
+            photon_wavelength_m=_HG_WAVELENGTH_M,
         )
         array = result.get_array()
         assert array.shape[-2:] == (geometry.height_px, geometry.width_px)
@@ -298,7 +319,236 @@ class TestGenerateHermiteGaussProbe:
                 [HermiteMode(1.0, 0, 0)],
                 beam_waist_x_m=waist_x_m,
                 beam_waist_y_m=waist_y_m,
+                photon_wavelength_m=_HG_WAVELENGTH_M,
             )
+
+
+_HG_MIXED_MODES = [
+    HermiteMode(1.0, 0, 0),
+    HermiteMode(0.5j, 1, 0),
+    HermiteMode(-0.3 + 0.2j, 0, 2),
+    HermiteMode(0.4, 1, 1),
+]
+
+
+def _hermite_gauss_at(modes: list[HermiteMode], defocus_distance_m: float) -> numpy.ndarray:
+    return generate_hermite_gauss_probe(
+        _HG_GEOMETRY,
+        modes,
+        beam_waist_x_m=_HG_WAIST_X_M,
+        beam_waist_y_m=_HG_WAIST_Y_M,
+        photon_wavelength_m=_HG_WAVELENGTH_M,
+        defocus_distance_m=defocus_distance_m,
+    ).get_array()[0]
+
+
+def _rayleigh_range_m(beam_waist_m: float) -> float:
+    return PI * beam_waist_m**2 / _HG_WAVELENGTH_M
+
+
+class TestHermiteGaussPastTheWaist:
+    """The closed form a Hermite-Gauss superposition takes a defocus past its waist."""
+
+    # About one Rayleigh range of the narrower axis, either side of the focus.
+    @pytest.mark.parametrize('defocus_distance_m', [3.0e-3, -3.0e-3])
+    def test_it_is_the_waist_field_propagated(self, defocus_distance_m: float) -> None:
+        """Pins the curvature and the Gouy phase, signs included, on an astigmatic beam."""
+        waist = Probe(
+            array=_hermite_gauss_at(_HG_MIXED_MODES, 0.0),
+            pixel_geometry=_HG_GEOMETRY.get_pixel_geometry(),
+        )
+        propagated = propagate_probe(
+            waist,
+            photon_wavelength_m=_HG_WAVELENGTH_M,
+            propagation_distance_m=defocus_distance_m,
+        ).get_array()[0]
+
+        analytic = _hermite_gauss_at(_HG_MIXED_MODES, defocus_distance_m)
+
+        # The angular spectrum carries a piston the closed form leaves out.
+        overlap = numpy.vdot(analytic, propagated)
+        propagated *= numpy.conj(overlap) / abs(overlap)
+        # The paraxial error is about k theta**4 z / 8, some 1e-9 rad at these waists, and
+        # the beam stays well inside the periodic grid; 1e-6 of the peak bounds both.
+        numpy.testing.assert_allclose(
+            analytic, propagated, rtol=0.0, atol=1e-6 * numpy.abs(analytic).max()
+        )
+
+    def test_the_fundamental_width_follows_the_rayleigh_range(self) -> None:
+        defocus_distance_m = 3.0e-3
+        intensity = numpy.abs(_hermite_gauss_at([HermiteMode(1.0, 0, 0)], defocus_distance_m)) ** 2
+        moments = compute_intensity_moments(intensity)
+
+        for variance_px2, waist_m in (
+            (moments.covariance_xx_px2, _HG_WAIST_X_M),
+            (moments.covariance_yy_px2, _HG_WAIST_Y_M),
+        ):
+            width_m = waist_m * math.hypot(1.0, defocus_distance_m / _rayleigh_range_m(waist_m))
+            # The 1/e**2 radius is twice the intensity's standard deviation.
+            assert 2.0 * math.sqrt(float(variance_px2)) * 20e-9 == pytest.approx(width_m, rel=1e-4)
+
+    def test_every_mode_keeps_its_power(self) -> None:
+        at_waist = _power(_hermite_gauss_at(_HG_MIXED_MODES, 0.0))
+
+        assert _power(_hermite_gauss_at(_HG_MIXED_MODES, 3.0e-3)) == pytest.approx(
+            at_waist, rel=1e-6
+        )
+
+    def test_a_curvature_the_grid_cannot_sample_warns(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A focus of half a pixel spreads faster than the probe pixels can follow."""
+        waist_m = 10e-9
+        geometry = ProbeGeometry(
+            width_px=64, height_px=64, pixel_width_m=20e-9, pixel_height_m=20e-9
+        )
+
+        with caplog.at_level('WARNING', logger='ptychodus.api.simulate.probe'):
+            generate_hermite_gauss_probe(
+                geometry,
+                [HermiteMode(1.0, 0, 0)],
+                beam_waist_x_m=waist_m,
+                beam_waist_y_m=waist_m,
+                photon_wavelength_m=_HG_WAVELENGTH_M,
+                defocus_distance_m=10.0 * PI * waist_m**2 / _HG_WAVELENGTH_M,
+            )
+
+        assert 'Defocus phase is aliased' in caplog.text
+        # A Gaussian beam is exact at any Fresnel number, so that check does not run.
+        assert 'Fresnel number' not in caplog.text
+
+
+_PUPIL_SIZE_PX = 129
+_PUPIL_CENTER_PX = _PUPIL_SIZE_PX // 2
+_DECIMAL_PIXEL_M = 1e-8
+_BINARY_PIXEL_M = 2.0**-27
+
+
+def _pupil_geometry(pixel_m: float) -> ProbeGeometry:
+    """Odd, so a flip is about the center pixel."""
+    return ProbeGeometry(
+        width_px=_PUPIL_SIZE_PX,
+        height_px=_PUPIL_SIZE_PX,
+        pixel_width_m=pixel_m,
+        pixel_height_m=pixel_m,
+    )
+
+
+def _disk(pixel_m: float, radius_m: float, num_subsamples_per_axis: int = 4) -> numpy.ndarray:
+    return generate_disk_probe(
+        _pupil_geometry(pixel_m),
+        radius_m=radius_m,
+        num_subsamples_per_axis=num_subsamples_per_axis,
+    ).get_array()[0]
+
+
+def _high_frequency_fraction(array: numpy.ndarray) -> float:
+    """The fraction of the power spectrum beyond half the Nyquist frequency on either axis."""
+    power = numpy.abs(numpy.fft.fft2(array)) ** 2
+    frequency = numpy.abs(numpy.fft.fftfreq(array.shape[-1]))
+    is_high = numpy.maximum(frequency[:, numpy.newaxis], frequency[numpy.newaxis, :]) > 0.25
+    return float(power[is_high].sum() / power.sum())
+
+
+class TestAntialiasedPupils:
+    """Hard-edged pupils are box filtered, so an edge pixel transmits its open fraction."""
+
+    @pytest.mark.parametrize(
+        ('position_px', 'expected'), [(0.0, 1.0), (4.0, 0.5), (3.75, 0.75), (4.5, 0.0), (6.0, 0.0)]
+    )
+    def test_an_interval_covers_each_pixel_by_its_overlap(
+        self, position_px: float, expected: float
+    ) -> None:
+        coverage = _interval_coverage(
+            numpy.array([position_px, -position_px]), half_width_m=4.0, pixel_size_m=1.0
+        )
+
+        numpy.testing.assert_allclose(coverage, expected)
+
+    def test_a_disk_transmits_its_area(self) -> None:
+        radius_m = 50 * _BINARY_PIXEL_M
+
+        area_m2 = _disk(_BINARY_PIXEL_M, radius_m).real.sum() * _BINARY_PIXEL_M**2
+
+        # Measured 9.8e-5 at four subsamples per axis, against 1.1e-3 point sampled.
+        assert area_m2 == pytest.approx(PI * radius_m**2, rel=2e-4)
+
+    def test_a_rim_pixel_on_the_axis_is_half_open(self) -> None:
+        """Its cell centers sit at odd eighths of a pixel, none on a whole-pixel circle."""
+        array = _disk(_BINARY_PIXEL_M, 50 * _BINARY_PIXEL_M)
+
+        assert array[_PUPIL_CENTER_PX, _PUPIL_CENTER_PX + 50] == 0.5
+        assert array[_PUPIL_CENTER_PX - 50, _PUPIL_CENTER_PX] == 0.5
+
+    def test_a_disk_is_symmetric_about_its_center_pixel(self) -> None:
+        array = _disk(_DECIMAL_PIXEL_M, 4.37e-7)
+
+        numpy.testing.assert_array_equal(array, array[::-1, :])
+        numpy.testing.assert_array_equal(array, array[:, ::-1])
+        numpy.testing.assert_array_equal(array, array.T)
+
+    def test_an_annulus_is_the_outer_disk_less_the_inner(self) -> None:
+        geometry = _pupil_geometry(_DECIMAL_PIXEL_M)
+        coords = geometry.get_transverse_coordinates()
+        coverage = functools.partial(
+            _annulus_coverage,
+            coords.x_m,
+            coords.y_m,
+            pixel_width_m=_DECIMAL_PIXEL_M,
+            pixel_height_m=_DECIMAL_PIXEL_M,
+            num_subsamples_per_axis=4,
+        )
+
+        annulus = coverage(outer_radius_m=5e-7, inner_radius_m=1.7e-7)
+        outer = coverage(outer_radius_m=5e-7)
+        inner = coverage(outer_radius_m=1.7e-7)
+
+        # A cell center exactly on the inner rim belongs to both, which these radii avoid.
+        numpy.testing.assert_allclose(annulus, outer - inner, atol=1e-12)
+
+    def test_a_tiny_change_of_size_changes_the_edge_by_at_most_a_cell(self) -> None:
+        """On the decimal sizes whose edge pixels the point-sampled mask dropped."""
+        geometry = _pupil_geometry(_DECIMAL_PIXEL_M)
+        disk_change = _disk(_DECIMAL_PIXEL_M, 5e-7 * (1 + 1e-12)) - _disk(_DECIMAL_PIXEL_M, 5e-7)
+        rectangle_change = (
+            generate_rectangular_probe(
+                geometry, width_m=9.6e-7 * (1 + 1e-12), height_m=2.4e-7 * (1 + 1e-12)
+            ).get_array()
+            - generate_rectangular_probe(geometry, width_m=9.6e-7, height_m=2.4e-7).get_array()
+        )
+
+        assert numpy.abs(disk_change).max() <= 1 / 16
+        assert numpy.abs(rectangle_change).max() <= 1e-9
+
+    def test_one_subsample_is_the_point_sampled_disk(self) -> None:
+        coords = _pupil_geometry(_DECIMAL_PIXEL_M).get_transverse_coordinates()
+
+        array = _disk(_DECIMAL_PIXEL_M, 5e-7, num_subsamples_per_axis=1)
+
+        numpy.testing.assert_array_equal(array, (coords.position_r_m <= 5e-7).astype(complex))
+
+    def test_box_filtering_suppresses_high_frequencies(self) -> None:
+        point_sampled = _high_frequency_fraction(_disk(_DECIMAL_PIXEL_M, 5e-7, 1))
+        box_filtered = _high_frequency_fraction(_disk(_DECIMAL_PIXEL_M, 5e-7, 4))
+
+        # Measured 2.43e-3 against 6.45e-3; the rest is the disk's own spectrum.
+        assert box_filtered < 0.4 * point_sampled
+
+    @pytest.mark.parametrize(
+        'pixel_m', [_DECIMAL_PIXEL_M, _BINARY_PIXEL_M], ids=['decimal', 'binary']
+    )
+    def test_a_unit_zernike_expansion_is_the_disk(self, pixel_m: float) -> None:
+        geometry = _pupil_geometry(pixel_m)
+        radius_m = 5e-7 if pixel_m == _DECIMAL_PIXEL_M else 50 * pixel_m
+
+        zernike = generate_zernike_probe(geometry, [ZernikeMode(1.0, 0, 0)], radius_m=radius_m)
+        disk = generate_disk_probe(geometry, radius_m=radius_m)
+
+        numpy.testing.assert_array_equal(zernike.get_array(), disk.get_array())
+
+    def test_a_zero_subsample_count_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='at least one'):
+            _disk(_DECIMAL_PIXEL_M, 5e-7, num_subsamples_per_axis=0)
 
 
 # ---------------------------------------------------------------------------
@@ -696,7 +946,7 @@ class TestGenerateAveragePatternProbeWithoutDetectorPitch:
                 bad_pixels=numpy.zeros((_BACKPROP_NUM_PX, _BACKPROP_NUM_PX), dtype=bool),
                 photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
                 detector_distance_m=_BACKPROP_DISTANCE_M,
-                far_field=False,
+                exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
             )
 
 
@@ -715,7 +965,7 @@ class TestGenerateAveragePatternProbeNearField:
             _assembled_data(patterns),
             photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
             detector_distance_m=_BACKPROP_DISTANCE_M,
-            far_field=False,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
         )
 
         assert result.get_pixel_geometry() == geometry.get_pixel_geometry()
@@ -734,7 +984,7 @@ class TestGenerateAveragePatternProbeNearField:
             _assembled_data(patterns),
             photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
             detector_distance_m=_BACKPROP_DISTANCE_M,
-            far_field=False,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
         )
 
     def test_matches_a_directly_constructed_angular_spectrum_propagator(self) -> None:
@@ -749,7 +999,7 @@ class TestGenerateAveragePatternProbeNearField:
             _assembled_data(patterns),
             photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
             detector_distance_m=_BACKPROP_DISTANCE_M,
-            far_field=False,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
         )
 
         params = PropagatorParameters(
@@ -768,13 +1018,118 @@ class TestGenerateAveragePatternProbeNearField:
         numpy.testing.assert_allclose(result.get_array()[0], expected, rtol=1e-12)
 
     def test_the_far_field_path_is_unchanged_by_default(self) -> None:
-        """far_field defaults to True, so existing callers keep the Fraunhofer check."""
+        """Fraunhofer is the default, so existing callers keep the Fourier-pitch check."""
         patterns = numpy.ones((1, _BACKPROP_NUM_PX, _BACKPROP_NUM_PX))
 
         with pytest.raises(ValueError, match='does not match'):
             _average_pattern_probe(
                 _near_field_sample_geometry(),
                 _assembled_data(patterns),
+                photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
+                detector_distance_m=_BACKPROP_DISTANCE_M,
+            )
+
+    def test_the_fresnel_transform_takes_the_fourier_path(self) -> None:
+        """The Fresnel transform's quadratic phases belong to the propagator rather than
+        the probe, so its estimate is Fraunhofer's, pitch check included."""
+        rng = numpy.random.default_rng(8)
+        patterns = rng.random((3, _BACKPROP_NUM_PX, _BACKPROP_NUM_PX))
+        fraunhofer, fresnel = (
+            _average_pattern_probe(
+                _sample_plane_geometry(),
+                _assembled_data(patterns),
+                photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
+                detector_distance_m=_BACKPROP_DISTANCE_M,
+                exit_wave_propagation=exit_wave_propagation,
+            )
+            for exit_wave_propagation in (
+                ExitWavePropagation.FRAUNHOFER,
+                ExitWavePropagation.FRESNEL_TRANSFORM,
+            )
+        )
+
+        numpy.testing.assert_array_equal(fresnel.get_array(), fraunhofer.get_array())
+
+
+def _binned_geometry(geometry: ProbeGeometry, pitch_divisor: int) -> ProbeGeometry:
+    """The wave grid of a binning factor of 2 over *geometry*."""
+    return ProbeGeometry(
+        width_px=2 * geometry.width_px,
+        height_px=2 * geometry.height_px,
+        pixel_width_m=geometry.pixel_width_m / pitch_divisor,
+        pixel_height_m=geometry.pixel_height_m / pitch_divisor,
+    )
+
+
+class TestGenerateAveragePatternProbeOnABinnedGrid:
+    """A probe grid twice the patterns: the wave grid of a forward model that bins the
+    simulated intensity, the patterns keeping their size."""
+
+    def _patterns(self) -> numpy.ndarray:
+        coord = numpy.arange(_BACKPROP_NUM_PX) - _BACKPROP_NUM_PX // 2
+        envelope = numpy.exp(-(coord[:, None] ** 2 + coord[None, :] ** 2) / 100)
+        return envelope[numpy.newaxis]
+
+    def test_far_field_at_focus_is_the_pattern_grid_probe_zero_padded(self) -> None:
+        """Same pitch, a window twice as wide: the waist is unchanged, with no light added."""
+        data = _assembled_data(self._patterns())
+        common: dict[str, Any] = dict(
+            photon_wavelength_m=_BACKPROP_WAVELENGTH_M, detector_distance_m=_BACKPROP_DISTANCE_M
+        )
+        native = _average_pattern_probe(_sample_plane_geometry(), data, **common)
+        binned_geometry = _binned_geometry(_sample_plane_geometry(), pitch_divisor=1)
+
+        binned = _average_pattern_probe(binned_geometry, data, **common)
+
+        quarter = _BACKPROP_NUM_PX // 2
+        expected = numpy.pad(native.get_array(), ((0, 0), (quarter, quarter), (quarter, quarter)))
+        numpy.testing.assert_array_equal(binned.get_array(), expected)
+        assert binned.get_pixel_geometry() == binned_geometry.get_pixel_geometry()
+
+    def test_far_field_defocus_conserves_the_photon_count_on_the_wide_grid(self) -> None:
+        patterns = self._patterns()
+
+        binned = _average_pattern_probe(
+            _binned_geometry(_sample_plane_geometry(), pitch_divisor=1),
+            _assembled_data(patterns),
+            photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
+            detector_distance_m=_BACKPROP_DISTANCE_M,
+            defocus_distance_m=2.0e-3,
+        )
+
+        assert binned.get_array().shape[-2:] == (2 * _BACKPROP_NUM_PX, 2 * _BACKPROP_NUM_PX)
+        assert intensity(binned.get_array()[0]).sum() == pytest.approx(patterns[0].sum(), rel=1e-9)
+
+    def test_angular_spectrum_lands_on_the_finer_pitch(self) -> None:
+        patterns = self._patterns()
+        binned_geometry = _binned_geometry(_near_field_sample_geometry(), pitch_divisor=2)
+
+        binned = _average_pattern_probe(
+            binned_geometry,
+            _assembled_data(patterns),
+            photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
+            detector_distance_m=_BACKPROP_DISTANCE_M,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+        )
+
+        assert binned.get_array().shape[-2:] == (2 * _BACKPROP_NUM_PX, 2 * _BACKPROP_NUM_PX)
+        assert binned.get_pixel_geometry() == binned_geometry.get_pixel_geometry()
+        # Spline resampling of a smooth field: the photon count to interpolation error.
+        assert intensity(binned.get_array()[0]).sum() == pytest.approx(patterns[0].sum(), rel=1e-3)
+
+    def test_a_grid_that_is_not_a_whole_multiple_raises(self) -> None:
+        geometry = _sample_plane_geometry()
+        uneven = ProbeGeometry(
+            width_px=_BACKPROP_NUM_PX * 3 // 2,
+            height_px=_BACKPROP_NUM_PX * 3 // 2,
+            pixel_width_m=geometry.pixel_width_m,
+            pixel_height_m=geometry.pixel_height_m,
+        )
+
+        with pytest.raises(ValueError, match='same whole factor'):
+            _average_pattern_probe(
+                uneven,
+                _assembled_data(self._patterns()),
                 photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
                 detector_distance_m=_BACKPROP_DISTANCE_M,
             )
@@ -815,16 +1170,27 @@ def _fzp_plane_pixel_geometry() -> PixelGeometry:
 
 
 def _zone_plate_annulus() -> numpy.ndarray:
-    """Boolean mask of the zone plate's open area, sampled on the FZP-plane grid."""
+    """The zone plate's open area on the FZP-plane grid, box-filtered as the generator does.
+
+    Each pixel is the fraction of its 4 x 4 cell centers inside the annulus, so edge pixels
+    are partly open; built here independently of the generator's own helper.
+    """
     fzp_pixel_geometry = _fzp_plane_pixel_geometry()
     coord = numpy.arange(_FZP_NUM_PX) - _FZP_NUM_PX // 2
-    radius_m = numpy.hypot(
-        fzp_pixel_geometry.width_m * coord[numpy.newaxis, :],
-        fzp_pixel_geometry.height_m * coord[:, numpy.newaxis],
-    )
-    return (radius_m <= _FZP_ZONE_PLATE.zone_plate_diameter_m / 2) & (
-        radius_m >= _FZP_ZONE_PLATE.central_beamstop_diameter_m / 2
-    )
+    offsets = (numpy.arange(4) + 0.5) / 4 - 0.5
+    coverage = numpy.zeros((_FZP_NUM_PX, _FZP_NUM_PX))
+
+    for dy in offsets:
+        for dx in offsets:
+            radius_m = numpy.hypot(
+                fzp_pixel_geometry.width_m * (coord[numpy.newaxis, :] + dx),
+                fzp_pixel_geometry.height_m * (coord[:, numpy.newaxis] + dy),
+            )
+            coverage += (radius_m <= _FZP_ZONE_PLATE.zone_plate_diameter_m / 2) & (
+                radius_m >= _FZP_ZONE_PLATE.central_beamstop_diameter_m / 2
+            )
+
+    return coverage / 16
 
 
 def _invert_onto_the_zone_plate_plane(
@@ -978,11 +1344,12 @@ class TestGenerateFresnelZonePlateProbe:
         numpy.testing.assert_allclose(recovered[1], recovered[0], atol=1e-12)
 
         # Guard against both inversions agreeing on something that is not the zone plate:
-        # the recovered field must be a unit-modulus annulus on the FZP grid.
+        # the recovered modulus must be the box-filtered annulus on the FZP grid.
         annulus = _zone_plate_annulus()
-        assert annulus.any() and not annulus.all(), 'Test precondition: grid straddles the optic'
-        numpy.testing.assert_allclose(numpy.abs(recovered[0][annulus]), 1.0, atol=1e-12)
-        numpy.testing.assert_allclose(numpy.abs(recovered[0][~annulus]), 0.0, atol=1e-12)
+        assert (
+            (annulus == 0).any() and (annulus == 1).any() and ((annulus > 0) & (annulus < 1)).any()
+        ), 'Test precondition: grid straddles the optic, edges included'
+        numpy.testing.assert_allclose(numpy.abs(recovered[0]), annulus, atol=1e-12)
 
     @pytest.mark.parametrize('defocus_distance_m', [0.0, -2 * _FZP_FOCAL_LENGTH_M])
     def test_conserves_energy_between_the_zone_plate_and_probe_planes(
@@ -990,10 +1357,10 @@ class TestGenerateFresnelZonePlateProbe:
     ) -> None:
         """The probe carries the photon count the zone plate transmits.
 
-        The transmission function is unit-modulus on the annulus and zero elsewhere, so
-        its bare sum is just the open pixel count, and propagation to the probe plane
-        must preserve it: field arrays hold photons per pixel, so a pitch change leaves
-        the plain sum alone. Which grid each direction outputs on is pinned by
+        The transmission function's modulus is the box-filtered annulus, so its bare
+        intensity sum is the sum of that coverage squared, and propagation to the probe
+        plane must preserve it: field arrays hold photons per pixel, so a pitch change
+        leaves the plain sum alone. Which grid each direction outputs on is pinned by
         :meth:`test_both_directions_invert_to_the_same_transmission_function`, whose
         inverse only lands back on a clean annulus for the right parameterization.
         """
@@ -1006,9 +1373,28 @@ class TestGenerateFresnelZonePlateProbe:
             defocus_distance_m=defocus_distance_m,
         )
 
-        open_pixel_count = _zone_plate_annulus().sum()
+        transmitted_counts = numpy.square(_zone_plate_annulus()).sum()
         probe_counts = intensity(probe.get_array()[0]).sum()
-        assert probe_counts == pytest.approx(open_pixel_count, rel=1e-9)
+        assert probe_counts == pytest.approx(transmitted_counts, rel=1e-9)
+
+    @pytest.mark.parametrize(
+        ('defocus_distance_m', 'is_aliased'),
+        # At the rim the residual chirp turns 0, 0.12 and 1.21 cycles per zone-plate sample,
+        # while the zone phase alone turns some 176.
+        [(0.0, False), (50e-6, False), (500e-6, True)],
+    )
+    def test_only_an_aliased_defocus_chirp_warns(
+        self, defocus_distance_m: float, is_aliased: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level('WARNING', logger='ptychodus.api.simulate.probe'):
+            generate_fresnel_zone_plate_probe(
+                _fzp_probe_geometry(),
+                _FZP_ZONE_PLATE,
+                photon_wavelength_m=_FZP_WAVELENGTH_M,
+                defocus_distance_m=defocus_distance_m,
+            )
+
+        assert ('defocus chirp aliases' in caplog.text) is is_aliased
 
     def test_zero_total_distance_raises(self) -> None:
         """``defocus = -f`` collapses the conjugate grid; it must not return NaNs."""
@@ -1397,7 +1783,11 @@ def _kb_mirrors(
 
 
 def _kb_pupil_mask(mirrors: KirkpatrickBaezMirrorPair, defocus_distance_m: float) -> numpy.ndarray:
-    """Rebuild the binary pupil the generator forms, for an energy-conservation reference."""
+    """Rebuild the pupil the generator forms, for an energy-conservation reference.
+
+    Each pixel is the exact fraction of its area inside the projected aperture, built here
+    independently of the generator's own helper.
+    """
     reference_distance_m = mirrors.get_reference_distance_m()
     pupil_pixel_geometry = compute_far_field_pixel_geometry(
         _kb_probe_geometry().get_pixel_geometry(),
@@ -1407,11 +1797,21 @@ def _kb_pupil_mask(mirrors: KirkpatrickBaezMirrorPair, defocus_distance_m: float
     )
     lx = pupil_pixel_geometry.width_m * (numpy.arange(_KB_NUM_PX) - _KB_NUM_PX // 2)
     ly = pupil_pixel_geometry.height_m * (numpy.arange(_KB_NUM_PX) - _KB_NUM_PX // 2)
-    yy, xx = numpy.meshgrid(ly, lx, indexing='ij')
-    return numpy.logical_and(
-        numpy.fabs(xx) <= mirrors.horizontal.get_numerical_aperture() * reference_distance_m,
-        numpy.fabs(yy) <= mirrors.vertical.get_numerical_aperture() * reference_distance_m,
+    half_x_m = mirrors.horizontal.get_numerical_aperture() * reference_distance_m
+    half_y_m = mirrors.vertical.get_numerical_aperture() * reference_distance_m
+    dx_m = pupil_pixel_geometry.width_m
+    dy_m = pupil_pixel_geometry.height_m
+    open_x = numpy.clip(
+        (numpy.minimum(lx + dx_m / 2, half_x_m) - numpy.maximum(lx - dx_m / 2, -half_x_m)) / dx_m,
+        0.0,
+        1.0,
     )
+    open_y = numpy.clip(
+        (numpy.minimum(ly + dy_m / 2, half_y_m) - numpy.maximum(ly - dy_m / 2, -half_y_m)) / dy_m,
+        0.0,
+        1.0,
+    )
+    return open_y[:, numpy.newaxis] * open_x[numpy.newaxis, :]
 
 
 def _interpolated_fwhm(profile: numpy.ndarray, pitch_m: float) -> float:
@@ -1649,15 +2049,16 @@ class TestGenerateKbMirrorProbe:
     ) -> None:
         """The probe carries the photon count the pupil transmits.
 
-        The pupil mask is unit-modulus where open and zero elsewhere, so its bare sum is
-        the open pixel count, and propagation to the probe plane must preserve it: field
-        arrays hold photons per pixel, so a pitch change leaves the plain sum alone. A
+        The pupil's modulus is each pixel's open fraction, so its bare intensity sum is the
+        sum of those fractions squared, and propagation to the probe plane must preserve
+        it: field arrays hold photons per pixel, so a pitch change leaves the plain sum
+        alone. A
         slip in the pitch selection no longer shows up as a scale error here; it shows
         up in :meth:`test_focus_width_matches_the_uniform_slit_prediction`, whose focus
         width is a physical length and so depends on the grid.
         """
         mirrors = _kb_mirrors(1.5e-3, 1.0e-3)
-        open_pixel_count = _kb_pupil_mask(mirrors, defocus_distance_m).sum()
+        transmitted_counts = numpy.square(_kb_pupil_mask(mirrors, defocus_distance_m)).sum()
 
         probe = generate_kb_mirror_probe(
             _kb_probe_geometry(),
@@ -1667,7 +2068,7 @@ class TestGenerateKbMirrorProbe:
         )
         probe_counts = intensity(probe.get_array()[0]).sum()
 
-        assert probe_counts == pytest.approx(open_pixel_count, rel=1e-9)
+        assert probe_counts == pytest.approx(transmitted_counts, rel=1e-9)
 
     def test_rejects_a_vanishing_propagation_distance(self) -> None:
         mirrors = _kb_mirrors()
@@ -1871,7 +2272,9 @@ def _fzp_probe_at_defocus(*, equivalent: bool) -> Probe:
     )
     return to_reconstruction_frame(
         probe,
-        far_field=not equivalent,
+        exit_wave_propagation=(
+            ExitWavePropagation.ANGULAR_SPECTRUM if equivalent else ExitWavePropagation.FRAUNHOFER
+        ),
         photon_wavelength_m=_FZP_WAVELENGTH_M,
         defocus_distance_m=_EQUIVALENT_FRAME_DEFOCUS_M,
     )
@@ -1886,7 +2289,9 @@ def _kb_probe_at_defocus(*, equivalent: bool) -> Probe:
     )
     return to_reconstruction_frame(
         probe,
-        far_field=not equivalent,
+        exit_wave_propagation=(
+            ExitWavePropagation.ANGULAR_SPECTRUM if equivalent else ExitWavePropagation.FRAUNHOFER
+        ),
         photon_wavelength_m=_KB_WAVELENGTH_M,
         defocus_distance_m=_EQUIVALENT_FRAME_DEFOCUS_M,
     )
@@ -1989,7 +2394,7 @@ class TestEquivalentFrame:
         probe = _fzp_probe_at_defocus(equivalent=False)
         unchanged = to_reconstruction_frame(
             probe,
-            far_field=True,
+            exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
             photon_wavelength_m=_FZP_WAVELENGTH_M,
             defocus_distance_m=_EQUIVALENT_FRAME_DEFOCUS_M,
         )
@@ -2622,7 +3027,11 @@ _SYMMETRIC_GENERATORS: dict[str, Any] = {
     ),
     'zernike': lambda g: generate_zernike_probe(g, [ZernikeMode(1.0, 0, 0)], radius_m=4.0e-8),
     'hermite_gauss': lambda g: generate_hermite_gauss_probe(
-        g, [HermiteMode(1.0, 0, 0)], beam_waist_x_m=3.0e-8, beam_waist_y_m=3.0e-8
+        g,
+        [HermiteMode(1.0, 0, 0)],
+        beam_waist_x_m=3.0e-8,
+        beam_waist_y_m=3.0e-8,
+        photon_wavelength_m=_HG_WAVELENGTH_M,
     ),
 }
 

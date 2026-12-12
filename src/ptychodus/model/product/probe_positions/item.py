@@ -57,6 +57,9 @@ class ProbePositionsRepositoryItem(ParameterGroup):
 
         self._add_group('builder', builder, observe=True)
 
+        self.discard_i0 = settings.discard_i0.copy()
+        self._add_parameter('discard_i0', self.discard_i0)
+
         self.expand_bbox = settings.expand_bbox.copy()
         self._add_parameter('expand_bbox', self.expand_bbox)
 
@@ -100,21 +103,22 @@ class ProbePositionsRepositoryItem(ParameterGroup):
     def _resolve_exit_transform(self) -> bool:
         """Re-resolve the exit-frame transform; return whether it changed.
 
-        Resolved only when the geometry or the propagation regime changes, so an
-        unsupported geometry is warned about once rather than on every metadata edit.
+        Resolved only when the geometry changes or the propagation enters or leaves near
+        field, so an unsupported geometry is warned about once rather than on every metadata
+        edit.
         """
         if self._metadata_item is None:
             return False
 
         geometry = self._metadata_item.get_scattering_geometry()
-        far_field = self._metadata_item.far_field.get_value()
-        key = (geometry, far_field)
+        near_field = self._metadata_item.get_exit_wave_propagation().is_near_field
+        key = (geometry, near_field)
 
         if key == self._exit_frame_key:
             return False
 
         self._exit_frame_key = key
-        transform = resolve_exit_frame_transform(geometry, far_field=far_field)
+        transform = resolve_exit_frame_transform(geometry, near_field=near_field)
         is_changed = transform != self._exit_transform
         self._exit_transform = transform
         return is_changed
@@ -183,6 +187,10 @@ class ProbePositionsRepositoryItem(ParameterGroup):
                 list(transform_probe_positions(probe_positions, self._exit_transform))
             )
 
+        if self.discard_i0.get_value() and probe_positions.get_i0() is not None:
+            logger.info('Discarding the I0 the probe positions carry.')
+            probe_positions = probe_positions.without_i0()
+
         # build() always returns a ProbePositionSequence, and the class has no
         # mutators, so there is nothing to defend against by copying. This path
         # runs once per reconstructor iteration; the old round-trip through
@@ -192,7 +200,7 @@ class ProbePositionsRepositoryItem(ParameterGroup):
         self.notify_observers()
 
     def _update(self, observable: Observable) -> None:
-        if observable is self._builder:
+        if observable is self._builder or observable is self.discard_i0:
             self._rebuild()
         elif observable is self._metadata_item:
             if self._resolve_exit_transform():

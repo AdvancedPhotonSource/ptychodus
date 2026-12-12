@@ -53,6 +53,7 @@ from ptychodus.api.plugins import PluginCatalog, PluginRegistry
 from ptychodus.api.preprocess.diffraction import BinningStep
 from ptychodus.api.probe import ProbeGeometry
 from ptychodus.api.probe_positions import ProbePositionSequence, calculate_probe_positions_geometry
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.scattering.frame import compute_exit_frame_transform
 from ptychodus.api.scattering.geometry import ScatteringGeometry
 
@@ -411,11 +412,13 @@ def main() -> int:
     wavelength_m = energy_eV_to_wavelength_m(energy_eV)
     moments = _correct_beam_decay(_accumulate(dataset, args.bin_size_px), positions)
     height_px, width_px = moments.mean_pattern.shape
-    probe_geometry = ProbeGeometry.from_far_field(
+    probe_geometry = ProbeGeometry.from_detector(
         pixel_geometry,
         ImageExtent(width_px=width_px, height_px=height_px),
+        exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
         wavelength_m=wavelength_m,
-        distance_m=distance_m,
+        detector_distance_m=distance_m,
+        magnification=1.0,
     )
     transform = estimate_parallax_transform(
         moments,

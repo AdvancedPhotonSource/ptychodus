@@ -25,6 +25,7 @@ from ptychodus.api.probe import Probe, ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.plugins import PluginCatalog, PluginRegistry
 from ptychodus.api.product import Product, ProductMetadata
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.simulate.diffraction import generate_diffraction_data
 from ptychodus.api.simulate.object import (
     ObjectGenerator,
@@ -542,11 +543,11 @@ class _StubProvider(ObjectGeometryProvider):
         self,
         positions: Sequence[ProbePosition],
         *,
-        far_field: bool = True,
+        exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
         assembled_data: AssembledDiffractionData | None = None,
     ) -> None:
         self._positions = positions
-        self._far_field = far_field
+        self._exit_wave_propagation = exit_wave_propagation
         self._assembled_data = assembled_data
 
     def get_assembled_data(self) -> AssembledDiffractionData | None:
@@ -579,8 +580,8 @@ class _StubProvider(ObjectGeometryProvider):
         return _DETECTOR_DISTANCE_M
 
     @property
-    def far_field(self) -> bool:
-        return self._far_field
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        return self._exit_wave_propagation
 
     def get_probe_positions(self) -> Sequence[ProbePosition]:
         return self._positions
@@ -645,14 +646,18 @@ def test_builder_passes_its_regularization_through(phase_scan: _Scan) -> None:
 def test_near_field_builds_a_uniform_object_without_reading_the_data(
     phase_scan: _Scan, caplog: pytest.LogCaptureFixture
 ) -> None:
-    provider = _StubProvider(phase_scan.positions, far_field=False, assembled_data=phase_scan.data)
+    provider = _StubProvider(
+        phase_scan.positions,
+        exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+        assembled_data=phase_scan.data,
+    )
     provider.get_assembled_data = MagicMock(return_value=phase_scan.data)  # type: ignore[method-assign]
     builder = _builder('stxm_dpc', _settings())
 
     with caplog.at_level('WARNING'):
         array = builder.build(provider, []).get_array()
 
-    assert 'needs far-field data' in caplog.text
+    assert 'needs Fourier-plane data' in caplog.text
     # The builder's padding surrounds the generated canvas with zeros.
     generated = array[array != 0]
     numpy.testing.assert_allclose(generated, generated[0])
@@ -771,6 +776,27 @@ def test_a_probe_sets_the_support_but_not_the_values(phase_scan: _Scan) -> None:
         interpolate_position_values(
             _GEOMETRY, positions, values, probes=probes, support_fraction=0.0
         )
+
+
+def test_a_probe_reaching_past_the_positions_leaves_the_phase_inside_them(
+    phase_scan: _Scan,
+) -> None:
+    """A wide footprint illuminates a margin no centroid measured; integrating the gradient
+    carried into it from the edge would put a ramp across the whole phase."""
+    positions = ProbePositionSequence(phase_scan.positions)
+    _, hull = interpolate_position_values(_GEOMETRY, positions, numpy.zeros(len(positions)))
+    wide = _gaussian_probe(40, 5.0)
+
+    bare = numpy.angle(_recover(phase_scan.data, phase_scan.positions).get_array()[0])
+    probed = numpy.angle(
+        _recover(
+            phase_scan.data, phase_scan.positions, probe=wide, correct_shadow=False
+        ).get_array()[0]
+    )
+
+    difference = (probed - bare)[hull]
+    # Only the reference offset may differ.
+    assert numpy.ptp(difference) < 1e-9
 
 
 def test_the_incident_photon_count_gives_an_absolute_transmission(absorbing_scan: _Scan) -> None:

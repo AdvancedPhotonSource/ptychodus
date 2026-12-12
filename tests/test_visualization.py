@@ -405,6 +405,12 @@ class TestComplexComponent:
         result = ComplexComponent.UNWRAPPED_PHASE_RAD.extract_component(arr)
         assert result.shape == arr.shape
 
+    def test_unwrapped_phase_rad_leaves_non_finite_values_nan(self):
+        arr = numpy.exp(1j * numpy.tile(numpy.linspace(0.0, 20.0, 32), (8, 1)))
+        arr[2, 5] = numpy.nan
+        result = ComplexComponent.UNWRAPPED_PHASE_RAD.extract_component(arr)
+        assert numpy.argwhere(numpy.isnan(result)).tolist() == [[2, 5]]
+
     def test_is_cyclic_only_for_phase(self):
         assert ComplexComponent.PHASE_RAD.is_cyclic is True
         for comp in ComplexComponent:

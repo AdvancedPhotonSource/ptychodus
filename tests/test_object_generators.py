@@ -23,6 +23,7 @@ from ptychodus.api.geometry import GeometryNotDefinedError, PixelGeometry
 from ptychodus.api.object import Object, ObjectCenter, ObjectGeometry, ObjectGeometryProvider
 from ptychodus.api.plugins import PluginList, PluginRegistry
 from ptychodus.api.probe_positions import ProbePosition
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.simulate.object import ObjectGenerator, pad_object
 from ptychodus.model.plugins import PluginChooser
 from ptychodus.model.settings import SettingsRegistry
@@ -55,8 +56,8 @@ class _Provider(ObjectGeometryProvider):
         return 1.0
 
     @property
-    def far_field(self) -> bool:
-        return True
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        return ExitWavePropagation.FRAUNHOFER
 
     def get_probe_positions(self) -> Sequence[ProbePosition]:
         return ()

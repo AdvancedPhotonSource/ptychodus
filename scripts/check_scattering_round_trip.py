@@ -61,6 +61,7 @@ from ptychodus.api.object import (
 from ptychodus.api.probe import ProbeEnsemble, ProbeGeometry
 from ptychodus.api.probe_positions import ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.scattering.frame import compute_exit_frame_transform
 from ptychodus.api.scattering.geometry import ScatteringGeometry
 from ptychodus.api.simulate.diffraction import generate_scattering_data
@@ -168,11 +169,13 @@ def _simulate(
     """The patterns, the exit-frame truth, and the lab-frame initial product."""
     rng = numpy.random.default_rng(args.seed)
     wavelength_m = energy_eV_to_wavelength_m(args.photon_energy_eV)
-    probe_geometry = ProbeGeometry.from_far_field(
+    probe_geometry = ProbeGeometry.from_detector(
         PixelGeometry(width_m=args.detector_pixel_size_m, height_m=args.detector_pixel_size_m),
         ImageExtent(width_px=args.detector_px, height_px=args.detector_px),
+        exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
         wavelength_m=wavelength_m,
-        distance_m=args.detector_distance_m,
+        detector_distance_m=args.detector_distance_m,
+        magnification=1.0,
     )
     pixel_m = probe_geometry.pixel_width_m
     probe = generate_super_gaussian_probe(

@@ -16,13 +16,26 @@ import shutil
 from pathlib import Path
 from typing import Literal
 
+import numpy
 import pytest
 
 pytest.importorskip('ptychi')
 
 from ptychodus.api.devices import Device  # noqa: E402
 from ptychodus.api.exit_codes import ExitCode  # noqa: E402
-from ptychodus.api.object import compute_uniform_layer_spacing_m  # noqa: E402
+from ptychodus.api.geometry import PixelGeometry  # noqa: E402
+from ptychodus.api.io import save_product  # noqa: E402
+from ptychodus.api.object import (  # noqa: E402
+    Object,
+    ObjectCenter,
+    ObjectGeometry,
+    compute_uniform_layer_spacing_m,
+)
+from ptychodus.api.plugins import PluginRegistry  # noqa: E402
+from ptychodus.api.probe import ProbeEnsemble  # noqa: E402
+from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence  # noqa: E402
+from ptychodus.api.product import Product, ProductMetadata  # noqa: E402
+from ptychodus.api.propagate import ExitWavePropagation  # noqa: E402
 from ptychodus.cli import reconstruct_batch_lamni  # noqa: E402
 from ptychodus.cli._batch_lamni_settings import (  # noqa: E402
     Batch,
@@ -73,7 +86,7 @@ def test_a_minimal_file_is_valid_and_every_other_section_defaults() -> None:
     assert settings.paths.experiment_folder == Path('/experiment')
     assert settings.initial_probe.probe_source == 'average_pattern'
     assert settings.initial_object.object_source == 'simulated'
-    assert settings.initial_object.num_slices == 1
+    assert settings.initial_object.num_layers == 1
     assert settings.positions.affine_matrix is None
     assert settings.misc.save_diffraction
 
@@ -141,6 +154,7 @@ def test_the_average_pattern_probe_is_the_standard_drivers() -> None:
 
     import numpy
 
+    from ptychodus.api.accumulate import compute_diffraction_moments
     from ptychodus.api.assemble import AssembledDiffractionData
     from ptychodus.api.geometry import PixelGeometry
     from ptychodus.api.plugins import PluginRegistry
@@ -154,13 +168,23 @@ def test_the_average_pattern_probe_is_the_standard_drivers() -> None:
     data = AssembledDiffractionData(
         numpy.arange(6), patterns, PixelGeometry(75e-6, 75e-6), numpy.zeros((32, 32), bool)
     )
-    geometry = ProbeGeometry.from_far_field(
-        data.get_pixel_geometry(), data.get_image_extent(), wavelength_m=1.24e-10, distance_m=2.0
+    geometry = ProbeGeometry.from_detector(
+        data.get_pixel_geometry(),
+        data.get_image_extent(),
+        exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
+        wavelength_m=1.24e-10,
+        detector_distance_m=2.0,
+        magnification=1.0,
     )
+    moments = compute_diffraction_moments(
+        data.get_indexes(), data.get_patterns(), bad_pixels=data.get_bad_pixels()
+    )
+    assert moments is not None
     common = dict(
+        detector_pixel_geometry=data.get_pixel_geometry(),
         photon_wavelength_m=1.24e-10,
         detector_distance_m=2.0,
-        far_field=True,
+        exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
         focus_object_distance_m=-5e-4,
         probe_photon_count=1.0e6,
     )
@@ -169,7 +193,7 @@ def test_the_average_pattern_probe_is_the_standard_drivers() -> None:
         _settings(),
         PluginRegistry.load_plugins(),
         geometry,
-        data,
+        moments,
         num_positions=6,
         rng=numpy.random.default_rng(1),
         **common,  # type: ignore[arg-type]
@@ -177,7 +201,7 @@ def test_the_average_pattern_probe_is_the_standard_drivers() -> None:
     standard = generate_average_pattern_initial_probe(
         logging.getLogger(__name__),
         geometry,
-        data,
+        moments,
         **common,  # type: ignore[arg-type]
     )
 
@@ -213,32 +237,179 @@ def test_the_warm_start_sources_are_independent() -> None:
 
 
 def test_multislice_requires_a_positive_thickness() -> None:
-    """Zero thickness is a legal object whose slices all sit at one depth.
+    """Zero thickness is a legal object whose layers all sit at one depth.
 
     ``compute_uniform_layer_spacing_m`` returns the right number of zero-width gaps, so
     nothing downstream can tell that apart from a real depth grid: the run would be
-    multislice in name with no propagation between slices. Refuse it instead.
+    multislice in name with no propagation between layers. Refuse it instead.
     """
     with pytest.raises(ValueError):
-        _settings('initial_object:\n  num_slices: 3\n')
+        _settings('initial_object:\n  num_layers: 3\n')
 
     with pytest.raises(ValueError):
-        _settings('initial_object:\n  num_slices: 3\n  object_thickness_m: 0.0\n')
+        _settings('initial_object:\n  num_layers: 3\n  total_thickness_m: 0.0\n')
 
 
-def test_a_single_slice_needs_no_thickness() -> None:
-    assert _settings('initial_object:\n  num_slices: 1\n').initial_object.num_slices == 1
+def test_a_single_layer_needs_no_thickness() -> None:
+    assert _settings('initial_object:\n  num_layers: 1\n').initial_object.num_layers == 1
+
+
+def test_a_thickness_without_layers_is_refused() -> None:
+    # One layer spans no depth, so the thickness would be silently ignored.
+    with pytest.raises(ValueError, match='needs num_layers > 1'):
+        _settings('initial_object:\n  total_thickness_m: 1.0e-06\n')
+
+
+@pytest.mark.parametrize(
+    ('retired', 'replacement'),
+    [('num_slices: 3', 'num_layers'), ('object_thickness_m: 1.0e-06', 'total_thickness_m')],
+)
+def test_a_retired_key_is_refused_with_its_replacement(retired: str, replacement: str) -> None:
+    with pytest.raises(ValueError, match=f'is now {replacement}'):
+        _settings(f'initial_object:\n  {retired}\n')
 
 
 def test_the_depth_grid_spans_the_requested_thickness() -> None:
-    settings = _settings('initial_object:\n  num_slices: 4\n  object_thickness_m: 1.2e-06\n')
+    settings = _settings('initial_object:\n  num_layers: 4\n  total_thickness_m: 1.2e-06\n')
     spacing_m = compute_uniform_layer_spacing_m(
-        settings.initial_object.object_thickness_m or 0.0,
-        settings.initial_object.num_slices,
+        settings.initial_object.total_thickness_m or 0.0,
+        settings.initial_object.num_layers,
     )
 
-    assert len(spacing_m) == settings.initial_object.num_slices - 1
+    assert len(spacing_m) == settings.initial_object.num_layers - 1
     assert sum(spacing_m) == pytest.approx(1.2e-06)
+
+
+class TestInitialObject:
+    """The initial object keeps the transmission it starts from, however it is layered."""
+
+    _PIXEL_M = 10.0e-9
+    _GEOMETRY = ObjectGeometry(
+        width_px=24,
+        height_px=16,
+        pixel_width_m=_PIXEL_M,
+        pixel_height_m=_PIXEL_M,
+        center_x_m=0.0,
+        center_y_m=0.0,
+    )
+
+    def _build(self, body: str, transmission: float = 0.8) -> Object:
+        from ptychodus.cli._batch_lamni_scan import _build_initial_object
+
+        return _build_initial_object(
+            _settings(body), PluginRegistry.load_plugins(), self._GEOMETRY, transmission
+        )
+
+    def _file_object(self, array: numpy.ndarray, layer_spacing_m: list[float]) -> Object:
+        return Object(
+            array=array.astype(numpy.complex64),
+            pixel_geometry=PixelGeometry(width_m=self._PIXEL_M, height_m=self._PIXEL_M),
+            center=ObjectCenter(x_m=0.0, y_m=0.0),
+            layer_spacing_m=layer_spacing_m,
+        )
+
+    def _write_product(self, path: Path, object_: Object) -> Path:
+        save_product(
+            path,
+            Product(
+                metadata=ProductMetadata(
+                    name='warm',
+                    comments='',
+                    detector_distance_m=3.0,
+                    photon_energy_eV=8800.0,
+                    probe_photon_count=1.0,
+                    exposure_time_s=1.0,
+                    mass_attenuation_m2_per_kg=0.0,
+                    tomography_angle_deg=0.0,
+                ),
+                probe_positions=ProbePositionSequence([ProbePosition(index=0, x_m=0.0, y_m=0.0)]),
+                probes=ProbeEnsemble(
+                    array=numpy.ones((1, 1, 4, 4), dtype=numpy.complex64),
+                    opr_weights=None,
+                    pixel_geometry=PixelGeometry(width_m=self._PIXEL_M, height_m=self._PIXEL_M),
+                ),
+                object_=object_,
+                losses=[],
+            ),
+        )
+        return path
+
+    def test_a_cold_start_splits_the_measured_transmission_among_its_layers(self) -> None:
+        object_ = self._build('initial_object:\n  num_layers: 4\n  total_thickness_m: 3.0e-06\n')
+
+        assert object_.num_layers == 4
+        numpy.testing.assert_allclose(object_.layer_spacing_m, [1.0e-06] * 3)
+        # The whole stack transmits what the patterns imply, not 0.8 ** 4.
+        numpy.testing.assert_allclose(numpy.abs(object_.get_layers_flattened()), 0.8, rtol=1e-5)
+
+    def test_a_single_layer_cold_start_is_the_uniform_object(self) -> None:
+        object_ = self._build('')
+
+        assert object_.num_layers == 1
+        numpy.testing.assert_allclose(numpy.abs(object_.get_array()), 0.8, rtol=1e-6)
+
+    def test_a_warm_start_keeps_the_depths_its_file_records(self, tmp_path: Path) -> None:
+        rng = numpy.random.default_rng(0)
+        layers = numpy.exp(1j * rng.uniform(-0.3, 0.3, (3, 16, 24))) * 0.9
+        source = self._file_object(layers, [1.0e-06, 3.0e-06])
+        path = self._write_product(tmp_path / 'warm.h5', source)
+
+        object_ = self._build(
+            f'initial_object:\n  object_source: file\n  object_from_file:\n    file_path: {path}\n'
+            '  num_layers: 2\n  total_thickness_m: 2.0e-06\n'
+        )
+
+        assert object_.num_layers == 2
+        numpy.testing.assert_allclose(object_.layer_spacing_m, [2.0e-06])
+        numpy.testing.assert_allclose(
+            object_.get_layers_flattened(), source.get_layers_flattened(), rtol=1e-4, atol=1e-5
+        )
+
+    def test_a_warm_start_on_the_requested_grid_is_unchanged(self, tmp_path: Path) -> None:
+        rng = numpy.random.default_rng(1)
+        layers = numpy.exp(1j * rng.uniform(-0.3, 0.3, (2, 16, 24)))
+        source = self._file_object(layers, [2.0e-06])
+        path = self._write_product(tmp_path / 'warm.h5', source)
+
+        object_ = self._build(
+            f'initial_object:\n  object_source: file\n  object_from_file:\n    file_path: {path}\n'
+            '  num_layers: 2\n  total_thickness_m: 2.0e-06\n'
+        )
+
+        numpy.testing.assert_array_equal(object_.get_array(), source.get_array())
+
+    def test_a_warm_start_without_depths_is_spread_over_the_thickness(self, tmp_path: Path) -> None:
+        rng = numpy.random.default_rng(2)
+        layers = numpy.exp(1j * rng.uniform(-0.3, 0.3, (4, 16, 24))) * 0.95
+        path = tmp_path / 'warm.npy'
+        numpy.save(path, layers.astype(numpy.complex64))
+
+        object_ = self._build(
+            f'initial_object:\n  object_source: file\n  object_from_file:\n    file_path: {path}\n'
+            '    file_type: NPY\n  num_layers: 2\n  total_thickness_m: 2.0e-06\n'
+        )
+
+        assert object_.num_layers == 2
+        numpy.testing.assert_allclose(
+            object_.get_layers_flattened(), numpy.prod(layers, axis=0), rtol=1e-4, atol=1e-5
+        )
+
+    def test_a_wrapped_warm_start_gains_no_fractional_wraps(self, tmp_path: Path) -> None:
+        # A single layer whose phase ramps through several turns, split into three.
+        ramp_rad = numpy.tile(numpy.linspace(0.0, 12.0, 24), (16, 1))
+        source = self._file_object(numpy.exp(1j * ramp_rad)[numpy.newaxis], [])
+        path = self._write_product(tmp_path / 'warm.h5', source)
+
+        object_ = self._build(
+            f'initial_object:\n  object_source: file\n  object_from_file:\n    file_path: {path}\n'
+            '  num_layers: 3\n  total_thickness_m: 2.0e-06\n'
+        )
+
+        for number in range(3):
+            steps_rad = numpy.diff(numpy.unwrap(numpy.angle(object_.get_layer(number)), axis=1))
+            # Each layer advances smoothly by a third of the ramp; a wrapped split would
+            # jump by 2 pi / 3 wherever the source wrapped.
+            numpy.testing.assert_allclose(steps_rad, 12.0 / 23 / 3, atol=1e-3)
 
 
 # --- the affine matrix -----------------------------------------------------------------
@@ -530,8 +701,8 @@ initial_probe:
     file_path: /probe.h5
   num_probe_modes: 4
 initial_object:
-  num_slices: 3
-  object_thickness_m: 1.5e-06
+  num_layers: 3
+  total_thickness_m: 1.5e-06
 positions:
   affine_matrix: [[1.0, 0.0, 3.0], [0.0, 1.0, -4.0]]
 metadata_overrides:
@@ -584,31 +755,60 @@ def test_every_exported_name_resolves() -> None:
         assert hasattr(reconstruct_batch_lamni, name), name
 
 
-class TestNearFieldOverrides:
-    """The batch path declares the regime in its settings file, and defaults to far field."""
+class TestExitWavePropagationOverrides:
+    """The batch path declares the exit-wave propagation in its settings file."""
 
     def test_both_keys_default_to_unset(self) -> None:
-        # None, not False: an existing batch file stays exactly as far field as it was.
+        # Unset defers to the diffraction file, then to Fraunhofer.
         overrides = _settings().metadata_overrides
 
-        assert overrides.far_field is None
+        assert overrides.exit_wave_propagation is None
         assert overrides.focus_object_distance_m is None
 
     def test_the_keys_round_trip_through_yaml(self) -> None:
         settings = _settings("""
 metadata_overrides:
-  far_field: false
+  exit_wave_propagation: angular_spectrum
   focus_object_distance_m: -0.0008
 """)
 
-        assert settings.metadata_overrides.far_field is False
+        assert (
+            settings.metadata_overrides.exit_wave_propagation
+            is ExitWavePropagation.ANGULAR_SPECTRUM
+        )
         assert settings.metadata_overrides.focus_object_distance_m == pytest.approx(-8.0e-4)
 
-    def test_no_defocus_is_preset(self) -> None:
-        """Unset, the focus is estimated per scan in far field and required in near field."""
+    def test_the_fresnel_transform_is_read_as_the_enum(self) -> None:
         settings = _settings("""
 metadata_overrides:
+  exit_wave_propagation: fresnel_transform
+""")
+
+        assert (
+            settings.metadata_overrides.exit_wave_propagation
+            is ExitWavePropagation.FRESNEL_TRANSFORM
+        )
+
+    def test_an_unknown_propagation_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match='exit_wave_propagation'):
+            _settings("""
+metadata_overrides:
+  exit_wave_propagation: near
+""")
+
+    def test_the_far_field_key_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match='far_field'):
+            _settings("""
+metadata_overrides:
   far_field: false
+""")
+
+    def test_no_defocus_is_preset(self) -> None:
+        """Unset, the focus is estimated per scan, except under the angular spectrum, which
+        requires it."""
+        settings = _settings("""
+metadata_overrides:
+  exit_wave_propagation: angular_spectrum
 """)
 
         assert settings.metadata_overrides.focus_object_distance_m is None

@@ -88,12 +88,13 @@ def compute_exit_frame_transform(
 
 
 def resolve_exit_frame_transform(
-    geometry: ScatteringGeometry, *, far_field: bool, grazing_sine_floor: float = 1.0e-6
+    geometry: ScatteringGeometry, *, near_field: bool, grazing_sine_floor: float = 1.0e-6
 ) -> AffineTransform:
     """The map from probe positions to the exit frame, or the identity where it is undefined.
 
-    The exit frame is defined for an off-axis geometry in far field with neither beam
-    grazing the surface; there this is :func:`compute_exit_frame_transform`.
+    The exit frame is defined for an off-axis geometry under Fraunhofer or Fresnel-transform
+    propagation with neither beam grazing the surface; there this is
+    :func:`compute_exit_frame_transform`.
     A forward geometry is the identity. Anything else is logged as a warning, naming the
     issue, and is also the identity, so the positions stay as the scan recorded them. Every
     place lab-frame positions enter a product resolves the transform here, so all of them
@@ -101,14 +102,14 @@ def resolve_exit_frame_transform(
 
     Args:
         geometry: Exit-beam and surface directions.
-        far_field: Declared propagation regime.
+        near_field: Whether the product declares angular-spectrum propagation.
         grazing_sine_floor: See :func:`ptychodus.api.scattering.geometry.find_scattering_issues`.
     """
     if geometry.is_forward:
         return AffineTransform.create_identity()
 
     issues = find_scattering_issues(
-        geometry, far_field=far_field, grazing_sine_floor=grazing_sine_floor
+        geometry, near_field=near_field, grazing_sine_floor=grazing_sine_floor
     )
 
     if issues:
@@ -124,7 +125,7 @@ def transform_probe_to_exit_frame(
     probes: ProbeEnsemble,
     geometry: ScatteringGeometry,
     *,
-    far_field: bool,
+    near_field: bool,
     interpolation_order: int = 3,
     grazing_sine_floor: float = 1.0e-6,
 ) -> ProbeEnsemble:
@@ -145,13 +146,13 @@ def transform_probe_to_exit_frame(
     Args:
         probes: Probe across the incident beam, on the detector's far-field pitch.
         geometry: Exit-beam and surface directions.
-        far_field: Declared propagation regime.
+        near_field: Whether the product declares angular-spectrum propagation.
         interpolation_order: Spline order of the resampling. Lowering it is faster and
             blurs fine structure.
         grazing_sine_floor: See :func:`ptychodus.api.scattering.geometry.find_scattering_issues`.
     """
     if geometry.is_forward or find_scattering_issues(
-        geometry, far_field=far_field, grazing_sine_floor=grazing_sine_floor
+        geometry, near_field=near_field, grazing_sine_floor=grazing_sine_floor
     ):
         return probes
 

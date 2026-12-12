@@ -26,6 +26,7 @@ __all__ = [
     'AffineTransform',
     'AffineTransformComponents',
     'estimate_affine_transform',
+    'estimate_refinement_affine',
     'transform_probe_positions',
 ]
 
@@ -688,3 +689,46 @@ def estimate_affine_transform(
         pairs=pairs,
         rms_residual_m=_rms(pooled),
     )
+
+
+def estimate_refinement_affine(
+    measured: ProbePositionSequence,
+    refined: ProbePositionSequence,
+    *,
+    min_refinement_m: float,
+    rng: numpy.random.Generator | None = None,
+) -> AffineFitResult | None:
+    """Fit the affine part of one scan's position refinement, or return None when there is none.
+
+    A single-pair :func:`estimate_affine_transform`, guarded for the cases where it has nothing
+    to fit or refuses. Positions pair by scan index. When no paired displacement exceeds
+    `min_refinement_m` the positions were not refined, and a fit could only return the identity
+    while asserting a calibration that was never measured; a library that converts positions to
+    pixels and back leaves round-off displacements, so the threshold is a small fraction of an
+    object pixel rather than zero. Non-finite positions, too few matched points, collinear
+    geometry and no consensus model also return None, with the reason logged.
+
+    Args:
+        measured: The positions the reconstruction started from.
+        refined: The positions it returned.
+        min_refinement_m: Largest displacement, in meters, still taken as no refinement at all.
+        rng: Generator for the consensus pass, so a seeded caller gets a reproducible fit.
+    """
+    _, measured_xy_m, refined_xy_m = measured.match_indexes(refined)
+    displacement_xy_m = refined_xy_m - measured_xy_m
+
+    if not numpy.isfinite(displacement_xy_m).all():
+        logger.info('No affine fit: the positions are not all finite.')
+        return None
+
+    magnitude_m = numpy.hypot(displacement_xy_m[:, 0], displacement_xy_m[:, 1])
+
+    if not numpy.any(magnitude_m > min_refinement_m):
+        logger.debug('Positions were not refined; skipping the affine fit.')
+        return None
+
+    try:
+        return estimate_affine_transform([(measured, refined)], rng=rng)
+    except (ValueError, RuntimeError) as exc:
+        logger.info('No affine fit: %s', exc)
+        return None

@@ -21,6 +21,7 @@ from ptychodus.api.geometry import ImageExtent, PixelGeometry
 from ptychodus.api.io import load_product, save_product
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.probe import ProbeGeometry
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.plugins.pear_product_file import PEARProductFileReader
 
 OBJECT_PIXEL_SIZE_M = 1.5e-8
@@ -221,11 +222,13 @@ class TestPEARProductFileReader:
     ) -> None:
         product = reader.read(_write(tmp_path / 'recon_Niter100.h5'))
 
-        probe_geometry = ProbeGeometry.from_far_field(
+        probe_geometry = ProbeGeometry.from_detector(
             PixelGeometry(width_m=EIGER_PIXEL_SIZE_M, height_m=EIGER_PIXEL_SIZE_M),
             ImageExtent(width_px=NUM_DETECTOR_PX, height_px=NUM_DETECTOR_PX),
+            exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
             wavelength_m=energy_eV_to_wavelength_m(PHOTON_ENERGY_EV),
-            distance_m=product.metadata.detector_distance_m,
+            detector_distance_m=product.metadata.detector_distance_m,
+            magnification=1.0,
         )
 
         assert probe_geometry.pixel_width_m == pytest.approx(OBJECT_PIXEL_SIZE_M)

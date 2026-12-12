@@ -5,6 +5,7 @@ import pytest
 
 from ptychodus.api.affine import AffineTransform
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.scattering.frame import compute_exit_frame_transform
 from ptychodus.api.scattering.geometry import ScatteringGeometry
 from ptychodus.model.product.metadata import MetadataRepositoryItem, UniqueNameFactory
@@ -35,13 +36,15 @@ def _lab_positions() -> ProbePositionSequence:
 
 
 def _make_item(
-    geometry: ScatteringGeometry, *, far_field: bool = True
+    geometry: ScatteringGeometry,
+    *,
+    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
 ) -> tuple[ProbePositionsRepositoryItem, MetadataRepositoryItem]:
     registry = SettingsRegistry()
     metadata_item = MetadataRepositoryItem(
         ProductSettings(registry),
         _NameFactory(),
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         scattering_geometry=geometry,
     )
     settings = ProbePositionsSettings(registry)
@@ -117,7 +120,7 @@ def test_assigned_positions_follow_a_later_geometry_edit(
 
 
 def test_near_field_is_left_untransformed_with_a_warning(caplog: pytest.LogCaptureFixture) -> None:
-    item, _ = _make_item(_BRAGG, far_field=False)
+    item, _ = _make_item(_BRAGG, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM)
 
     numpy.testing.assert_array_equal(
         _coordinates(item.get_probe_positions()), _coordinates(_lab_positions())

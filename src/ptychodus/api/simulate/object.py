@@ -38,10 +38,11 @@ from ..probe import Probe, ProbeEnsemble
 from ..probe_positions import ProbePosition, ProbePositionSequence
 from ..propagate import (
     AngularSpectrumPropagator,
+    ExitWavePropagation,
     FresnelTransformPropagator,
     Propagator,
     PropagatorParameters,
-    choose_propagator,
+    build_exit_wave_propagator,
 )
 from ..spectral import (
     FourierSandwich,
@@ -200,6 +201,24 @@ def interpolate_position_values(
     if probes is None:
         return grids, inside_hull.reshape(XX.shape)
 
+    return grids, _compute_illuminated_support(
+        probes, positions, geometry, support_fraction=support_fraction
+    )
+
+
+def _compute_illuminated_support(
+    probes: ProbeEnsemble,
+    positions: ProbePositionSequence,
+    geometry: ObjectGeometry,
+    *,
+    support_fraction: float,
+) -> BooleanArrayType:
+    """Where the illumination reaches *support_fraction* of its peak.
+
+    Raises:
+        ValueError: if *support_fraction* is outside ``(0, 1]``, the probe illuminates
+            nothing on the canvas, or a probe's footprint leaves the canvas.
+    """
     if not 0.0 < support_fraction <= 1.0:
         raise ValueError('Support fraction must lie in (0, 1]!')
 
@@ -209,7 +228,7 @@ def interpolate_position_values(
     if not peak > 0.0:
         raise ValueError('The probe illuminates nothing on the object canvas!')
 
-    return grids, illumination >= support_fraction * peak
+    return illumination >= support_fraction * peak
 
 
 @dataclass(frozen=True)
@@ -436,8 +455,9 @@ def generate_stxm_dpc_object(
 
     The detector sums and the gradients are mapped by :func:`interpolate_position_values`, linearly
     between the positions. A given `probe`, whose incoherent modes are summed, sets the
-    supported region -- where the gradient is integrated and the transmission is
-    referenced -- to its illumination rather than the hull of the positions.
+    supported region -- where the transmission and the phase are referenced, and within
+    the hull of the positions where the gradient is integrated -- to its illumination
+    rather than the hull alone.
 
     The phase comes from the far-field centre-of-mass theorem: a pattern's intensity
     centroid is the ``|psi|**2``-weighted mean of the exit wave's phase gradient under
@@ -459,8 +479,11 @@ def generate_stxm_dpc_object(
 
     Signals pair with positions by index: duplicate positions average, a signal between
     positions takes an interpolated one, and a signal outside the range of position
-    indexes is skipped. The gradient is interpolated onto the grid, zeroed beyond the
-    scan, and integrated by a least-squares FFT Poisson solve. The phase is referenced
+    indexes is skipped. The gradient is interpolated onto the grid, zeroed outside the
+    hull of the positions and, given a `probe`, outside its illumination, and integrated by
+    a least-squares FFT Poisson solve. Beyond the hull no centroid measured the gradient:
+    the nearest position's value carried outward would integrate into a ramp across the
+    margin a defocused probe illuminates. The phase is referenced
     to zero mean over the scanned pixels whose transmission reaches the
     `reference_quantile`: the empty beam when the scan includes one, and otherwise the
     most transparent region.
@@ -539,7 +562,7 @@ def generate_stxm_dpc_object(
 
     radians_per_px_x = TWO_PI / (detector_extent.width_px * geometry.pixel_width_m)
     radians_per_px_y = TWO_PI / (detector_extent.height_px * geometry.pixel_height_m)
-    grids, scanned = interpolate_position_values(
+    grids, inside_hull = interpolate_position_values(
         geometry,
         positions,
         numpy.column_stack(
@@ -549,9 +572,16 @@ def generate_stxm_dpc_object(
                 radians_per_px_y * deviation_y_px,
             )
         ),
-        probes=probes,
     )
     intensity, gradient_x, gradient_y = grids
+    scanned = (
+        inside_hull
+        if probes is None
+        else _compute_illuminated_support(probes, positions, geometry, support_fraction=0.05)
+    )
+    # Beyond the hull each pixel carries its nearest position's gradient, which nothing
+    # measured there; integrated across the margin a wide probe illuminates, it is a ramp.
+    measured = scanned & inside_hull
 
     if incident_photon_count is None:
         incident_photon_count = float(numpy.mean(intensity[scanned])) if scanned.any() else 0.0
@@ -564,7 +594,7 @@ def generate_stxm_dpc_object(
     if probes is not None and correct_shadow:
         shadow = _compute_probe_shadow_gradient(transmission, probes, positions, geometry)
         shadow -= numpy.mean(shadow, axis=0)
-        shadow_grids, _ = interpolate_position_values(geometry, positions, shadow, probes=probes)
+        shadow_grids, _ = interpolate_position_values(geometry, positions, shadow)
         gradient_x = gradient_x - shadow_grids[0]
         gradient_y = gradient_y - shadow_grids[1]
 
@@ -575,8 +605,8 @@ def generate_stxm_dpc_object(
         regularization_per_m2 = 0.0
 
     phase = _integrate_gradient(
-        numpy.where(scanned, gradient_x, 0.0),
-        numpy.where(scanned, gradient_y, 0.0),
+        numpy.where(measured, gradient_x, 0.0),
+        numpy.where(measured, gradient_y, 0.0),
         pixel_geometry,
         regularization_per_m2=regularization_per_m2,
     )
@@ -688,26 +718,21 @@ class SpectralModulus(StrEnum):
 
 
 def _build_propagator_pair(
-    parameters: PropagatorParameters, *, far_field: bool
+    parameters: PropagatorParameters, *, exit_wave_propagation: ExitWavePropagation
 ) -> tuple[Propagator, Propagator]:
     """The detector propagator of the multislice forward model, and its adjoint.
 
-    Far field is the Fresnel transform onto the reciprocal grid; near field is the
-    propagator :func:`ptychodus.api.propagate.choose_propagator` samples correctly. The
-    adjoint is the same propagator over the negated distance: the exact inverse of a
-    single-FFT propagator, which is unitary, and the conjugate transfer function of the
-    angular spectrum, which is its adjoint with or without the evanescent cutoff.
+    The forward propagator is the one the declaration names
+    (:func:`ptychodus.api.propagate.build_exit_wave_propagator`): the Fresnel transform onto
+    the reciprocal grid, or the angular spectrum on the object grid. The adjoint is the
+    same propagator over the negated distance: the exact inverse of a single-FFT
+    propagator, which is unitary, and the conjugate transfer function of the angular
+    spectrum, which is its adjoint with or without the evanescent cutoff.
     """
     backward_parameters = replace(
         parameters, propagation_distance_m=-parameters.propagation_distance_m
     )
-
-    if far_field:
-        return FresnelTransformPropagator(parameters), FresnelTransformPropagator(
-            backward_parameters
-        )
-
-    forward, _ = choose_propagator(parameters)
+    forward = build_exit_wave_propagator(exit_wave_propagation, parameters)
 
     if isinstance(forward, AngularSpectrumPropagator):
         return forward, AngularSpectrumPropagator(backward_parameters)
@@ -864,7 +889,7 @@ def generate_spectral_object(
     probe: Probe,
     photon_wavelength_m: float,
     propagation_distance_m: float,
-    far_field: bool,
+    exit_wave_propagation: ExitWavePropagation,
     start: Object | None = None,
     num_iterations: int = 3,
     stop_when_residual_rises: bool = False,
@@ -995,8 +1020,8 @@ def generate_spectral_object(
     if max_cached_bytes < 0:
         raise ValueError('The cache budget must be non-negative!')
 
-    if far_field and propagation_distance_m == 0.0:
-        raise ValueError('Far-field propagation requires a nonzero distance!')
+    if not exit_wave_propagation.is_near_field and propagation_distance_m == 0.0:
+        raise ValueError('Fresnel-transform propagation requires a nonzero distance!')
 
     pixel_geometry = geometry.get_pixel_geometry()
     probe_pixel_geometry = probe.get_pixel_geometry()
@@ -1074,7 +1099,7 @@ def generate_spectral_object(
             pixel_height_m=probe_pixel_geometry.height_m,
             propagation_distance_m=propagation_distance_m,
         ),
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
     )
     sandwich = (
         FourierSandwich(forward)

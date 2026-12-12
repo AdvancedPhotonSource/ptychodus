@@ -40,7 +40,6 @@ import sys
 
 from pydantic import BaseModel
 
-import ptychodus
 from ptychodus.api.exit_codes import ExitCode
 from ptychodus.api.fluorescence import (
     FluorescenceDataset,
@@ -68,6 +67,7 @@ from ptychodus.api.storage import (
 from ptychodus.cli import (
     CancellationToken,
     add_log_level_argument,
+    add_version_argument,
     configure_logging,
     install_signal_handlers,
     open_action_log,
@@ -253,12 +253,7 @@ def _build_parser(registry: PluginRegistry) -> argparse.ArgumentParser:
         help='Read and check the inputs and options, and report them, without enhancing.',
     )
     add_log_level_argument(parser)
-    parser.add_argument(
-        '-v',
-        '--version',
-        action='version',
-        version=ptychodus.VERSION_STRING,
-    )
+    add_version_argument(parser)
     return parser
 
 

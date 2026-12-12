@@ -1,9 +1,9 @@
 """Diffraction reader for ESRF ID16A near-field ptychography scans.
 
 The frames are Fresnel holograms rather than far-field diffraction patterns, so the
-dataset declares ``far_field=False`` and the focus position the geometry implies. A
-product built from it then samples the object at the detector pitch demagnified,
-which is what makes the recorded object pixel size come out.
+dataset declares angular-spectrum propagation and the focus position the geometry
+implies. A product built from it then samples the object at the detector pitch
+demagnified, which is what makes the recorded object pixel size come out.
 
 Frames are handed on as they are stored. The Ximea sensor carries a pedestal of
 roughly a sixth of the signal, which a contrast measurement cannot keep, but removing
@@ -28,6 +28,7 @@ from ptychodus.api.diffraction import (
     SimpleDiffractionDataset,
 )
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
+from ptychodus.api.propagate import ExitWavePropagation
 
 from ..h5_diffraction_file import H5DiffractionFileTreeBuilder, H5DiffractionPatternArray
 from ._geometry import compute_geometry
@@ -117,7 +118,7 @@ class ESRFID16ANearFieldDiffractionFileReader(DiffractionFileReader):
             detector_extent=ImageExtent(detector_width, detector_height),
             detector_distance_m=geometry.detector_distance_m,
             focus_object_distance_m=geometry.focus_object_distance_m,
-            far_field=False,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
             detector_pixel_geometry=PixelGeometry(
                 width_m=geometry.detector_pixel_size_m,
                 height_m=geometry.detector_pixel_size_m,

@@ -15,8 +15,9 @@ Scope and limitations
   convention derived from ``data_directory``, and an argument could only override it.
 - That directory is filled in the ptychodus standard layout -- ``diffraction.h5``,
   ``reconstruct_options.yaml``, ``reconstruct.log``, ``product.NNNNNN.h5`` checkpoints, and the final
-  ``product.h5``. The per-iteration TIFF stacks and plots of the original workflow are
-  still not written.
+  ``product.h5``. In place of the original workflow's per-iteration TIFF stacks and plots,
+  each checkpoint writes PNG images of the object, probe, loss and probe positions to
+  ``images/``; ``--no-save-images`` turns them off.
 - One reconstruction only: no batch queue, no multi-scan shared-object mode, no
   affine-calibration loop.
 - No GPU selection, ``CUDA_VISIBLE_DEVICES``, thread-count, or default-device side
@@ -109,9 +110,7 @@ from ptychodus.api.affine import AffineTransform, transform_probe_positions
 from ptychodus.api.probe import Probe, ProbeGeometry, ProbeEnsemble, shift_probe
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
-from ptychodus.api.propagate import (
-    compute_magnification,
-)
+from ptychodus.api.propagate import ExitWavePropagation, compute_magnification
 from ptychodus.api.reconstruct import prepare_reconstruct_input
 from ptychodus.api.simulate.object import generate_uniform_object
 from ptychodus.api.simulate.probe import (
@@ -122,6 +121,7 @@ from ptychodus.api.simulate.probe import (
 )
 from ptychodus.cli import (
     add_log_level_argument,
+    add_version_argument,
     configure_logging,
     install_signal_handlers,
     open_action_log,
@@ -213,6 +213,15 @@ class PearParameters(BaseModel):
     # Near field only, and required there: the data cannot estimate it. 0 is a parallel beam.
     focal_sample_dist_m: float | None = None
     near_field_ptycho: bool = False
+
+    @property
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        """The angular spectrum for a near-field scan, else Fraunhofer."""
+        return (
+            ExitWavePropagation.ANGULAR_SPECTRUM
+            if self.near_field_ptycho
+            else ExitWavePropagation.FRAUNHOFER
+        )
 
     # --- diffraction preprocessing ---
     diff_pattern_size_pix: int = 0
@@ -762,6 +771,13 @@ def main() -> ExitCode:
         help='Skip diffraction.h5. The assembled patterns can run to several GB.',
     )
     parser.add_argument(
+        '--save-images',
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help='Write PNG images of the object, probe, loss and probe positions to images/ at '
+        'each checkpoint (the default).',
+    )
+    parser.add_argument(
         '--num-sync-epochs',
         type=int,
         default=None,
@@ -773,6 +789,7 @@ def main() -> ExitCode:
         help='Build everything and report the resolved configuration without reconstructing.',
     )
     add_log_level_argument(parser)
+    add_version_argument(parser)
     args = parser.parse_args()
     configure_logging(args)
 
@@ -909,24 +926,19 @@ def main() -> ExitCode:
     magnification = compute_magnification(detector_distance_m, focus_object_distance_m)
     image_extent = assembled_data.get_image_extent()
 
-    if params.near_field_ptycho:
-        # Near field: the detector pixels project onto the sample through the cone,
-        # demagnified by M. Keying this off `magnification != 1.0` instead would send
-        # the parallel-beam case -- no focusing optic, so M is exactly 1 and the object
-        # pixel equals the detector pixel -- down the far-field branch, which returns a
-        # completely different pixel size with nothing to signal the substitution.
-        probe_geometry = ProbeGeometry.from_near_field(
-            detector_pixel_geometry,
-            image_extent,
-            magnification=magnification,
-        )
-    else:
-        probe_geometry = ProbeGeometry.from_far_field(
-            assembled_data.get_pixel_geometry(),
-            image_extent,
-            wavelength_m=wavelength_m,
-            distance_m=detector_distance_m,
-        )
+    # Near field: the detector pixels project onto the sample through the cone,
+    # demagnified by M. Keying this off `magnification != 1.0` instead would send the
+    # parallel-beam case -- no focusing optic, so M is exactly 1 and the object pixel
+    # equals the detector pixel -- down the far-field branch, which returns a completely
+    # different pixel size with nothing to signal the substitution.
+    probe_geometry = ProbeGeometry.from_detector(
+        assembled_data.get_pixel_geometry(),
+        image_extent,
+        exit_wave_propagation=params.exit_wave_propagation,
+        wavelength_m=wavelength_m,
+        detector_distance_m=detector_distance_m,
+        magnification=magnification,
+    )
 
     logger.info('Probe geometry: %s (magnification %g)', probe_geometry, magnification)
 
@@ -939,7 +951,7 @@ def main() -> ExitCode:
     # Far field states the focus as the negated fzp_defocus_m, else measures it.
     if not params.near_field_ptycho:
         if params.fzp_defocus_m is None:
-            focus_object_distance_m = estimate_focus_object_distance_m(
+            focus_object_distance_m, _ = estimate_focus_object_distance_m(
                 logger,
                 assembled_data,
                 positions,
@@ -972,7 +984,7 @@ def main() -> ExitCode:
                 # The product's focus in the probe's frame.
                 defocus_distance_m=-focus_object_distance_m,
             ),
-            far_field=not params.near_field_ptycho,
+            exit_wave_propagation=params.exit_wave_propagation,
             photon_wavelength_m=wavelength_m,
             defocus_distance_m=-focus_object_distance_m,
         ).get_array()
@@ -1108,7 +1120,7 @@ def main() -> ExitCode:
             mass_attenuation_m2_per_kg=0.0,
             tomography_angle_deg=0.0,
             focus_object_distance_m=focus_object_distance_m,
-            far_field=not params.near_field_ptycho,
+            exit_wave_propagation=params.exit_wave_propagation,
         ),
         probe_positions=positions,
         probes=probe_ensemble,
@@ -1146,6 +1158,10 @@ def main() -> ExitCode:
             logger.info('Would write %s', diffraction_file)
 
         logger.info('Would write %s', StandardFileLayout.RECONSTRUCT_OPTIONS.path(output_directory))
+
+        if args.save_images:
+            logger.info('Would write %s', StandardFileLayout.IMAGES.path(output_directory))
+
         logger.info(
             'Resolved options: %d epochs, batch %d (%s), %s noise, probe %s, object %s',
             task_options.reconstructor_options.num_epochs,
@@ -1165,7 +1181,12 @@ def main() -> ExitCode:
 
     reconstruct_input = prepare_reconstruct_input(assembled_data, product)
     run_reconstruction(
-        logger, resolved, reconstruct_input, output_directory, cancellation=cancellation
+        logger,
+        resolved,
+        reconstruct_input,
+        output_directory,
+        cancellation=cancellation,
+        save_images=args.save_images,
     )
     return ExitCode.CANCELLED if cancellation.is_cancelled else ExitCode.SUCCESS
 

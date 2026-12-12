@@ -9,7 +9,7 @@ it turns them with.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from enum import IntEnum, auto
 import logging
 import math
@@ -28,9 +28,11 @@ from ..probe import (
     ProbeGeometry,
     ProbeGeometryProvider,
     ProbeTransverseCoordinates,
+    fit_probe_ensemble,
 )
 from ..propagate import (
     AngularSpectrumPropagator,
+    ExitWavePropagation,
     FresnelTransformPropagator,
     PropagatorParameters,
     compute_far_field_pixel_geometry,
@@ -57,6 +59,10 @@ class ProbeGenerator(ABC):
     where its option values come from. Its options may state what a field *is* -- its
     unit, its bounds, the measured quantity it corresponds to -- but never where a value
     for it is found.
+
+    The defocus is the provider's, never an option: every generator produces its probe
+    at :attr:`~ptychodus.api.probe.ProbeGeometryProvider.defocus_distance_m`, in the frame
+    :func:`to_reconstruction_frame` describes for the provider's regime.
 
     What it returns is raw: a single incoherent mode, at whatever intensity the model
     produces. Expanding modes and normalizing the photon count are separate concerns
@@ -226,18 +232,18 @@ def remove_defocus_phase(
 def to_reconstruction_frame(
     probe: Probe,
     *,
-    far_field: bool,
+    exit_wave_propagation: ExitWavePropagation,
     photon_wavelength_m: float,
     defocus_distance_m: float,
 ) -> Probe:
-    """Return a physical probe in the frame a reconstruction in this regime uses.
+    """Return a physical probe in the frame a reconstruction under this propagation uses.
 
-    Far field reconstructs the probe as the optic forms it, curvature and all. Near
-    field reconstructs in the equivalent parallel-beam geometry of the cone beam, whose
-    magnification already accounts for the spherical wave of the focus, so
-    :func:`remove_defocus_phase` divides it out.
+    Fraunhofer and the Fresnel transform reconstruct the probe as the optic forms it,
+    curvature and all. The angular spectrum reconstructs in the equivalent parallel-beam
+    geometry of the cone beam, whose magnification already accounts for the spherical
+    wave of the focus, so :func:`remove_defocus_phase` divides it out.
     """
-    if far_field:
+    if not exit_wave_propagation.is_near_field:
         return probe
 
     return remove_defocus_phase(
@@ -299,17 +305,85 @@ def _warn_about_defocus_sampling(
         )
 
 
+def _cell_center_offsets(num_subsamples_per_axis: int) -> Iterator[tuple[float, float]]:
+    """The centers of a pixel's n x n stratified cells, in pixels from the pixel's center.
+
+    Symmetric about the pixel's center, so a box filter built on them keeps a probe
+    centered on its axis; the centers rather than jittered points, so it is deterministic.
+
+    Raises:
+        ValueError: if *num_subsamples_per_axis* is less than one.
+    """
+    if num_subsamples_per_axis < 1:
+        raise ValueError('num_subsamples_per_axis must be at least one!')
+
+    offsets = [(k + 0.5) / num_subsamples_per_axis - 0.5 for k in range(num_subsamples_per_axis)]
+
+    for dy in offsets:
+        for dx in offsets:
+            yield dx, dy
+
+
+def _annulus_coverage(
+    x_m: RealArrayType,
+    y_m: RealArrayType,
+    *,
+    outer_radius_m: float,
+    inner_radius_m: float = 0.0,
+    pixel_width_m: float,
+    pixel_height_m: float,
+    num_subsamples_per_axis: int,
+) -> RealArrayType:
+    """The fraction of each pixel's cell centers with ``inner_radius_m <= r <= outer_radius_m``.
+
+    A box filter of the annulus, measured on :func:`_cell_center_offsets` about each
+    pixel center ``(x_m, y_m)``; a disk leaves *inner_radius_m* zero.
+    """
+    count = numpy.zeros(numpy.shape(x_m))
+
+    for dx, dy in _cell_center_offsets(num_subsamples_per_axis):
+        r_m = numpy.hypot(x_m + dx * pixel_width_m, y_m + dy * pixel_height_m)
+        count += (inner_radius_m <= r_m) & (r_m <= outer_radius_m)
+
+    return count / num_subsamples_per_axis**2
+
+
+def _interval_coverage(
+    position_m: RealArrayType, *, half_width_m: float, pixel_size_m: float
+) -> RealArrayType:
+    """The fraction of each pixel, centered at *position_m*, inside ``[-half_width_m, half_width_m]``.
+
+    The exact box filter of a straight-edged aperture along one axis.
+    """
+    half_pixel_m = 0.5 * pixel_size_m
+    overlap_m = numpy.minimum(position_m + half_pixel_m, half_width_m) - numpy.maximum(
+        position_m - half_pixel_m, -half_width_m
+    )
+    return numpy.clip(overlap_m / pixel_size_m, 0.0, 1.0)
+
+
 def generate_disk_probe(
     geometry: ProbeGeometry,
     *,
     radius_m: float,
+    num_subsamples_per_axis: int = 4,
 ) -> Probe:
-    """Generate a binary circular aperture probe with the given radius."""
+    """Generate a circular aperture probe with the given radius.
+
+    Box-filtered: an edge pixel transmits the fraction of its
+    ``num_subsamples_per_axis**2`` cell centers inside the closed disk, so a hard edge
+    rings less and a change of radius moves the edge one cell at a time.
+    """
     coords = geometry.get_transverse_coordinates()
-    return Probe(
-        array=numpy.where(coords.position_r_m < radius_m, 1, 0) + 0j,
-        pixel_geometry=geometry.get_pixel_geometry(),
+    coverage = _annulus_coverage(
+        coords.x_m,
+        coords.y_m,
+        outer_radius_m=radius_m,
+        pixel_width_m=geometry.pixel_width_m,
+        pixel_height_m=geometry.pixel_height_m,
+        num_subsamples_per_axis=num_subsamples_per_axis,
     )
+    return Probe(array=coverage + 0j, pixel_geometry=geometry.get_pixel_geometry())
 
 
 def generate_rectangular_probe(
@@ -318,16 +392,18 @@ def generate_rectangular_probe(
     width_m: float,
     height_m: float,
 ) -> Probe:
-    """Generate a binary rectangular aperture probe with the given physical dimensions."""
+    """Generate a rectangular aperture probe with the given physical dimensions.
+
+    Exactly box-filtered: each pixel transmits the fraction of its area inside the
+    rectangle, so its edges move continuously with its size.
+    """
     coords = geometry.get_transverse_coordinates()
-    is_inside = numpy.logical_and(
-        numpy.fabs(coords.x_m) < 0.5 * width_m,
-        numpy.fabs(coords.y_m) < 0.5 * height_m,
+    coverage = _interval_coverage(
+        coords.x_m, half_width_m=0.5 * width_m, pixel_size_m=geometry.pixel_width_m
+    ) * _interval_coverage(
+        coords.y_m, half_width_m=0.5 * height_m, pixel_size_m=geometry.pixel_height_m
     )
-    return Probe(
-        array=numpy.where(is_inside, 1, 0) + 0j,
-        pixel_geometry=geometry.get_pixel_geometry(),
-    )
+    return Probe(array=coverage + 0j, pixel_geometry=geometry.get_pixel_geometry())
 
 
 def generate_super_gaussian_probe(
@@ -355,7 +431,7 @@ def generate_average_pattern_probe(
     photon_wavelength_m: float,
     detector_distance_m: float,
     detector_pixel_geometry: PixelGeometry | None = None,
-    far_field: bool = True,
+    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
     background: DetectorBackground | None = None,
     flat_field: FlatField | None = None,
     defocus_distance_m: float = 0.0,
@@ -364,22 +440,23 @@ def generate_average_pattern_probe(
 ) -> Probe:
     """Back-propagate the square root of a mean diffraction pattern to estimate the probe.
 
-    Far field takes the square root as the probe's angular spectrum with a flat phase,
-    so its inverse Fourier transform -- unitary, preserving the photon count -- is the
-    beam at its waist, on the grid *geometry* describes: one detector pixel is one
-    frequency step ``1 / (N * dx)`` of it. The phase the Fresnel transform adds across
-    the detector, ``pi * u**2 / (lambda * z)``, is not the probe's, and the intensity
-    does not record it, so it is not undone; doing so would carry the waist the whole
-    detector distance out of focus. The detector pitch is therefore not needed. Given
-    one, the pitch the patterns imply, ``lambda * |z| / (N * dx_det)``, must match what
-    *geometry* declares for the returned Probe to be self-consistent, so it is checked
-    against *rtol*.
+    Fraunhofer and Fresnel-transform propagation take the square root as the probe's
+    angular spectrum with a flat phase, so its inverse Fourier transform -- unitary,
+    preserving the photon count -- is the beam at its waist, on the grid *geometry*
+    describes: one detector pixel is one frequency step ``1 / (N * dx)`` of it. The
+    phases the Fresnel transform adds, ``pi * x**2 / (lambda * z)`` across the object and
+    ``pi * u**2 / (lambda * z)`` across the detector, belong to the propagator rather than
+    the probe, and the intensity does not record them, so they are not undone; doing so
+    would carry the waist the whole detector distance out of focus. The detector pitch is
+    therefore not needed. Given one, the pitch the patterns imply, ``lambda * |z| / (N *
+    dx_det)``, must match what *geometry* declares for the returned Probe to be
+    self-consistent, so it is checked against *rtol*.
 
-    Near field back-propagates with the angular spectrum, which preserves pitch, so the
-    probe lands on the grid *geometry* already describes and there is no output pitch to
-    check. The sample grid is the detector grid demagnified, which pins the magnification
-    at ``dx_det / dx_probe`` and the equivalent parallel-beam distance at ``z_d / M``; the
-    detector pitch is required.
+    Angular-spectrum propagation back-propagates with the angular spectrum, which
+    preserves pitch, so the probe lands on the grid *geometry* already describes and
+    there is no output pitch to check. The sample grid is the detector grid demagnified,
+    which pins the magnification at ``dx_det / dx_probe`` and the equivalent
+    parallel-beam distance at ``z_d / M``; the detector pitch is required.
 
     A *background* or *flat_field* the mean still carries is removed as ``(mean -
     background) / flat_field``, clipped at zero, before the square root. Otherwise a
@@ -389,24 +466,34 @@ def generate_average_pattern_probe(
     than zeroed: a zeroed pixel inside the bright field punches a hole in it that rings
     through the back-propagated probe.
 
-    With *bright_field_mad_threshold*, the far-field mean keeps only its bright field:
+    With *bright_field_mad_threshold*, a Fourier-plane mean keeps only its bright field:
     :func:`ptychodus.api.preprocess.noise.subtract_noise_floor` removes the background
     pedestal -- diffuse scattering, or an offset no background map accounts for -- and
     zeroes what lies within that many MADs of it. The median filter only decides which
     pixels belong to the bright field; those that do keep their measured values, so its
-    edge is not eroded. The near-field mean is a hologram
-    rather than a bright field and is left whole.
+    edge is not eroded. An angular-spectrum mean is a hologram rather than a bright
+    field and is left whole.
+
+    *geometry* may be a whole multiple ``U`` of the pattern extent, the same on both axes:
+    the wave grid of a forward model that sums ``U x U`` blocks of simulated intensity
+    into each detector pixel (:meth:`ProbeGeometry.from_detector`). The mean is then
+    back-propagated on the grid the patterns sample -- the same pitch in a window ``U``
+    times smaller for Fraunhofer and the Fresnel transform, ``U`` times the pitch in the
+    same window for the angular spectrum -- and re-expressed on *geometry* by
+    :func:`ptychodus.api.probe.fit_probe_ensemble`.
 
     The returned probe is the field in the plane the patterns' geometry describes, or,
     for a nonzero *defocus_distance_m*, that field propagated the signed distance
     further by :func:`propagate_probe`. A flat-phase square root back-propagates to the
-    beam at its waist, so the defocus is how far past the focus the object sits.
+    beam at its waist, so the defocus is how far past the focus the object sits. The
+    defocus is applied on *geometry*, after any re-expression, so a probe that spreads
+    beyond the patterns' window keeps the light it carries there.
 
-    Raises ValueError if the diffraction-pattern shape is inconsistent with *geometry*,
-    if the detector distance is zero, if the corrected mean holds no signal -- a crop
-    that misses the beam, say -- if a near-field mean has no detector pitch, or -- far
-    field with a detector pitch -- if the implied sample-plane pixel size disagrees with
-    *geometry*.
+    Raises ValueError if the diffraction-pattern shape is not *geometry* or a whole
+    submultiple of it, if the detector distance is zero, if the corrected mean holds no signal -- a crop
+    that misses the beam, say -- if an angular-spectrum mean has no detector pitch, or --
+    otherwise, given a detector pitch -- if the implied sample-plane pixel size disagrees
+    with *geometry*.
     """
     if detector_distance_m == 0.0:
         raise ValueError(
@@ -424,7 +511,7 @@ def generate_average_pattern_probe(
     corrected = corrections.apply(numpy.asarray(mean_pattern)[numpy.newaxis])[0]
     detector_intensity = inpaint_bad_pixels(corrected.astype(numpy.float64), usable_bad_pixels)
 
-    if far_field and bright_field_mad_threshold is not None:
+    if not exit_wave_propagation.is_near_field and bright_field_mad_threshold is not None:
         detector_intensity, _ = subtract_noise_floor(
             detector_intensity,
             bad_pixels=usable_bad_pixels,
@@ -439,20 +526,36 @@ def generate_average_pattern_probe(
         )
 
     height_px, width_px = detector_intensity.shape[-2:]
+    binning_x, remainder_x = divmod(geometry.width_px, width_px)
+    binning_y, remainder_y = divmod(geometry.height_px, height_px)
 
-    if (width_px, height_px) != (geometry.width_px, geometry.height_px):
+    if remainder_x or remainder_y or binning_x != binning_y or binning_x < 1:
         raise ValueError(
             f'Diffraction pattern shape ({width_px}x{height_px} px) does not match probe '
-            f'geometry ({geometry.width_px}x{geometry.height_px} px); resample patterns first.'
+            f'geometry ({geometry.width_px}x{geometry.height_px} px), nor divide it by the '
+            'same whole factor on both axes; resample patterns first.'
         )
 
-    probe_pixel_geometry = geometry.get_pixel_geometry()
+    # The grid the patterns sample: the angular spectrum keeps the window and Fraunhofer
+    # and the Fresnel transform the pitch.
+    pitch_factor = binning_x if exit_wave_propagation.is_near_field else 1
+    pattern_geometry = ProbeGeometry(
+        width_px=width_px,
+        height_px=height_px,
+        pixel_width_m=geometry.pixel_width_m * pitch_factor,
+        pixel_height_m=geometry.pixel_height_m * pitch_factor,
+    )
+    probe_pixel_geometry = pattern_geometry.get_pixel_geometry()
     array: ComplexArrayType
 
-    if far_field:
+    if not exit_wave_propagation.is_near_field:
         if detector_pixel_geometry is not None:
             _check_far_field_pitch(
-                geometry, detector_pixel_geometry, photon_wavelength_m, detector_distance_m, rtol
+                pattern_geometry,
+                detector_pixel_geometry,
+                photon_wavelength_m,
+                detector_distance_m,
+                rtol,
             )
 
         array = numpy.fft.fftshift(
@@ -461,7 +564,7 @@ def generate_average_pattern_probe(
     else:
         if detector_pixel_geometry is None:
             raise ValueError(
-                'A near-field mean pattern needs the detector pitch, which sets the '
+                'An angular-spectrum mean pattern needs the detector pitch, which sets the '
                 'magnification it is demagnified by.'
             )
 
@@ -483,6 +586,9 @@ def generate_average_pattern_probe(
 
     probe = Probe(array=array, pixel_geometry=probe_pixel_geometry)
 
+    if pattern_geometry != geometry:
+        probe = fit_probe_ensemble(ProbeEnsemble.from_probe(probe), geometry).get_mean_probe()
+
     # Skipped at zero: the angular spectrum is the identity there, but only after a full
     # transform pair.
     if defocus_distance_m != 0.0:
@@ -502,12 +608,18 @@ def _check_far_field_pitch(
     detector_distance_m: float,
     rtol: float,
 ) -> None:
-    """Raise unless the Fresnel transform's output pitch is the pitch *geometry* declares."""
-    implied_geometry = ProbeGeometry.from_far_field(
+    """Raise unless the Fresnel transform's output pitch is the pitch *geometry* declares.
+
+    Fraunhofer and Fresnel-transform propagation share that pitch, and the magnification
+    cancels from it.
+    """
+    implied_geometry = ProbeGeometry.from_detector(
         detector_pixel_geometry,
         ImageExtent(width_px=geometry.width_px, height_px=geometry.height_px),
+        exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
         wavelength_m=photon_wavelength_m,
-        distance_m=detector_distance_m,
+        detector_distance_m=detector_distance_m,
+        magnification=1.0,
     )
 
     if not numpy.isclose(
@@ -565,19 +677,61 @@ class FresnelZonePlate(BaseModel):
         return 0.5 * self.zone_plate_diameter_m / self.get_focal_length_m(central_wavelength_m)
 
 
+def _warn_about_zone_plate_chirp(
+    zone_plate: FresnelZonePlate,
+    fzp_pixel_geometry: PixelGeometry,
+    *,
+    photon_wavelength_m: float,
+    focal_length_m: float,
+    propagation_distance_m: float,
+) -> None:
+    """Warn when the defocus chirp the Fresnel transform sums aliases at the zone-plate rim.
+
+    The zone phase ``exp(-i pi r^2 / (lambda f))`` and the transform's input chirp
+    ``exp(+i pi r^2 / (lambda z))`` multiply into ``exp(i pi r^2 (1/z - 1/f) / lambda)``,
+    whose local frequency at the rim is ``(D / 2) |1/z - 1/f| / lambda``. Beyond half a
+    cycle per zone-plate sample the defocused cone overfills the probe grid.
+    """
+    cycles_per_px = (
+        0.5
+        * zone_plate.zone_plate_diameter_m
+        * abs(1.0 / propagation_distance_m - 1.0 / focal_length_m)
+        / photon_wavelength_m
+        * max(abs(fzp_pixel_geometry.width_m), abs(fzp_pixel_geometry.height_m))
+    )
+
+    if cycles_per_px > 0.5:
+        logger.warning(
+            'Zone-plate defocus chirp aliases at the rim (%.3g cycles per zone-plate '
+            'sample, beyond 0.5): the defocused cone overfills the probe grid. Use more or '
+            'finer probe pixels, or less defocus.',
+            cycles_per_px,
+        )
+
+
 def generate_fresnel_zone_plate_probe(
     geometry: ProbeGeometry,
     zone_plate: FresnelZonePlate,
     *,
     photon_wavelength_m: float,
     defocus_distance_m: float,
+    num_subsamples_per_axis: int = 4,
 ) -> Probe:
     """Simulate the probe formed by a Fresnel zone plate propagated to a given defocus distance.
 
     The zone plate's axis, and so the focus, lies on pixel ``N // 2`` of the probe grid, the
     origin of the Fresnel transform. The transform returns exact point samples of the
     field, so :func:`remove_defocus_phase` maps it to the equivalent parallel-beam frame
-    exactly, even where the curvature would alias on the probe grid.
+    exactly, even where the curvature would alias on the probe grid. The annular pupil
+    between the central stop and the outer rim is box-filtered on the zone-plate grid: an
+    edge sample transmits the fraction of its ``num_subsamples_per_axis**2`` cell centers
+    inside it.
+
+    The zone phase is sampled at the sample centers, and that is exact rather than
+    aliased, though it turns over many cycles per zone-plate sample at the rim: the
+    transform sums it only multiplied by its own input chirp, sampled on the same grid,
+    and the product is the slow residual chirp of the defocus. A warning is logged when
+    even that chirp aliases at the rim, which no filter of the pupil could repair.
     """
     focal_length_m = zone_plate.get_focal_length_m(photon_wavelength_m)
     propagation_distance_m = focal_length_m + defocus_distance_m
@@ -596,6 +750,16 @@ def generate_fresnel_zone_plate_probe(
         propagation_distance_m=propagation_distance_m,
     )
 
+    # Downstream, the transform's input chirp is sampled on the zone-plate grid.
+    if propagation_distance_m > 0.0:
+        _warn_about_zone_plate_chirp(
+            zone_plate,
+            fzp_pixel_geometry,
+            photon_wavelength_m=photon_wavelength_m,
+            focal_length_m=focal_length_m,
+            propagation_distance_m=propagation_distance_m,
+        )
+
     # coordinate on FZP plane
     lx_fzp = -fzp_pixel_geometry.width_m * (
         numpy.arange(geometry.width_px) - geometry.width_px // 2
@@ -605,15 +769,21 @@ def generate_fresnel_zone_plate_probe(
     )
 
     YY_FZP, XX_FZP = numpy.meshgrid(ly_fzp, lx_fzp, indexing='ij')  # noqa: N806
-    RR_FZP = numpy.hypot(XX_FZP, YY_FZP)  # noqa: N806
 
     # transmission function of FZP
     T = numpy.exp(  # noqa: N806
         -TWO_PI_J / photon_wavelength_m * (XX_FZP**2 + YY_FZP**2) / 2 / focal_length_m
     )
-    C = RR_FZP <= zone_plate.zone_plate_diameter_m / 2  # noqa: N806
-    H = RR_FZP >= zone_plate.central_beamstop_diameter_m / 2  # noqa: N806
-    fzp_transmission_function = T * C * H
+    pupil = _annulus_coverage(
+        XX_FZP,
+        YY_FZP,
+        outer_radius_m=zone_plate.zone_plate_diameter_m / 2,
+        inner_radius_m=zone_plate.central_beamstop_diameter_m / 2,
+        pixel_width_m=fzp_pixel_geometry.width_m,
+        pixel_height_m=fzp_pixel_geometry.height_m,
+        num_subsamples_per_axis=num_subsamples_per_axis,
+    )
+    fzp_transmission_function = T * pupil
 
     # PropagatorParameters' pitch describes the upstream plane: the zone plate when the
     # probe plane lies downstream of it, and the probe plane itself when the distance is
@@ -862,7 +1032,9 @@ def generate_kb_mirror_probe(
 
     The separable rectangular pupil is built on the plane conjugate to *geometry*, so the
     aperture is a real optic dimension and the focus lands critically sampled on the probe
-    grid. Each axis gets the numerical aperture its mirror defines.
+    grid. Each axis gets the numerical aperture its mirror defines. The projected aperture
+    is exactly box-filtered on the pupil grid: an edge sample transmits the fraction of its
+    area inside it.
 
     *astigmatism_m* separates the two axes' foci along z, placing the x focus half of it
     upstream of the reference plane and the y focus half of it downstream. A per-axis
@@ -965,11 +1137,11 @@ def generate_kb_mirror_probe(
         min_px_per_focus_fwhm=min_px_per_focus_fwhm,
     )
 
-    is_inside = numpy.logical_and(
-        numpy.fabs(XX_PUPIL) <= half_aperture_x_m,
-        numpy.fabs(YY_PUPIL) <= half_aperture_y_m,
+    amplitude = _interval_coverage(
+        XX_PUPIL, half_width_m=half_aperture_x_m, pixel_size_m=pupil_pixel_geometry.width_m
+    ) * _interval_coverage(
+        YY_PUPIL, half_width_m=half_aperture_y_m, pixel_size_m=pupil_pixel_geometry.height_m
     )
-    amplitude = numpy.where(is_inside, 1.0, 0.0)
 
     # The FWHM describes the intensity, so the amplitude falls off half as fast.
     if incident_beam_fwhm_x_m > 0.0:
@@ -1076,19 +1248,40 @@ def _warn_about_kb_sampling(
 
 
 def generate_zernike_probe(
-    geometry: ProbeGeometry, polynomial: Iterable[ZernikeMode], *, radius_m: float
+    geometry: ProbeGeometry,
+    polynomial: Iterable[ZernikeMode],
+    *,
+    radius_m: float,
+    num_subsamples_per_axis: int = 4,
 ) -> Probe:
-    """Generate a probe as a superposition of Zernike polynomial modes within a circle of *radius_m*."""
-    coords = geometry.get_transverse_coordinates()
-    distance = coords.position_r_m / radius_m
-    angle_rad = coords.angle_rad
-    array = numpy.zeros_like(distance, dtype=complex)
+    """Generate a probe as a superposition of Zernike polynomial modes within a circle of *radius_m*.
 
-    for mode in polynomial:
-        array += mode(distance, angle_rad)
+    Box-filtered as :func:`generate_disk_probe` is: each pixel is the mean of the summed
+    modes over its ``num_subsamples_per_axis**2`` cell centers, a center outside the
+    closed disk contributing zero, so the coefficients ``[1]`` give exactly that disk.
+    """
+    modes = tuple(polynomial)
+    coords = geometry.get_transverse_coordinates()
+    array: ComplexArrayType = numpy.zeros(coords.x_m.shape, dtype=complex)
+
+    for dx, dy in _cell_center_offsets(num_subsamples_per_axis):
+        x_m = coords.x_m + dx * geometry.pixel_width_m
+        y_m = coords.y_m + dy * geometry.pixel_height_m
+        r_m = numpy.hypot(x_m, y_m)
+        # The disk's own test, in meters, so a near-tie rounds as it does for the disk.
+        is_inside = r_m <= radius_m
+        # Inside the disk the normalized distance is at most one; outside it is unused.
+        distance = numpy.where(is_inside, numpy.minimum(r_m / radius_m, 1.0), 0.0)
+        angle_rad = numpy.arctan2(y_m, x_m)
+        value = numpy.zeros_like(array)
+
+        for mode in modes:
+            value += mode(distance, angle_rad)
+
+        array += numpy.where(is_inside, value, 0.0)
 
     return Probe(
-        array=array,
+        array=array / num_subsamples_per_axis**2,
         pixel_geometry=geometry.get_pixel_geometry(),
     )
 
@@ -1105,24 +1298,62 @@ def _hermite_gauss_norm(order: int, beam_waist_m: float) -> float:
     return math.exp(log_norm)
 
 
+def _gaussian_beam_axis(
+    beam_waist_m: float, *, photon_wavelength_m: float, defocus_distance_m: float
+) -> tuple[float, float, float]:
+    """The width, inverse curvature radius and Gouy angle of one axis of a Gaussian beam.
+
+    Sampled *defocus_distance_m* past a waist of 1/e^2 radius *beam_waist_m*: the width
+    ``w0 sqrt(1 + (z / z_R)**2)``, ``1 / R = z / (z**2 + z_R**2)`` and ``atan(z / z_R)``,
+    with the Rayleigh range ``z_R = pi w0**2 / lambda``. At the waist the curvature and the
+    angle vanish, and the wavelength is not read.
+    """
+    if defocus_distance_m == 0.0:
+        return beam_waist_m, 0.0, 0.0
+
+    rayleigh_range_m = PI * beam_waist_m**2 / photon_wavelength_m
+    beam_width_m = beam_waist_m * math.hypot(1.0, defocus_distance_m / rayleigh_range_m)
+    inverse_radius_per_m = defocus_distance_m / (defocus_distance_m**2 + rayleigh_range_m**2)
+    gouy_angle_rad = math.atan2(defocus_distance_m, rayleigh_range_m)
+    return beam_width_m, inverse_radius_per_m, gouy_angle_rad
+
+
 def generate_hermite_gauss_probe(
     geometry: ProbeGeometry,
     polynomial: Iterable[HermiteMode],
     *,
     beam_waist_x_m: float,
     beam_waist_y_m: float,
+    photon_wavelength_m: float,
+    defocus_distance_m: float = 0.0,
+    significant_amplitude_ratio: float = 1.0e-2,
 ) -> Probe:
-    """Generate a probe as a superposition of Hermite-Gauss modes.
+    """Generate a superposition of Hermite-Gauss modes sampled past their common waist.
 
-    Mode ``(m, n)`` is ``N_m N_n H_m(sqrt(2) x / w_x) H_n(sqrt(2) y / w_y)
+    At the waist, mode ``(m, n)`` is ``N_m N_n H_m(sqrt(2) x / w_x) H_n(sqrt(2) y / w_y)
     exp(-x**2 / w_x**2 - y**2 / w_y**2)``. The waist ``w`` along each axis is the radius
-    at which the intensity of mode ``(0, 0)`` falls to ``1 / e**2`` of its peak.
+    at which the intensity of mode ``(0, 0)`` falls to ``1 / e**2`` of its peak, so the
+    coefficients state each mode's complex amplitude at the focus.
 
     Each one-dimensional factor is normalized to unit power, ``N_m = (2 / pi)**(1/4) /
     sqrt(2**m m! w)``, so a mode's coefficient is its amplitude relative to the other
     modes rather than being inflated by the growth of ``H_m``. The Gaussian envelope
     gives every mode a finite extent, about ``sqrt(2 m + 1) w`` along its axis: the
     scale of the polynomial and the size of the probe are one width, not two.
+
+    Hermite-Gauss modes keep their shape in free space, so the field *defocus_distance_m*
+    past the waist is evaluated in closed form, each axis on its own Rayleigh range
+    ``z_R = pi w0**2 / lambda``: the width grows to ``w0 sqrt(1 + (z / z_R)**2)``, the
+    field takes the curvature ``exp(+i pi x**2 / (lambda R))`` with ``R = z + z_R**2 / z``,
+    and each mode the Gouy phase ``exp(-i (m + 1/2) atan(z / z_R))``. The signs are those
+    of :func:`apply_defocus_phase`, which this curvature approaches far from the waist,
+    and the normalization follows the width, so every mode keeps unit power. A focus too
+    small to sample on the probe grid is no obstacle, since nothing is propagated.
+
+    A warning is logged when the curvature aliases on the probe grid, judged as
+    :func:`apply_defocus_phase` judges it over the pixels whose amplitude is at least
+    *significant_amplitude_ratio* times the peak, at the steeper of the two axes'
+    curvatures.
 
     Raises:
         ValueError: if either waist is not positive.
@@ -1132,24 +1363,52 @@ def generate_hermite_gauss_probe(
             f'Hermite-Gauss waists must be positive (got {beam_waist_x_m}, {beam_waist_y_m}).'
         )
 
+    width_x_m, inverse_radius_x_per_m, gouy_x_rad = _gaussian_beam_axis(
+        beam_waist_x_m,
+        photon_wavelength_m=photon_wavelength_m,
+        defocus_distance_m=defocus_distance_m,
+    )
+    width_y_m, inverse_radius_y_per_m, gouy_y_rad = _gaussian_beam_axis(
+        beam_waist_y_m,
+        photon_wavelength_m=photon_wavelength_m,
+        defocus_distance_m=defocus_distance_m,
+    )
+
     coords = geometry.get_transverse_coordinates()
-    u = math.sqrt(2.0) * coords.x_m / beam_waist_x_m
-    v = math.sqrt(2.0) * coords.y_m / beam_waist_y_m
+    u = math.sqrt(2.0) * coords.x_m / width_x_m
+    v = math.sqrt(2.0) * coords.y_m / width_y_m
     array = numpy.zeros_like(u, dtype=complex)
 
     for mode in polynomial:
-        norm = _hermite_gauss_norm(mode.order_x, beam_waist_x_m) * _hermite_gauss_norm(
-            mode.order_y, beam_waist_y_m
+        norm = _hermite_gauss_norm(mode.order_x, width_x_m) * _hermite_gauss_norm(
+            mode.order_y, width_y_m
         )
-        array += norm * mode(u, v)
+        gouy_rad = (mode.order_x + 0.5) * gouy_x_rad + (mode.order_y + 0.5) * gouy_y_rad
+        array += norm * numpy.exp(-1j * gouy_rad) * mode(u, v)
 
     # exp(-x**2 / w**2) is exp(-u**2 / 2) in the scaled coordinate.
     array *= numpy.exp(-0.5 * (u * u + v * v))
+    pixel_geometry = geometry.get_pixel_geometry()
 
-    return Probe(
-        array=array,
-        pixel_geometry=geometry.get_pixel_geometry(),
-    )
+    if defocus_distance_m != 0.0:
+        curvature_rad = (PI / photon_wavelength_m) * (
+            numpy.square(coords.x_m) * inverse_radius_x_per_m
+            + numpy.square(coords.y_m) * inverse_radius_y_per_m
+        )
+        # A Gaussian beam is exact at any Fresnel number, so only the aliasing check
+        # applies; a zero minimum Fresnel number switches the other one off.
+        _warn_about_defocus_sampling(
+            numpy.abs(array),
+            coords,
+            pixel_geometry,
+            wavelength_defocus_m2=photon_wavelength_m
+            / max(abs(inverse_radius_x_per_m), abs(inverse_radius_y_per_m)),
+            significant_amplitude_ratio=significant_amplitude_ratio,
+            min_fresnel_number=0.0,
+        )
+        array *= numpy.exp(1j * curvature_rad)
+
+    return Probe(array=array, pixel_geometry=pixel_geometry)
 
 
 def _random_phase_shift_axis(rng: numpy.random.Generator, size: int) -> ComplexArrayType:
