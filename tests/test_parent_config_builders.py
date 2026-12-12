@@ -119,12 +119,14 @@ _BUILDERS = {
     'ptycho_fm': _build_ptycho_fm_configs,
 }
 
-# Every builder is a pure-Python factory that imports no library, so these probes
-# run everywhere. An entry here would mean a builder that cannot.
+# Modules a builder cannot run without. The cdtools and PtychoPINN builders are
+# pure-Python factories that run everywhere; PtychoFM's options module imports
+# ptycho_fm.config, whose models it re-declares, so its probe skips without it rather
+# than spawning a child only to report that import as schema drift.
 _REQUIRED_MODULES: dict[str, tuple[str, ...]] = {
     'cdtools': (),
     'ptychopinn': (),
-    'ptycho_fm': (),
+    'ptycho_fm': ('ptycho_fm',),
 }
 
 # Modules a builder must not pull in. Checked in the spawned probe, where no

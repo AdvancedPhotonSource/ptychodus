@@ -403,8 +403,9 @@ class TestFresnelTransformPropagator:
         wf = _gaussian_wavefield(params, sigma_px=8.0)
         result_fresnel = FresnelTransformPropagator(params).propagate(wf)
         result_fraunhofer = FraunhoferPropagator(params).propagate(wf)
+        # 2.2e-6 measured, inside the 2e-5 rad the input phase B reaches at the edge.
         numpy.testing.assert_allclose(
-            numpy.abs(result_fresnel), numpy.abs(result_fraunhofer), rtol=1e-3
+            numpy.abs(result_fresnel), numpy.abs(result_fraunhofer), rtol=5e-6
         )
 
 
@@ -446,8 +447,9 @@ class TestFraunhoferPropagator:
         wf = _gaussian_wavefield(params, sigma_px=8.0)
         result_fraunhofer = FraunhoferPropagator(params).propagate(wf)
         result_fresnel = FresnelTransformPropagator(params).propagate(wf)
+        # 2.2e-6 measured, inside the 2e-5 rad the input phase B reaches at the edge.
         numpy.testing.assert_allclose(
-            numpy.abs(result_fraunhofer), numpy.abs(result_fresnel), rtol=1e-3
+            numpy.abs(result_fraunhofer), numpy.abs(result_fresnel), rtol=5e-6
         )
 
 
@@ -645,6 +647,7 @@ class TestPropagatedProbe:
     def test_frozen_assignment_raises(self) -> None:
         result = _make_result()
         with pytest.raises(FrozenInstanceError):
+            # Deliberate: assigning to a frozen field must raise.
             result.wavefield = numpy.zeros_like(result.wavefield)  # type: ignore[misc]
 
     def test_save_npz_round_trip(self, tmp_path: Path) -> None:
@@ -970,7 +973,9 @@ class TestAngularSpectrumAnalytic:
         propagated = AngularSpectrumPropagator(params).propagate(_gaussian_beam(params))
 
         expected_m = _BEAM_WAIST_M * numpy.sqrt(1.0 + numpy.square(z_over_rayleigh))
-        assert _measure_waist_m(propagated, params) == pytest.approx(expected_m, rel=1e-3)
+        # The angular spectrum is exact for a band-limited field; truncating the sampled
+        # Gaussian leaves 6.2e-8.
+        assert _measure_waist_m(propagated, params) == pytest.approx(expected_m, rel=2e-7)
 
     @pytest.mark.parametrize('z_over_rayleigh', [0.5, 1.0, 2.0])
     def test_gaussian_beam_peak_amplitude_matches_analytic(self, z_over_rayleigh: float) -> None:
@@ -980,7 +985,8 @@ class TestAngularSpectrumAnalytic:
 
         expected = 1.0 / numpy.sqrt(1.0 + numpy.square(z_over_rayleigh))
         on_axis = float(numpy.abs(propagated[params.height_px // 2, params.width_px // 2]))
-        assert on_axis == pytest.approx(expected, rel=1e-3)
+        # Exact but for the sampled Gaussian's truncation, 3.9e-8.
+        assert on_axis == pytest.approx(expected, rel=1e-7)
 
     @pytest.mark.parametrize('z_over_rayleigh', [0.5, 1.0])
     def test_gaussian_beam_gouy_phase_matches_analytic(self, z_over_rayleigh: float) -> None:
@@ -1948,18 +1954,30 @@ _PG_NUM_PX = 256
 _PG_WAVELENGTH_M = energy_eV_to_wavelength_m(_PG_ENERGY_EV)
 
 
-def _product_geometry(**overrides: object) -> ProductGeometry:
+def _product_geometry(
+    *,
+    photon_energy_eV: float = _PG_ENERGY_EV,  # noqa: N803
+    probe_photon_count: float = _PG_PHOTON_COUNT,
+    exposure_time_s: float = _PG_EXPOSURE_S,
+    detector_distance_m: float = _PG_DISTANCE_M,
+    focus_object_distance_m: float = 0.0,
+    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
+    detector_extent: ImageExtent = ImageExtent(width_px=_PG_NUM_PX, height_px=_PG_NUM_PX),
+    detector_pixel_geometry: PixelGeometry = PixelGeometry(
+        width_m=_PG_PITCH_M, height_m=_PG_PITCH_M
+    ),
+) -> ProductGeometry:
     """A bound far-field geometry; keyword overrides replace any single input."""
-    kwargs: dict[str, object] = {
-        'photon_energy_eV': _PG_ENERGY_EV,
-        'probe_photon_count': _PG_PHOTON_COUNT,
-        'exposure_time_s': _PG_EXPOSURE_S,
-        'detector_distance_m': _PG_DISTANCE_M,
-        'detector_extent': ImageExtent(width_px=_PG_NUM_PX, height_px=_PG_NUM_PX),
-        'detector_pixel_geometry': PixelGeometry(width_m=_PG_PITCH_M, height_m=_PG_PITCH_M),
-    }
-    kwargs.update(overrides)
-    return compute_product_geometry(**kwargs)  # type: ignore[arg-type]
+    return compute_product_geometry(
+        photon_energy_eV=photon_energy_eV,
+        probe_photon_count=probe_photon_count,
+        exposure_time_s=exposure_time_s,
+        detector_distance_m=detector_distance_m,
+        focus_object_distance_m=focus_object_distance_m,
+        exit_wave_propagation=exit_wave_propagation,
+        detector_extent=detector_extent,
+        detector_pixel_geometry=detector_pixel_geometry,
+    )
 
 
 class TestComputeProductGeometryBeam:
@@ -2153,6 +2171,7 @@ class TestComputeProductGeometryDetector:
 
     def test_is_frozen(self) -> None:
         with pytest.raises(FrozenInstanceError):
+            # Deliberate: assigning to a frozen field must raise.
             _product_geometry().fresnel_number = 1.0  # type: ignore[misc]
 
 

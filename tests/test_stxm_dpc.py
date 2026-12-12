@@ -644,14 +644,15 @@ def test_builder_passes_its_regularization_through(phase_scan: _Scan) -> None:
 
 
 def test_near_field_builds_a_uniform_object_without_reading_the_data(
-    phase_scan: _Scan, caplog: pytest.LogCaptureFixture
+    phase_scan: _Scan, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     provider = _StubProvider(
         phase_scan.positions,
         exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
         assembled_data=phase_scan.data,
     )
-    provider.get_assembled_data = MagicMock(return_value=phase_scan.data)  # type: ignore[method-assign]
+    get_assembled_data = MagicMock(return_value=phase_scan.data)
+    monkeypatch.setattr(provider, 'get_assembled_data', get_assembled_data)
     builder = _builder('stxm_dpc', _settings())
 
     with caplog.at_level('WARNING'):
@@ -661,7 +662,7 @@ def test_near_field_builds_a_uniform_object_without_reading_the_data(
     # The builder's padding surrounds the generated canvas with zeros.
     generated = array[array != 0]
     numpy.testing.assert_allclose(generated, generated[0])
-    provider.get_assembled_data.assert_not_called()
+    get_assembled_data.assert_not_called()
 
 
 def test_a_zero_probe_is_treated_as_none(
@@ -884,7 +885,9 @@ def test_paganin_builds_on_the_decay_corrected_detector_sums(absorbing_scan: _Sc
         [],
     ).get_array()
 
-    numpy.testing.assert_allclose(numpy.abs(corrected), numpy.abs(clean), rtol=1e-3)
+    # The decay enters only through the detector sums the I0 divides out, so the
+    # correction is exact to roundoff; a missed correction is the 40 % decay itself.
+    numpy.testing.assert_allclose(numpy.abs(corrected), numpy.abs(clean), rtol=1e-12)
 
 
 def test_a_bound_probe_sets_the_builders_support(phase_scan: _Scan) -> None:

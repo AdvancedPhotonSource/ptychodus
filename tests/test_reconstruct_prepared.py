@@ -47,6 +47,7 @@ from ptychodus.cli._reconstruct_common import (  # noqa: E402
     ResolvedReconstruction,
     default_reconstruction,
 )
+from ptychodus.plugins.ptychi.options import PtyChiOptions  # noqa: E402
 
 PIXEL_M = 1.0e-9
 NUM_PATTERNS = 4
@@ -121,7 +122,8 @@ def _prepare(
 ) -> None:
     libraries = PluginRegistry.load_plugins().reconstructor_libraries
     resolved = default_reconstruction(libraries, exit_wave_propagation=exit_wave_propagation)
-    resolved.options.task.reconstructor_options.num_epochs = 6  # type: ignore[attr-defined]
+    assert isinstance(resolved.options, PtyChiOptions)
+    resolved.options.task.reconstructor_options.num_epochs = 6
     _reconstruct_standard._write_prepared_directory(
         logging.getLogger('test'),
         directory,

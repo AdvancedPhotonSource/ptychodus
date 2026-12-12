@@ -79,6 +79,7 @@ def test_a_reader_must_still_describe_itself() -> None:
             return 0
 
     with pytest.raises(TypeError, match='get_file_description'):
+        # Instantiating an abstract class on purpose; the rejection is what is under test.
         _Reader()  # type: ignore[abstract]
 
 
@@ -91,6 +92,7 @@ def test_a_writer_must_still_describe_itself() -> None:
             pass
 
     with pytest.raises(TypeError, match='get_file_description'):
+        # Instantiating an abstract class on purpose; the rejection is what is under test.
         _Writer()  # type: ignore[abstract]
 
 

@@ -372,6 +372,7 @@ def test_scale_object_phase_fractional_scaling_differs_when_wrapped() -> None:
     obj = _make_object(numpy.full((1, EXTENT_PX, EXTENT_PX), 0.9 * numpy.exp(1j * true_phase_rad)))
     scaled = scale_object_phase(obj, 2.5, unwrap_phase_rad=False)
 
+    # The wrapped scaling misses by a phase of order a radian, far outside this margin.
     assert not numpy.allclose(
         scaled.get_array(), 0.9 * numpy.exp(1j * true_phase_rad * 2.5), atol=1.0e-3
     )

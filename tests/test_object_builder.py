@@ -88,10 +88,12 @@ class _StubObjectGeometryProvider(ObjectGeometryProvider):
         photon_wavelength_m: float = 1.0e-10,
         mean_amplitude_transmission: float = 1.0,
         assembled_data: AssembledDiffractionData | None = None,
+        probe_positions: Sequence[ProbePosition] = (),
     ) -> None:
         self._photon_wavelength_m = photon_wavelength_m
         self._mean_amplitude_transmission = mean_amplitude_transmission
         self._assembled_data = assembled_data
+        self._probe_positions = probe_positions
 
     def get_assembled_data(self) -> AssembledDiffractionData | None:
         return self._assembled_data
@@ -127,7 +129,7 @@ class _StubObjectGeometryProvider(ObjectGeometryProvider):
         return ExitWavePropagation.FRAUNHOFER
 
     def get_probe_positions(self) -> Sequence[ProbePosition]:
-        return ()
+        return self._probe_positions
 
     def get_object_geometry(self) -> ObjectGeometry:
         return ObjectGeometry(
@@ -447,9 +449,6 @@ class TestPaganinReadsTheExperiment:
             numpy.zeros((4, 4), dtype=numpy.bool_),
         )
         builder = _make_builder('paganin', _make_settings(), has_diffraction_data=True)
-        provider = _StubObjectGeometryProvider(
-            photon_wavelength_m=photon_wavelength_m, assembled_data=assembled
-        )
         # A real 5x5 grid: the STXM step triangulates the positions, so coincident
         # points degenerate the hull.
         span_m = EXTENT_PX * PIXEL_SIZE_M / 3.0
@@ -462,7 +461,11 @@ class TestPaganinReadsTheExperiment:
             for row in range(5)
             for col in range(5)
         ]
-        provider.get_probe_positions = lambda: positions  # type: ignore[method-assign]
+        provider = _StubObjectGeometryProvider(
+            photon_wavelength_m=photon_wavelength_m,
+            assembled_data=assembled,
+            probe_positions=positions,
+        )
         return builder.build(provider, [0.0]).get_array()
 
     def test_photon_energy_reaches_the_filter(self) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from dataclasses import asdict, replace
+from typing import TYPE_CHECKING
 import json
 
 import numpy
@@ -24,6 +25,9 @@ from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
 from ptychodus.api.scattering.geometry import ScatteringGeometry
 
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
+
 _PIXEL_M = 1.0e-8
 _OBJECT_PX = 96
 _PROBE_PX = 16
@@ -31,8 +35,10 @@ _STEP_PX = 4
 _GRID_SIZE = 7
 
 
-def _metadata(**kwargs: object) -> ProductMetadata:
-    metadata = ProductMetadata(
+def _metadata(
+    *, i0_photons_per_count: float, scattering_geometry: ScatteringGeometry
+) -> ProductMetadata:
+    return ProductMetadata(
         name='test',
         comments='',
         detector_distance_m=1.0,
@@ -41,8 +47,9 @@ def _metadata(**kwargs: object) -> ProductMetadata:
         exposure_time_s=1.0,
         mass_attenuation_m2_per_kg=0.0,
         tomography_angle_deg=0.0,
+        i0_photons_per_count=i0_photons_per_count,
+        scattering_geometry=scattering_geometry,
     )
-    return replace(metadata, **kwargs)  # type: ignore[arg-type]
 
 
 def _smooth_field(seed: int, shape: tuple[int, int] = (_OBJECT_PX, _OBJECT_PX)) -> numpy.ndarray:
@@ -105,7 +112,8 @@ def _make_product(
     probe_array: numpy.ndarray | None = None,
     positions: ProbePositionSequence | None = None,
     pixel_m: float = _PIXEL_M,
-    **metadata: object,
+    i0_photons_per_count: float = 0.0,
+    scattering_geometry: ScatteringGeometry = ScatteringGeometry(),
 ) -> Product:
     if object_array is None:
         object_array = _object_array(0)
@@ -114,7 +122,9 @@ def _make_product(
         probe_array = _probe_modes(2)
 
     return Product(
-        metadata=_metadata(**metadata),
+        metadata=_metadata(
+            i0_photons_per_count=i0_photons_per_count, scattering_geometry=scattering_geometry
+        ),
         probe_positions=_raster_positions() if positions is None else positions,
         probes=ProbeEnsemble(
             array=probe_array.astype(numpy.complex128),
@@ -126,8 +136,8 @@ def _make_product(
     )
 
 
-def _assert_json_ready(scalars: object) -> None:
-    json.dumps(asdict(scalars))  # type: ignore[call-overload]
+def _assert_json_ready(scalars: DataclassInstance) -> None:
+    json.dumps(asdict(scalars))
 
 
 # --------------------------------------------------------------------------- probe

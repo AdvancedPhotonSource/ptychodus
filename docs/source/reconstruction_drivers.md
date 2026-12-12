@@ -103,7 +103,7 @@ fly054/
 With `--save-images`, each checkpoint is followed by PNG images of it in `images/`, numbered by progress like the products: `images/object_phase.000100.png` shows `product.000100.h5`. They are for a quick look at a run in progress; the checkpoint product holds the values. `ptychodus-reconstruct-pear` and `ptychodus-reconstruct-batch-lamni` write them by default (`--no-save-images`, or `misc.save_images: false` in batch settings, turns them off); every other driver writes them only when asked.
 
 | Image | Shows | Colormap | Color range |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `object_phase` | unwrapped phase of the object, in radians | `gray` | 1st to 99th percentile, clipped |
 | `object_amplitude` | amplitude of the object | `gray` | 1st to 99th percentile, clipped |
 | `object_layerNN_phase` | unwrapped phase of layer NN of a multislice object, in radians | `gray` | 1st to 99th percentile of all layers, clipped |

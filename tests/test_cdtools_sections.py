@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 
+from ptychodus.model.parameters import ParameterGroup
 from ptychodus.model.settings import SettingsRegistry
 from ptychodus.model.declared import declare_in, describe, restore
 from ptychodus.model.processing.core import _BRANCHES_BY_LIBRARY
@@ -76,7 +77,7 @@ def test_a_stage_with_no_epochs_is_skipped() -> None:
 class TestRoundTrip:
     def _build(self) -> SettingsRegistry:
         registry = SettingsRegistry()
-        groups: dict[str, object] = {}
+        groups: dict[str, ParameterGroup] = {}
 
         for branch in _BRANCHES:
             group = groups.get(branch.group_name)
@@ -85,7 +86,7 @@ class TestRoundTrip:
                 group = registry.create_group(branch.group_name)
                 groups[branch.group_name] = group
 
-            declare_in(group, _described(branch))  # type: ignore[arg-type]
+            declare_in(group, _described(branch))
 
         return registry
 

@@ -22,7 +22,11 @@ import pytest
 
 pytest.importorskip('ptychi')
 
-from ptychodus.api.product import LossValue  # noqa: E402
+from ptychodus.api.geometry import PixelGeometry  # noqa: E402
+from ptychodus.api.object import Object, ObjectCenter  # noqa: E402
+from ptychodus.api.probe import ProbeEnsemble  # noqa: E402
+from ptychodus.api.probe_positions import ProbePositionSequence  # noqa: E402
+from ptychodus.api.product import LossValue, Product, ProductMetadata  # noqa: E402
 from ptychodus.api.propagate import ExitWavePropagation  # noqa: E402
 from ptychodus.api.reconstruct import ReconstructOutput  # noqa: E402
 
@@ -90,10 +94,33 @@ def test_a_failure_finishes_with_its_type_and_traceback() -> None:
 
 
 def _output(progress: int, loss: float | None) -> ReconstructOutput:
-    class _Product:
-        losses = [] if loss is None else [LossValue(epoch=progress, value=loss)]
-
-    return ReconstructOutput(product=_Product(), progress=progress)  # type: ignore[arg-type]
+    pixel_geometry = PixelGeometry(width_m=1.0e-9, height_m=1.0e-9)
+    product = Product(
+        metadata=ProductMetadata(
+            name='fake',
+            comments='',
+            detector_distance_m=1.0,
+            photon_energy_eV=10_000.0,
+            probe_photon_count=1.0,
+            exposure_time_s=1.0,
+            mass_attenuation_m2_per_kg=0.0,
+            tomography_angle_deg=0.0,
+        ),
+        probe_positions=ProbePositionSequence([]),
+        probes=ProbeEnsemble(
+            array=numpy.zeros((1, 1, 4, 4), dtype=numpy.complex64),
+            opr_weights=None,
+            pixel_geometry=pixel_geometry,
+        ),
+        object_=Object(
+            array=numpy.zeros((1, 4, 4), dtype=numpy.complex64),
+            layer_spacing_m=[],
+            pixel_geometry=pixel_geometry,
+            center=ObjectCenter(0.0, 0.0),
+        ),
+        losses=[] if loss is None else [LossValue(epoch=progress, value=loss)],
+    )
+    return ReconstructOutput(product=product, progress=progress)
 
 
 @pytest.mark.parametrize('loss', [float('inf'), float('-inf'), float('nan')])

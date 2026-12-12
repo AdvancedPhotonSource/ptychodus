@@ -380,16 +380,21 @@ def test_every_mda_reader_registers() -> None:
 # detector channels. The descriptions below are the ones real 19idAERO files carry.
 
 
-def _isn_reader(**overrides: object) -> MDADetectorChannelPositionFileReader:
-    kwargs: dict[str, object] = {
-        'description': _TEST_DESCRIPTION,
-        'x_channel': 'X Axis',
-        'y_channel': 'Piezo Y',
-        'x_index_fallback': 1,
-        'y_index_fallback': 0,
-    }
-    kwargs.update(overrides)
-    return MDADetectorChannelPositionFileReader(MILLIMETER_M, **kwargs)  # type: ignore[arg-type]
+def _isn_reader(
+    *,
+    x_index_fallback: int = 1,
+    y_index_fallback: int = 0,
+    x_scale_to_meters: float | None = None,
+) -> MDADetectorChannelPositionFileReader:
+    return MDADetectorChannelPositionFileReader(
+        MILLIMETER_M,
+        description=_TEST_DESCRIPTION,
+        x_channel='X Axis',
+        y_channel='Piezo Y',
+        x_index_fallback=x_index_fallback,
+        y_index_fallback=y_index_fallback,
+        x_scale_to_meters=x_scale_to_meters,
+    )
 
 
 @pytest.fixture

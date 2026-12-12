@@ -180,14 +180,6 @@ def test_the_average_pattern_probe_is_the_standard_drivers() -> None:
         data.get_indexes(), data.get_patterns(), bad_pixels=data.get_bad_pixels()
     )
     assert moments is not None
-    common = dict(
-        detector_pixel_geometry=data.get_pixel_geometry(),
-        photon_wavelength_m=1.24e-10,
-        detector_distance_m=2.0,
-        exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
-        focus_object_distance_m=-5e-4,
-        probe_photon_count=1.0e6,
-    )
 
     batch = _build_initial_probe(
         _settings(),
@@ -196,13 +188,23 @@ def test_the_average_pattern_probe_is_the_standard_drivers() -> None:
         moments,
         num_positions=6,
         rng=numpy.random.default_rng(1),
-        **common,  # type: ignore[arg-type]
+        detector_pixel_geometry=data.get_pixel_geometry(),
+        photon_wavelength_m=1.24e-10,
+        detector_distance_m=2.0,
+        exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
+        focus_object_distance_m=-5e-4,
+        probe_photon_count=1.0e6,
     )
     standard = generate_average_pattern_initial_probe(
         logging.getLogger(__name__),
         geometry,
         moments,
-        **common,  # type: ignore[arg-type]
+        detector_pixel_geometry=data.get_pixel_geometry(),
+        photon_wavelength_m=1.24e-10,
+        detector_distance_m=2.0,
+        exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
+        focus_object_distance_m=-5e-4,
+        probe_photon_count=1.0e6,
     )
 
     numpy.testing.assert_allclose(batch.get_mean_probe().get_array(), standard.get_array())

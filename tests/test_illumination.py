@@ -561,6 +561,8 @@ class TestEstimateCoverageStep:
         rng = numpy.random.default_rng(1)
         burst = numpy.repeat(grid, 5, axis=0) + rng.normal(scale=1.0e-10, size=(2000, 2))
 
+        # The 0.1 nm jitter moves the estimate 0.2 %; a burst read as steps would put it
+        # at the jitter's scale, three orders below.
         assert estimate_coverage_step_m(_sequence(burst)) == pytest.approx(1.0e-7, rel=0.01)
         assert estimate_coverage_step_m(
             _sequence(numpy.concatenate((grid, grid)))

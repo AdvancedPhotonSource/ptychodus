@@ -8,6 +8,7 @@ frames from unrelated scans instead of failing.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import h5py
@@ -36,8 +37,18 @@ _DATA_PATH = '/entry/data/data'
 _TEST_DESCRIPTION = 'Test Files'
 
 
-def _aps2id_reader(**kwargs: object) -> APS2IDDiffractionFileReader:
-    return APS2IDDiffractionFileReader(description=_TEST_DESCRIPTION, **kwargs)  # type: ignore[arg-type]
+def _aps2id_reader(
+    *,
+    line_counter_base: int = 1,
+    line_counter_base_by_prefix: Mapping[str, int] | None = None,
+    mda_name_templates: Sequence[str] = (),
+) -> APS2IDDiffractionFileReader:
+    return APS2IDDiffractionFileReader(
+        description=_TEST_DESCRIPTION,
+        line_counter_base=line_counter_base,
+        line_counter_base_by_prefix=line_counter_base_by_prefix,
+        mda_name_templates=mda_name_templates,
+    )
 
 
 def _tiff_reader() -> TiffDiffractionFileReader:

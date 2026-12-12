@@ -82,7 +82,9 @@ def _scan_info(
     detector_descriptions: list[str] | None = None,
     detector_names: list[str] | None = None,
 ) -> bytes:
-    descriptions = detector_descriptions or [None] * len(detectors)  # type: ignore[list-item]
+    descriptions: list[str | None] = (
+        list(detector_descriptions) if detector_descriptions else [None] * len(detectors)
+    )
     names = detector_names or [f'detector{i}' for i in range(len(detectors))]
     return (
         _string('scan1')

@@ -76,6 +76,7 @@ def test_a_flat_field_the_model_applies_multiplies_the_prediction() -> None:
     without = measure_probe_gauge(parameters, far_field_intensity)
 
     assert with_it.to_cdtools == pytest.approx(1.0, rel=1e-9)
+    # Ignoring the flat field leaves the gauge 0.8 % off, eight times this margin.
     assert without.to_cdtools != pytest.approx(1.0, rel=1e-3)
 
 

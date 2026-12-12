@@ -19,6 +19,8 @@ import dataclasses
 import json
 import logging
 import argparse
+from collections.abc import Callable
+from functools import partial
 import math
 import operator
 
@@ -61,7 +63,7 @@ from ptychodus.plugins.ptychi.algorithms import (  # noqa: E402
     _ALGORITHM_CLASSES,
     build_reconstructors,
 )
-from ptychodus.plugins.ptychi.options import apply_to_task  # noqa: E402
+from ptychodus.plugins.ptychi.options import PtyChiOptions, apply_to_task  # noqa: E402
 
 # The name pty-chi registers itself under, which is how the parameter store files it.
 _LIBRARY = 'pty-chi'
@@ -161,14 +163,13 @@ class _Harness:
         self.registry = SettingsRegistry()
         self.store = ProcessingParameterStore(self.registry)
         self._names: list[str] = []
+        self._group_names: dict[str, set[str]] = {}
 
         for reconstructor in build_reconstructors():
-            self.store.register(
-                _LIBRARY,
-                reconstructor,
-                sections_for(reconstructor.name, reconstructor.get_default_options()),
-            )
+            sections = sections_for(reconstructor.name, reconstructor.get_default_options())
+            self.store.register(_LIBRARY, reconstructor, sections)
             self._names.append(reconstructor.name)
+            self._group_names[reconstructor.name] = {section.group_name for section in sections}
 
     @property
     def names(self) -> list[str]:
@@ -189,6 +190,14 @@ class _Harness:
     def all_task_options(self, product: Product) -> list:
         return [self.task_options(name, product) for name in self._names]
 
+    def task_options_reading(self, group_name: str, product: Product) -> list:
+        """The task options of every algorithm whose settings include *group_name*."""
+        return [
+            self.task_options(name, product)
+            for name in self._names
+            if group_name in self._group_names[name]
+        ]
+
     def numeric_parameters(self):
         for group_name in sorted(self.registry):
             if not group_name.startswith('PtyChi'):
@@ -196,7 +205,7 @@ class _Harness:
 
             for key, parameter in self.registry[group_name].parameters().items():
                 if isinstance(parameter, (RealParameter, IntegerParameter)):
-                    yield f'{group_name}.{key}', parameter
+                    yield group_name, key, parameter
 
 
 def test_default_settings_build_valid_options() -> None:
@@ -234,20 +243,26 @@ def test_boundary_values_build_valid_options() -> None:
 
     This catches ptychodus bounds that are looser than pty-chi's enforced
     constraints (e.g. an inclusive minimum of 0 where pty-chi requires ``gt=0``).
+
+    Each bound is checked against every algorithm that reads its group: a shared group
+    feeds each algorithm's own options classes, whose constraints may differ. The
+    seconds this takes go to reading the options back through the store, as a run does.
     """
     harness = _Harness()
     product = _make_reconstruct_input().product
 
-    for label, parameter in harness.numeric_parameters():
+    for group_name, key, parameter in harness.numeric_parameters():
         original = parameter.get_value()
         for bound in (parameter.get_minimum(), parameter.get_maximum()):
             if bound is None:
                 continue
             parameter.set_value(bound)
             try:
-                harness.all_task_options(product)
+                harness.task_options_reading(group_name, product)
             except Exception as exc:  # noqa: BLE001 - surface the offending parameter
-                pytest.fail(f'{label} = {bound!r} produced invalid pty-chi options: {exc}')
+                pytest.fail(
+                    f'{group_name}.{key} = {bound!r} produced invalid pty-chi options: {exc}'
+                )
         parameter.set_value(original)
 
 
@@ -592,7 +607,8 @@ def test_printed_defaults_round_trip_to_that_algorithm(
     )
 
     assert resolved.selectors() == {'library': 'PtyChi', 'algorithm': algorithm}
-    assert type(resolved.options.task) is task_options_classes()[algorithm]  # type: ignore[attr-defined]
+    assert isinstance(resolved.options, PtyChiOptions)
+    assert type(resolved.options.task) is task_options_classes()[algorithm]
 
 
 def test_the_printed_header_is_only_comments(capsys: pytest.CaptureFixture[str]) -> None:
@@ -1255,11 +1271,6 @@ _INPUT_PHOTONS = 1.0e6
 # spectrum's sampling number nine orders below one, which the propagation check refuses.
 _NEAR_FIELD_PIXEL_M = 1.0e-6
 _NEAR_FIELD_DISTANCE_M = 1.0e-3
-_NEAR_FIELD_KWARGS: dict[str, object] = {
-    'exit_wave_propagation': ExitWavePropagation.ANGULAR_SPECTRUM,
-    'pixel_m': _NEAR_FIELD_PIXEL_M,
-    'distance_m': _NEAR_FIELD_DISTANCE_M,
-}
 
 
 def _reconstruct_input(
@@ -1327,26 +1338,36 @@ def _aligned_for(parameters: ReconstructInput) -> PtychographyTaskOptions:
     return align_task_options_with_product(LSQMLOptions(), parameters.product)
 
 
+_NEAR_FIELD_INPUT = partial(
+    _reconstruct_input,
+    exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+    pixel_m=_NEAR_FIELD_PIXEL_M,
+    distance_m=_NEAR_FIELD_DISTANCE_M,
+)
+
+
 @pytest.mark.parametrize(
-    'kwargs',
+    'make_input',
     [
-        pytest.param({}, id='far-field'),
-        pytest.param(_NEAR_FIELD_KWARGS, id='near-field-angular-spectrum'),
+        pytest.param(_reconstruct_input, id='far-field'),
+        pytest.param(_NEAR_FIELD_INPUT, id='near-field-angular-spectrum'),
         pytest.param(
-            {'exit_wave_propagation': ExitWavePropagation.FRESNEL_TRANSFORM},
+            partial(
+                _reconstruct_input, exit_wave_propagation=ExitWavePropagation.FRESNEL_TRANSFORM
+            ),
             id='fresnel-transform',
         ),
     ],
 )
 def test_fft_shift_is_set_exactly_when_no_near_field_propagator_is(
-    kwargs: dict[str, object],
+    make_input: Callable[[], ReconstructInput],
 ) -> None:
     """pty-chi rolls the patterns on `fft_shift`, but leaves setting it to the caller.
 
     Only far field compares against the plain FFT, whose DC component sits at a corner,
     and only far field leaves the near-field propagator unselected.
     """
-    aligned = _aligned_for(_reconstruct_input(**kwargs))  # type: ignore[arg-type]
+    aligned = _aligned_for(make_input())
     near_field_propagator = (
         aligned.reconstructor_options.forward_model_options.near_field_propagator
     )
@@ -1357,13 +1378,20 @@ def test_fft_shift_is_set_exactly_when_no_near_field_propagator_is(
 
 
 @pytest.mark.parametrize(
-    'kwargs',
+    'make_input',
     [
-        pytest.param({}, id='far-field'),
-        pytest.param(_NEAR_FIELD_KWARGS, id='near-field-angular-spectrum'),
+        pytest.param(_reconstruct_input, id='far-field'),
+        pytest.param(_NEAR_FIELD_INPUT, id='near-field-angular-spectrum'),
     ],
 )
-def test_ptychi_predicts_the_photons_a_matched_probe_carries(kwargs: dict[str, object]) -> None:
+# pty-chi builds its ROI bounding box from the position tensor, which carries a gradient
+# whether or not positions are optimized; nothing ptychodus passes changes that.
+@pytest.mark.filterwarnings(
+    'ignore:Converting a tensor with requires_grad=True to a scalar:UserWarning'
+)
+def test_ptychi_predicts_the_photons_a_matched_probe_carries(
+    make_input: Callable[[], ReconstructInput],
+) -> None:
     """The probe crosses unscaled, which is right only while pty-chi's forward model puts
     `sum|P|^2` photons on the detector.
 
@@ -1374,7 +1402,7 @@ def test_ptychi_predicts_the_photons_a_matched_probe_carries(kwargs: dict[str, o
     """
     from ptychi.api.enums import Devices
 
-    parameters = _reconstruct_input(**kwargs)  # type: ignore[arg-type]
+    parameters = make_input()
     options = _aligned_for(parameters)
     options.reconstructor_options.num_epochs = 1
     # pty-chi leaves torch's default device wherever the task put it.
@@ -1685,6 +1713,7 @@ def test_alignment_keeps_the_callers_binning_factor() -> None:
 def test_a_product_built_for_the_binning_factor_passes(
     exit_wave_propagation: ExitWavePropagation,
 ) -> None:
+    """Does not raise; the refusal below proves the same check can."""
     _verify_binned(
         _binned_propagation_input(exit_wave_propagation, angular_spectrum_sampling_number=4.0)
     )

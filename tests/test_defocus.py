@@ -100,8 +100,9 @@ def test_the_floor_is_the_step_of_the_positions_that_pair_with_patterns() -> Non
     ]
 
     expected = _sampling().coverage_step_m
+    # Only a sanity anchor: the estimate reads the 0.2 um grid 1.8 % long.
     assert expected == pytest.approx(2.0e-7, rel=0.05)
-    assert _sampling(doubled).coverage_step_m == pytest.approx(expected, rel=1e-3)
+    assert _sampling(doubled).coverage_step_m == pytest.approx(expected)
     assert _sampling(positions + stray).coverage_step_m == pytest.approx(expected)
 
 

@@ -75,16 +75,11 @@ def test_entry_points_were_discovered() -> None:
 
 
 @pytest.mark.parametrize(('source', 'module', 'function'), ENTRY_POINTS)
-def test_entry_point_module_resolves(source: str, module: str, function: str) -> None:
-    assert find_spec(module) is not None, (
-        f'{source} names child module "{module}", which does not exist.'
-    )
-
-
-@pytest.mark.parametrize(('source', 'module', 'function'), ENTRY_POINTS)
 def test_entry_point_function_exists(source: str, module: str, function: str) -> None:
     spec = find_spec(module)
-    assert spec is not None and spec.origin is not None
+    assert spec is not None and spec.origin is not None, (
+        f'{source} names child module "{module}", which does not exist.'
+    )
     tree = ast.parse(Path(spec.origin).read_text(), filename=spec.origin)
     defined = {
         node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))

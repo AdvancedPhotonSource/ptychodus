@@ -46,6 +46,7 @@ from diffraction_dataset_fixtures import (
     GEOMETRY,
     BlockingArray,
     FailingArray,
+    event_on_log,
     make_array,
     make_dataset,
 )
@@ -460,29 +461,32 @@ def test_assemble_stops_early_when_asked() -> None:
     # then guaranteed to be PENDING when _map_arrays sweeps future.cancel() over
     # them. should_stop has to release the gate as it answers -- the release cannot
     # wait for a later callback, because a cancelled future only wakes as_completed
-    # once a worker dequeues it, and this worker is the only one there is. The
-    # release delay then keeps that worker inside the gated read while the sweep,
-    # microseconds of work on an already-running thread, lands ahead of it.
+    # once a worker dequeues it, and this worker is the only one there is. The worker
+    # then stays inside the gated read until the sweep logs that it has cancelled the
+    # pending arrays, so exactly the first two arrays are read.
     gate = threading.Event()
-    gated = BlockingArray(_array('a1', 2, 2, 2), gate, release_delay_sec=0.05)
-    arrays: list[DiffractionArray] = [_array(f'a{i}', 2 * i, 2, i + 1) for i in range(8)]
-    arrays[1] = gated
     assembled: list[int] = []
 
-    def stop_once_the_worker_is_parked() -> bool:
-        gated.entered.wait(timeout=10.0)
-        gate.set()
-        return True
+    with event_on_log('ptychodus.api.assemble', 'Stop requested') as swept:
+        gated = BlockingArray(_array('a1', 2, 2, 2), gate, release=swept)
+        arrays: list[DiffractionArray] = [_array(f'a{i}', 2 * i, 2, i + 1) for i in range(8)]
+        arrays[1] = gated
 
-    assemble_dataset(
-        make_dataset(arrays, (4, 4)),
-        on_array_assembled=lambda i, label, view: assembled.append(i),
-        should_stop=stop_once_the_worker_is_parked,
-        max_workers=1,
-    )
+        def stop_once_the_worker_is_parked() -> bool:
+            gated.entered.wait(timeout=10.0)
+            gate.set()
+            return True
 
+        assemble_dataset(
+            make_dataset(arrays, (4, 4)),
+            on_array_assembled=lambda i, label, view: assembled.append(i),
+            should_stop=stop_once_the_worker_is_parked,
+            max_workers=1,
+        )
+
+    assert swept.is_set()
     assert not gated.timed_out
-    assert 0 < len(assembled) < 8
+    assert sorted(assembled) == [0, 1]
 
 
 def test_assemble_returns_the_supplied_buffer() -> None:

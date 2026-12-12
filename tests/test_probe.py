@@ -161,6 +161,7 @@ class TestEstimateProbeSize:
         metrics = estimate_probe_size(disk, PIXEL_GEOMETRY)
 
         ratio = metrics.rms_major_axis_length_m / metrics.fwhm_major_axis_length_m
+        # The pixelated disk's ratio is 4.2e-4 from the continuous one; twice that.
         numpy.testing.assert_allclose(ratio, 1.0 / numpy.sqrt(3.0), rtol=1.0e-3)
 
     def test_elliptical_disk_round_trip(self) -> None:
@@ -994,7 +995,8 @@ def test_resample_probe_ensemble_preserves_the_photon_count() -> None:
 
     before = numpy.sum(numpy.abs(probes.get_array()) ** 2)
     after = numpy.sum(numpy.abs(resampled.get_array()) ** 2)
-    assert after == pytest.approx(before, rel=1.0e-3)
+    # Interpolation moves 1.7e-5 of the photons; an unabsorbed pixel area is a factor.
+    assert after == pytest.approx(before, rel=5.0e-5)
 
 
 def test_resample_probe_ensemble_lands_on_the_target_grid() -> None:
@@ -1279,10 +1281,15 @@ class TestConformOPRWeights:
         conformed = conform_opr_weights(self._rng(), probes, 11, OPRWeightPolicy.COLLAPSE)
         numpy.testing.assert_array_equal(conformed.get_array()[0], self._array()[0])
 
-    def test_a_probe_without_a_pixel_size_conforms_without_raising(self) -> None:
+    def test_a_probe_without_a_pixel_size_conforms(self) -> None:
         probes = ProbeEnsemble(self._array(), self._weights(), None)
         conformed = conform_opr_weights(self._rng(), probes, 11, OPRWeightPolicy.AVERAGE)
-        assert conformed.get_opr_weights_or_none() is not None
+        with pytest.raises(ValueError, match='Missing probe pixel geometry'):
+            conformed.get_pixel_geometry()
+        numpy.testing.assert_allclose(
+            conformed.get_opr_weights(),
+            numpy.broadcast_to(self._weights().mean(axis=0), (11, self.NUM_COHERENT_MODES)),
+        )
 
     @pytest.mark.parametrize('num_positions', [0, -1])
     def test_non_positive_position_count_is_rejected(self, num_positions: int) -> None:

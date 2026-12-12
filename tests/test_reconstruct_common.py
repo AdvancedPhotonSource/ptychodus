@@ -19,7 +19,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from pathlib import Path
 from collections.abc import Callable, Sequence
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 
 import logging
 import signal
@@ -89,6 +89,7 @@ from ptychodus.cli._reconstruct_common import (  # noqa: E402
     run_reconstruction,
     save_assembled_diffraction,
 )
+from ptychodus.plugins.ptychi.options import BHPtyChiOptions, LSQMLPtyChiOptions  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -763,12 +764,14 @@ def test_the_default_is_a_fresh_object_each_time() -> None:
     first = default_reconstruction(
         libraries, exit_wave_propagation=ExitWavePropagation.FRAUNHOFER
     ).options
-    first.task.reconstructor_options.num_epochs = 11  # type: ignore[attr-defined]
+    assert isinstance(first, LSQMLPtyChiOptions)
+    first.task.reconstructor_options.num_epochs = 11
 
     second = default_reconstruction(
         libraries, exit_wave_propagation=ExitWavePropagation.FRAUNHOFER
     ).options
-    assert second.task.reconstructor_options.num_epochs != 11  # type: ignore[attr-defined]
+    assert isinstance(second, LSQMLPtyChiOptions)
+    assert second.task.reconstructor_options.num_epochs != 11
 
 
 def test_a_written_document_reads_back_as_the_same_run(tmp_path: Path) -> None:
@@ -776,7 +779,8 @@ def test_a_written_document_reads_back_as_the_same_run(tmp_path: Path) -> None:
     resolved = default_reconstruction(
         libraries, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM
     )
-    resolved.options.task.reconstructor_options.num_epochs = 9  # type: ignore[attr-defined]
+    assert isinstance(resolved.options, BHPtyChiOptions)
+    resolved.options.task.reconstructor_options.num_epochs = 9
     options_file = tmp_path / 'reconstruct_options.yaml'
     options_file.write_text(resolved.dump())
 
@@ -784,7 +788,8 @@ def test_a_written_document_reads_back_as_the_same_run(tmp_path: Path) -> None:
 
     assert loaded.selectors() == resolved.selectors()
     assert type(loaded.options) is type(resolved.options)
-    assert loaded.options.task.reconstructor_options.num_epochs == 9  # type: ignore[attr-defined]
+    assert isinstance(loaded.options, BHPtyChiOptions)
+    assert loaded.options.task.reconstructor_options.num_epochs == 9
 
 
 def test_a_document_naming_an_unknown_library_is_refused(tmp_path: Path) -> None:
@@ -873,35 +878,42 @@ class _FakeSummary:
         self.mean_pattern = numpy.array([[1, 9], [3, 4]], dtype=numpy.uint16)
 
 
-class _FakeMetadata:
-    def __init__(self, extent: ImageExtent, beam_center: BeamCenter | None) -> None:
-        self.detector_extent = extent
-        self.beam_center = beam_center
-
-
-class _FakeDataset:
+class _FakeDataset(SimpleDiffractionDataset):
     """Only what resolve_crop_region touches: metadata, and the patterns it may summarize."""
 
     def __init__(self, extent: ImageExtent, beam_center: BeamCenter | None = None) -> None:
-        self._metadata = _FakeMetadata(extent, beam_center)
+        metadata = DiffractionMetadata(
+            num_patterns_per_array=[],
+            pattern_dtype=numpy.dtype(numpy.uint16),
+            detector_extent=extent,
+            beam_center=beam_center,
+        )
+        super().__init__(metadata, DiffractionDatasetLayoutNode.create_root(), [])
 
-    def get_metadata(self) -> _FakeMetadata:
-        return self._metadata
 
-    def get_bad_pixels(self) -> numpy.ndarray:
-        return numpy.zeros(self._metadata.detector_extent.get_shape(), dtype=bool)
-
-
-def _resolve(dataset: _FakeDataset, **kwargs: object) -> CropRegion | None:
-    defaults: dict[str, object] = {
-        'crop_extent_px': None,
-        'beam_center_x_px': None,
-        'beam_center_y_px': None,
-        'bad_pixels': None,
-        'value_filter': None,
-    }
-    defaults.update(kwargs)
-    return resolve_crop_region(logging.getLogger('test'), dataset, **defaults)  # type: ignore[arg-type]
+def _resolve(
+    dataset: _FakeDataset,
+    *,
+    crop_extent_px: int | Literal['auto', 'full'] | None = None,
+    beam_center_x_px: int | None = None,
+    beam_center_y_px: int | None = None,
+    value_filter: FilterValuesStep | None = None,
+    corrections: DetectorCorrections | None = None,
+    warm_start_extent: ImageExtent | None = None,
+    subject: str = 'dataset',
+) -> CropRegion | None:
+    return resolve_crop_region(
+        logging.getLogger('test'),
+        dataset,
+        crop_extent_px=crop_extent_px,
+        beam_center_x_px=beam_center_x_px,
+        beam_center_y_px=beam_center_y_px,
+        bad_pixels=None,
+        value_filter=value_filter,
+        corrections=corrections,
+        warm_start_extent=warm_start_extent,
+        subject=subject,
+    )
 
 
 def test_a_full_extent_reads_the_whole_frame_without_summarizing(

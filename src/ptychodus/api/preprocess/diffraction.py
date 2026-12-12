@@ -325,12 +325,6 @@ class DiffractionPrepPipeline(BaseModel):
         patterns = self.apply_to_patterns(array.get_patterns())
         return SimpleDiffractionArray(array.get_label(), array.get_indexes(), patterns)
 
-    def compute_output_extent(self, extent: ImageExtent) -> ImageExtent:
-        """Return the extent the pipeline would produce, without touching pattern data."""
-        for step in self.steps:
-            extent = step.apply_to_extent(extent)
-        return extent
-
     def compute_output_pixel_geometry(self, geometry: PixelGeometry) -> PixelGeometry:
         """Return the pixel geometry the pipeline would produce, without touching pattern data."""
         for step in self.steps:

@@ -77,6 +77,8 @@ def test_coarse_pass_recovers_transform_with_outliers() -> None:
         rng=numpy.random.default_rng(7),
     )
 
+    # The inliers carry no noise, so the refit on them is exact to roundoff; one outlier
+    # let in moves the fit by its millimetre over a 0.1 mm field.
     numpy.testing.assert_allclose(
         [
             result.linear_transform.a00,
@@ -85,7 +87,7 @@ def test_coarse_pass_recovers_transform_with_outliers() -> None:
             result.linear_transform.a11,
         ],
         [truth.a00, truth.a01, truth.a10, truth.a11],
-        atol=5e-3,
+        atol=1e-12,
     )
     # Translation: scaled by the scan extent (~1e-4), so allow proportional tolerance.
     assert abs(result.pairs[0].translation_x_m - truth.a02) < 1e-6
@@ -1322,7 +1324,8 @@ def test_transform_product_resamples_the_object_onto_the_corrected_grid() -> Non
     actual = corrected.object_.get_array()[0][interior]
 
     assert actual.dtype == product.object_.get_array().dtype
-    numpy.testing.assert_allclose(actual, expected[interior], atol=2e-3)
+    # Interpolating the smooth field onto the warped grid leaves 2.5e-4; twice that.
+    numpy.testing.assert_allclose(actual, expected[interior], atol=5e-4)
 
 
 def test_transform_product_does_not_mutate_its_input() -> None:

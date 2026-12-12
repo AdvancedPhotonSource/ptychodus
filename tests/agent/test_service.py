@@ -10,10 +10,11 @@ from typing import Any
 import anyio
 import pytest
 from ag_ui.core import BaseEvent, RunStartedEvent
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic_ai.messages import BinaryContent, ModelRequest, ToolReturnPart
 
-from ptychodus.agent.app import _audited, _TurnAudit
+from ptychodus.agent.app import _AgentService, _audited, _TurnAudit
 from ptychodus.agent.events import RENDERED_TEXT_EVENT
 from ptychodus.agent.rendering import utf16_length
 from ptychodus.agent.store import TurnOutcome, TurnRecord
@@ -53,8 +54,15 @@ def _turn(
     return read_events(response.text)
 
 
+def _service(client: TestClient) -> _AgentService:
+    assert isinstance(client.app, FastAPI)
+    service = client.app.state.agent_service
+    assert isinstance(service, _AgentService)
+    return service
+
+
 def _turns(client: TestClient, user: str) -> list[TurnRecord]:
-    store = client.app.state.agent_service.store  # type: ignore[attr-defined]
+    store = _service(client).store
     assert client.portal is not None
     turns: list[TurnRecord] = client.portal.call(store.list_turns, user)
     return turns
@@ -202,7 +210,7 @@ def test_a_turn_is_refused_while_another_runs_in_its_conversation(
 ) -> None:
     client = agent_client(_scripted(webapp).model())
     conversation_id = _new_conversation(client)
-    client.app.state.agent_service.active_conversations.add(conversation_id)  # type: ignore[attr-defined]
+    _service(client).active_conversations.add(conversation_id)
 
     response = client.post(
         f'/agent/v1/conversations/{conversation_id}/turns',
@@ -257,7 +265,7 @@ def test_a_turn_whose_stream_is_closed_early_is_recorded_as_cancelled(
 ) -> None:
     client = agent_client(_scripted(webapp).model())
     conversation_id = _new_conversation(client)
-    service = client.app.state.agent_service  # type: ignore[attr-defined]
+    service = _service(client)
     service.active_conversations.add(conversation_id)
 
     async def endless() -> AsyncIterator[BaseEvent]:

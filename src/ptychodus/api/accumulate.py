@@ -14,7 +14,6 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 import logging
 import threading
-from typing import cast
 
 import numpy
 
@@ -34,7 +33,7 @@ from .diffraction import (
 from .geometry import ImageExtent
 from .preprocess.inpaint import BiharmonicInpainter
 from .moments import PatternStatistics, compute_intensity_moments
-from .preprocess.diffraction import BinningStep, inpaint_bad_pixels
+from .preprocess.diffraction import BinningStep
 from .typing import IntegerArrayType, RealArrayType
 
 __all__ = [
@@ -79,15 +78,6 @@ class DiffractionMoments:
     center_of_mass_y_px: RealArrayType
     binning: BinningStep | None = None
     binned_patterns: RealArrayType | None = None
-
-    def inpainted_mean_pattern(self) -> RealArrayType:
-        """The mean pattern with its bad pixels inpainted.
-
-        Inpainting is linear for a fixed mask, so this equals the mean of the inpainted
-        patterns exactly, while costing one fill rather than one per pattern.
-        """
-        # A float64 pattern inpaints to float64; the overload only promises the dtype family.
-        return cast(RealArrayType, inpaint_bad_pixels(self.mean_pattern, self.bad_pixels))
 
     def select(self, indexes: Sequence[int] | IntegerArrayType) -> DiffractionMoments:
         """Keep the per-pattern rows whose index is in *indexes*, in their stored order.

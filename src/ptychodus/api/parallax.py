@@ -42,12 +42,6 @@ from .accumulate import DiffractionMoments
 from .affine import AffineTransform, AffineTransformComponents
 from .fourier import fourier_shift_2d
 from .object import ObjectGeometry
-from .preprocess.diffraction import (
-    DiffractionPrepStep,
-    HorizontalFlipStep,
-    TransposeStep,
-    VerticalFlipStep,
-)
 from .probe import ProbeGeometry
 from .probe_metrics import estimate_probe_extent
 from .probe_positions import ProbePositionSequence
@@ -99,21 +93,6 @@ class DetectorOrientation:
         swap = numpy.array([[0.0, 1.0], [1.0, 0.0]]) if self.transpose else numpy.eye(2)
         # The transpose is applied last, so its map is applied last.
         return swap @ flip
-
-    def prep_steps(self) -> tuple[DiffractionPrepStep, ...]:
-        """The prep-pipeline steps that apply this orientation, in the pipeline's order."""
-        steps: list[DiffractionPrepStep] = []
-
-        if self.hflip:
-            steps.append(HorizontalFlipStep())
-
-        if self.vflip:
-            steps.append(VerticalFlipStep())
-
-        if self.transpose:
-            steps.append(TransposeStep())
-
-        return tuple(steps)
 
     def rotated_by_half_turn(self) -> DetectorOrientation:
         """The orientation whose map is this one's negated."""

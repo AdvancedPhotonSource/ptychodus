@@ -126,7 +126,8 @@ def test_decomposes_a_product_pair_into_two_products(
         factor = numpy.vdot(estimate[support], truth[support]) / numpy.vdot(
             estimate[support], estimate[support]
         )
-        numpy.testing.assert_allclose(factor * estimate[support], truth[support], atol=5e-3)
+        # Measured at 3.8e-4. Swapped outputs differ by the 5 % magnetic contrast.
+        numpy.testing.assert_allclose(factor * estimate[support], truth[support], atol=1e-3)
 
     for product, component in ((structural, 'structural'), (magnetic, 'magnetic')):
         assert product.metadata.name == f'rcp-{component}'

@@ -302,14 +302,17 @@ class TestGenerateHermiteGaussProbe:
         arrays = [_hermite_gauss([HermiteMode(1.0, m, n)]) for m, n in orders]
         gram = numpy.array([[numpy.vdot(a, b) * 20e-9 * 20e-9 for b in arrays] for a in arrays])
 
-        numpy.testing.assert_allclose(gram, numpy.eye(len(orders)), atol=1e-3)
+        # The pixel sum of a smooth mode that vanishes at the window edge converges
+        # exponentially, so the sampled modes are orthonormal to roundoff.
+        numpy.testing.assert_allclose(gram, numpy.eye(len(orders)), atol=1e-12)
 
     def test_a_coefficient_scales_its_mode_power_by_its_squared_magnitude(self) -> None:
         coefficient = 1.7 - 0.3j
 
         power = _power(_hermite_gauss([HermiteMode(coefficient, 2, 1)]))
 
-        assert power == pytest.approx(abs(coefficient) ** 2, rel=1e-3)
+        # Exact to roundoff, as the orthonormality above is.
+        assert power == pytest.approx(abs(coefficient) ** 2, rel=1e-12)
 
     @pytest.mark.parametrize(('waist_x_m', 'waist_y_m'), [(0.0, 1e-7), (1e-7, -1e-7)])
     def test_a_non_positive_waist_is_refused(self, waist_x_m: float, waist_y_m: float) -> None:
@@ -856,7 +859,7 @@ class TestGenerateAveragePatternProbe:
 
         from_moments = generate_average_pattern_probe(
             _sample_plane_geometry(),
-            moments.inpainted_mean_pattern(),
+            moments.mean_pattern,
             detector_pixel_geometry=data.get_pixel_geometry(),
             bad_pixels=moments.bad_pixels,
             photon_wavelength_m=_BACKPROP_WAVELENGTH_M,
@@ -2221,7 +2224,8 @@ class TestGenerateKbMirrorProbe:
         )
 
         assert equivalent_defocus_m < 0.0
-        assert from_figure_error == pytest.approx(from_defocus, rel=1e-3)
+        # 1.3e-4 measured: the equivalence holds to the pupil's paraxial order.
+        assert from_figure_error == pytest.approx(from_defocus, rel=5e-4)
 
     def test_first_order_figure_error_shifts_the_focus_laterally(self) -> None:
         """P_1 is a tilt, which steers the focus by 2 z sin(theta) c1 / a.

@@ -40,6 +40,9 @@ OBJ_HEIGHT_PX = 32
 OBJ_WIDTH_PX = 40
 PROBE_HEIGHT_PX = 8
 PROBE_WIDTH_PX = 8
+# The ramp fit is linear least squares on noise-free phases, so it is exact to roundoff:
+# 1e-3 rad/m is 2e-10 of the smallest ramp applied here, 5e6 rad/m.
+RAMP_ATOL_RAD_PER_M = 1.0e-3
 
 
 def _metadata() -> ProductMetadata:
@@ -451,10 +454,14 @@ class TestEstimateSingleProduct:
             estimate.phase_offset_rad, applied.phase_offset_rad, atol=1.0e-12
         )
         numpy.testing.assert_allclose(
-            estimate.phase_ramp_x_rad_per_m, applied.phase_ramp_x_rad_per_m, atol=1.0e-3
+            estimate.phase_ramp_x_rad_per_m,
+            applied.phase_ramp_x_rad_per_m,
+            atol=RAMP_ATOL_RAD_PER_M,
         )
         numpy.testing.assert_allclose(
-            estimate.phase_ramp_y_rad_per_m, applied.phase_ramp_y_rad_per_m, atol=1.0e-3
+            estimate.phase_ramp_y_rad_per_m,
+            applied.phase_ramp_y_rad_per_m,
+            atol=RAMP_ATOL_RAD_PER_M,
         )
 
     def test_estimate_then_standardize_is_idempotent(self) -> None:
@@ -544,10 +551,14 @@ class TestEstimateSingleProduct:
             estimate.phase_offset_rad, applied.phase_offset_rad, atol=1.0e-10
         )
         numpy.testing.assert_allclose(
-            estimate.phase_ramp_x_rad_per_m, applied.phase_ramp_x_rad_per_m, atol=1.0e-3
+            estimate.phase_ramp_x_rad_per_m,
+            applied.phase_ramp_x_rad_per_m,
+            atol=RAMP_ATOL_RAD_PER_M,
         )
         numpy.testing.assert_allclose(
-            estimate.phase_ramp_y_rad_per_m, applied.phase_ramp_y_rad_per_m, atol=1.0e-3
+            estimate.phase_ramp_y_rad_per_m,
+            applied.phase_ramp_y_rad_per_m,
+            atol=RAMP_ATOL_RAD_PER_M,
         )
 
     def test_complex64_input_is_handled(self) -> None:
@@ -610,10 +621,14 @@ class TestEstimateRelative:
             estimate.phase_offset_rad, applied.phase_offset_rad, atol=1.0e-10
         )
         numpy.testing.assert_allclose(
-            estimate.phase_ramp_x_rad_per_m, applied.phase_ramp_x_rad_per_m, atol=1.0e-3
+            estimate.phase_ramp_x_rad_per_m,
+            applied.phase_ramp_x_rad_per_m,
+            atol=RAMP_ATOL_RAD_PER_M,
         )
         numpy.testing.assert_allclose(
-            estimate.phase_ramp_y_rad_per_m, applied.phase_ramp_y_rad_per_m, atol=1.0e-3
+            estimate.phase_ramp_y_rad_per_m,
+            applied.phase_ramp_y_rad_per_m,
+            atol=RAMP_ATOL_RAD_PER_M,
         )
 
     def test_standardize_target_with_estimate_recovers_reference(self) -> None:
@@ -721,7 +736,7 @@ class TestEstimateRelative:
         )
 
         estimate = estimate_reconstruction_ambiguities(target, reference=clean)
-        _assert_ambiguities_close(estimate, applied, ramp_atol=1.0e-3)
+        _assert_ambiguities_close(estimate, applied, ramp_atol=RAMP_ATOL_RAD_PER_M)
 
     def test_shape_mismatch_raises(self) -> None:
         product_a = _make_product()

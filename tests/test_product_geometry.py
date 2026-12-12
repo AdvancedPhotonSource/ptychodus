@@ -40,6 +40,7 @@ def _make_geometry(
     focus_object_distance_m: float = 0.0,
     exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
     bind_detector: bool = True,
+    probe_positions_item: MagicMock | None = None,
 ) -> ProductGeometryProvider:
     metadata_item = MetadataRepositoryItem(
         ProductSettings(SettingsRegistry()),
@@ -49,7 +50,9 @@ def _make_geometry(
         photon_energy_eV=_PHOTON_ENERGY_EV,
         exit_wave_propagation=exit_wave_propagation,
     )
-    geometry = ProductGeometryProvider(metadata_item, MagicMock())
+    geometry = ProductGeometryProvider(
+        metadata_item, MagicMock() if probe_positions_item is None else probe_positions_item
+    )
 
     if bind_detector:
         geometry.set_detector_extent(ImageExtent(width_px=_NUM_PX, height_px=_NUM_PX))
@@ -297,9 +300,11 @@ class TestNearFieldSampling:
         assert geometry.get_probe_geometry().pixel_width_m == pytest.approx(_DETECTOR_PITCH_M)
 
     def test_object_geometry_carries_the_near_field_pitch(self) -> None:
-        geometry = _make_geometry(exit_wave_propagation=_NEAR_FIELD)
-        positions_item = geometry._probe_positions_item
-        positions_item.get_probe_positions.return_value = []  # type: ignore[attr-defined]
+        positions_item = MagicMock()
+        positions_item.get_probe_positions.return_value = []
+        geometry = _make_geometry(
+            exit_wave_propagation=_NEAR_FIELD, probe_positions_item=positions_item
+        )
 
         assert geometry.get_object_geometry().pixel_width_m == pytest.approx(_DETECTOR_PITCH_M)
 

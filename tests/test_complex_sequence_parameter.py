@@ -40,6 +40,7 @@ def test_values_set_in_code_are_converted_to_complex() -> None:
     """A workflow mapping passes values straight to set_value, never through a string."""
     parameter = ComplexSequenceParameter([1 + 0j], None)
 
+    # Deliberately untyped elements, as an untyped workflow mapping passes them.
     parameter.set_value(['1+0j', 0.5, '0.5j'])  # type: ignore[list-item]
 
     assert parameter.get_value() == [1 + 0j, 0.5 + 0j, 0.5j]
@@ -50,6 +51,7 @@ def test_a_value_that_is_not_a_number_is_refused_in_code() -> None:
     parameter = ComplexSequenceParameter([1 + 0j], None)
 
     with pytest.raises(ValidationError):
+        # Wrong element type on purpose; the rejection is what is under test.
         parameter.set_value(['not a number'])  # type: ignore[list-item]
 
 

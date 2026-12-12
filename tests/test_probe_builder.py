@@ -1382,11 +1382,11 @@ class TestAveragePatternOptions:
         with pytest.raises(GeometryNotDefinedError):
             self._builder().build(_StubProbeGeometryProvider())
 
-    def test_the_build_needs_only_the_moments(self) -> None:
+    def test_the_build_needs_only_the_moments(self, monkeypatch: pytest.MonkeyPatch) -> None:
         with_data = _provider_with(self._mean_pattern())
         moments_only = _provider_with(self._mean_pattern())
         # Serves the moments of its data but not the data, as a streamed scan does.
-        moments_only.get_assembled_data = lambda: None  # type: ignore[method-assign]
+        monkeypatch.setattr(moments_only, 'get_assembled_data', lambda: None)
 
         numpy.testing.assert_array_equal(
             self._builder().build(moments_only).get_mean_probe().get_array(),

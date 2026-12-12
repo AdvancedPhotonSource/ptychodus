@@ -402,12 +402,16 @@ def test_mismatched_shapes_are_rejected() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_the_inpainted_mean_is_the_mean_of_the_inpainted_patterns() -> None:
+def test_inpainting_the_mean_is_the_mean_of_the_inpainted_patterns() -> None:
+    """Inpainting is linear for a fixed mask, so a summary inpaints its mean once rather
+    than every pattern."""
     patterns = _patterns(12)
     moments = _accumulate(numpy.arange(12), patterns, chunk_size=5, step=4)
 
     expected = numpy.mean(inpaint_bad_pixels(patterns.astype(numpy.float64), _bad_pixels()), axis=0)
-    numpy.testing.assert_allclose(moments.inpainted_mean_pattern(), expected, rtol=1e-10)
+    numpy.testing.assert_allclose(
+        inpaint_bad_pixels(moments.mean_pattern, moments.bad_pixels), expected, rtol=1e-10
+    )
 
 
 def test_select_keeps_the_rows_and_the_patterns() -> None:
@@ -452,6 +456,7 @@ def test_i0_removes_a_beam_decay(caplog: pytest.LogCaptureFixture) -> None:
     normalized = moments.normalize_by_i0(indexes[::-1], 1000.0 * decay[::-1])
 
     ratio = normalized.detector_sums / reference.detector_sums
+    # Rounding the decayed counts to integers leaves 9e-4; twice that.
     numpy.testing.assert_allclose(ratio / ratio.mean(), 1.0, rtol=2e-3)
 
     counts = 1000.0 * decay

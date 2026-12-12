@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy
 import pytest
 from PIL import Image
+from PIL.PngImagePlugin import PngImageFile
 
 from ptychodus.api.checkpoint_images import (
     compute_probe_position_region,
@@ -96,7 +97,8 @@ def _product(
 
 def _read_png(path: Path) -> tuple[numpy.ndarray, dict[str, str]]:
     with Image.open(path) as image:
-        return numpy.asarray(image.convert('RGBA')), dict(image.text)  # type: ignore[attr-defined]
+        assert isinstance(image, PngImageFile)
+        return numpy.asarray(image.convert('RGBA')), dict(image.text)
 
 
 def _color_range(text: dict[str, str]) -> tuple[float, float]:

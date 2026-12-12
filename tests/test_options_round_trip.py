@@ -94,7 +94,7 @@ def test_a_ptychi_task_survives_an_edit() -> None:
     pytest.importorskip('ptychi')
     from ptychi.api import EPIEOptions
 
-    from ptychodus.plugins.ptychi.options import default_options
+    from ptychodus.plugins.ptychi.options import PtyChiOptions, default_options
     from ptychodus.plugins.ptychi.task import dump_task_options
 
     defaults = default_options(EPIEOptions)
@@ -105,7 +105,8 @@ def test_a_ptychi_task_survives_an_edit() -> None:
     restored = apply_options_document(defaults, document['options'], subject='ePIE')
 
     # ePIE and PIE serialize the same fields; only the class stamp keeps them apart.
-    assert type(restored.task) is EPIEOptions  # type: ignore[attr-defined]
-    assert json.loads(dump_task_options(restored.task)) == json.loads(  # type: ignore[attr-defined]
+    assert isinstance(restored, PtyChiOptions)
+    assert type(restored.task) is EPIEOptions
+    assert json.loads(dump_task_options(restored.task)) == json.loads(
         dump_task_options(edited.task)
     )

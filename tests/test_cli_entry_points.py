@@ -92,8 +92,12 @@ def test_entry_point_reports_its_own_name_and_version(
     module: str,
     function: str,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
+    """Captured at the descriptor, not with capsys: pvapy's logging manager binds
+    ``sys.stdout`` as a default argument on first import and reads its ``name``, which
+    capsys's in-memory stream lacks, so whichever test imported pvapy first decided
+    whether this one passed."""
     _skip_without_extra(module)
     imported = importlib.import_module(module)
     monkeypatch.setattr('sys.argv', [command, '--version'])
@@ -102,4 +106,4 @@ def test_entry_point_reports_its_own_name_and_version(
         getattr(imported, function)()
 
     assert excinfo.value.code == 0, command
-    assert capsys.readouterr().out == f'{command} {__version__}\n'
+    assert capfd.readouterr().out == f'{command} {__version__}\n'

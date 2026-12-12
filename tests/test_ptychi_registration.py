@@ -31,6 +31,13 @@ from ptychodus.plugins.ptychi.task import (  # noqa: E402
     align_task_options_with_product,
 )
 
+# Every test here builds a pty-chi task, whose ROI bounding box is made from the position
+# tensor; that tensor carries a gradient whether or not positions are optimized, so torch
+# warns on whichever test first reaches the line. Nothing ptychodus passes changes that.
+pytestmark = pytest.mark.filterwarnings(
+    'ignore:Converting a tensor with requires_grad=True to a scalar:UserWarning'
+)
+
 _PIXEL_M = 1.0e-8
 _OBJECT_PX = 48
 # Far enough that the Fresnel transform ptychodus simulates with and the plain FFT
