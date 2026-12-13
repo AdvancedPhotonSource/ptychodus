@@ -15,9 +15,9 @@ on another node or with other options, without reading the raw files again.
 
 Two instruments vary more than a constant. A reader whose patterns arrive already cropped and
 centered sets ``conditions_patterns=False``, which drops the conditioning stage and the
-options that drive it. An instrument that wants the MAD and end-trim pattern filters sets
-``offers_pattern_filters=True``; those filters are not instrument-specific, so they live here
-and the flag only decides who is offered them.
+options that drive it. An instrument that wants the MAD, end-trim and per-line pattern
+filters sets ``offers_pattern_filters=True``; those filters are not instrument-specific, so
+they live here and the flag only decides who is offered them.
 """
 
 from __future__ import annotations
@@ -67,7 +67,7 @@ from ptychodus.api.preprocess.diffraction import (
 )
 from ptychodus.api.preprocess.noise import compute_robust_statistics
 from ptychodus.api.probe import Probe, ProbeGeometry, ProbeEnsemble
-from ptychodus.api.probe_positions import ProbePositionSequence
+from ptychodus.api.probe_positions import RASTER_LINE_INDEX_STRIDE, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
 from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.scattering.frame import (
@@ -181,9 +181,11 @@ class InstrumentProfile:
     offers_probe_photon_count: bool = False
     # Incident photons per unit of the I0 the positions carry; zero leaves I0 uncalibrated.
     default_i0_photons_per_count: float = 0.0
-    # True adds the MAD and end-trim pattern filters. They are instrument-agnostic; this
-    # only decides which instruments offer them.
+    # True adds the MAD, end-trim and per-line pattern filters. They are instrument-agnostic;
+    # this only decides which instruments offer them.
     offers_pattern_filters: bool = False
+    # The --dp-mad-k default where the pattern filters are offered; None leaves it off.
+    default_dp_mad_k: float | None = None
     # True adds --two-theta-deg, --detector-gamma-deg and --incidence-angle-deg, for an
     # instrument that measures off the forward direction (Bragg or Laue). Positions and a
     # zone-plate probe are then carried into the exit frame, and the product records the
@@ -290,7 +292,7 @@ def build_standard_parser(profile: InstrumentProfile) -> argparse.ArgumentParser
         )
 
         if profile.offers_pattern_filters:
-            _add_pattern_filter_arguments(parser)
+            _add_pattern_filter_arguments(parser, default_dp_mad_k=profile.default_dp_mad_k)
 
         parser.add_argument(
             '--max-valid-count',
@@ -606,14 +608,29 @@ def _log_scattering_geometry(
     )
 
 
-def _add_pattern_filter_arguments(parser: argparse.ArgumentParser) -> None:
+def _optional_positive_float(text: str) -> float | None:
+    if text.lower() == 'none':
+        return None
+
+    value = float(text)
+
+    if not value > 0.0:
+        raise argparse.ArgumentTypeError(f"expected a positive number or 'none', got {text!r}")
+
+    return value
+
+
+def _add_pattern_filter_arguments(
+    parser: argparse.ArgumentParser, *, default_dp_mad_k: float | None
+) -> None:
     parser.add_argument(
         '--dp-mad-k',
-        type=float,
-        default=None,
+        type=_optional_positive_float,
+        default=default_dp_mad_k,
         help=(
-            'Drop patterns whose detector sums are more than this many MADs from the median. '
-            'The beamline script uses 5.0. Omit to skip.'
+            'Drop patterns whose detector sums are more than this many median absolute '
+            'deviations (raw, unscaled) from the median, or none to skip. A robust 5 sigma '
+            'is 7.4.'
         ),
     )
     parser.add_argument(
@@ -637,6 +654,24 @@ def _add_pattern_filter_arguments(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=0,
         help='Drop this many patterns from the end of the probe path, after the MAD filters.',
+    )
+    parser.add_argument(
+        '--drop-line-leading-patterns',
+        type=int,
+        default=0,
+        help=(
+            'Drop the patterns of the first this many columns of every scan line, where the '
+            'stage is still accelerating. Needs a line-by-line raster.'
+        ),
+    )
+    parser.add_argument(
+        '--drop-line-trailing-patterns',
+        type=int,
+        default=0,
+        help=(
+            'Drop the patterns of the last this many columns of every scan line, as the '
+            'probe positions record the line. Needs a line-by-line raster.'
+        ),
     )
 
 
@@ -822,6 +857,42 @@ def _trim_ends(
         keep[num_patterns - num_trailing :] = False
 
     return _select_patterns(logger, assembled_data, keep, 'The end trim')
+
+
+def _trim_line_ends(
+    logger: logging.Logger,
+    assembled_data: AssembledDiffractionData,
+    positions: ProbePositionSequence,
+    num_leading: int,
+    num_trailing: int,
+) -> AssembledDiffractionData:
+    """Drop the patterns of the first and last columns of every scan line.
+
+    A fly scan's stage accelerates over the first points of each line, and with a gated
+    detector those points are exposed for longer. Columns are read from line-major indexes,
+    ``line * RASTER_LINE_INDEX_STRIDE + column``, and a line's last column is the last its
+    probe positions record, so patterns already dropped by another filter do not move it. A
+    line the positions do not record at all is dropped whole.
+    """
+    position_indexes = positions.get_indexes()
+
+    if position_indexes.size == 0 or int(position_indexes.max()) < RASTER_LINE_INDEX_STRIDE:
+        raise ValueError(
+            'Per-line pattern drops need a line-by-line raster, whose probe positions are '
+            'numbered line by line; these are numbered by running count.'
+        )
+
+    position_lines = position_indexes // RASTER_LINE_INDEX_STRIDE
+    last_column = {
+        int(line): int(position_indexes[position_lines == line].max() % RASTER_LINE_INDEX_STRIDE)
+        for line in numpy.unique(position_lines)
+    }
+    indexes = assembled_data.get_indexes()
+    columns = indexes % RASTER_LINE_INDEX_STRIDE
+    lines = indexes // RASTER_LINE_INDEX_STRIDE
+    upper = numpy.array([last_column.get(int(line), -1) for line in lines]) - num_trailing
+    keep = (columns >= num_leading) & (columns <= upper)
+    return _select_patterns(logger, assembled_data, keep, 'The per-line trim')
 
 
 def _resolve_detector_pixel_size(
@@ -1355,6 +1426,15 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
         # trim runs last so its counts are of patterns that survived both MAD filters.
         if args.i0_mad_k is not None:
             assembled_data = _reject_i0_outliers(logger, assembled_data, positions, args.i0_mad_k)
+
+        if args.drop_line_leading_patterns > 0 or args.drop_line_trailing_patterns > 0:
+            assembled_data = _trim_line_ends(
+                logger,
+                assembled_data,
+                positions,
+                args.drop_line_leading_patterns,
+                args.drop_line_trailing_patterns,
+            )
 
         if args.drop_leading_patterns > 0 or args.drop_trailing_patterns > 0:
             assembled_data = _trim_ends(

@@ -30,7 +30,9 @@ from ptychodus.api.probe_positions import (
     ProbePositionSequence,
 )
 
-from .mda.mda_position_file import RASTER_LINE_INDEX_STRIDE, MDAI0Source, MDAPositionFileReader
+from ptychodus.api.probe_positions import RASTER_LINE_INDEX_STRIDE
+
+from .mda.mda_position_file import MDAI0Source, MDAPositionFileReader
 
 logger = logging.getLogger(__name__)
 

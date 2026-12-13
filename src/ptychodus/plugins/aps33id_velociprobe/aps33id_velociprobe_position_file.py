@@ -31,6 +31,13 @@ class VelociprobePositionFileColumn(IntEnum):
 
 
 class VelociprobePositionFileReader(ProbePositionFileReader):
+    """Reads the PMAC-written ``positions/flyNNN_0.txt`` encoder file.
+
+    Triggers are numbered from 1 and frames from 0, and frame k is exposed at trigger k + 1,
+    so a position's index is its trigger number less one. Several encoder rows share a
+    trigger; their positions average into one anchor when paired.
+    """
+
     def __init__(
         self,
         diffraction_reader: VelociprobeDiffractionFileReader,
@@ -88,6 +95,7 @@ class VelociprobePositionFileReader(ProbePositionFileReader):
     def read(self, file_path: Path) -> ProbePositionSequence:
         point_list: list[ProbePosition] = list()
         minimum_column_count = max(col.value for col in VelociprobePositionFileColumn) + 1
+        num_before_first_trigger = 0
 
         with file_path.open(newline='') as csv_file:
             csv_reader = csv.reader(csv_file, delimiter=',')
@@ -100,6 +108,11 @@ class VelociprobePositionFileReader(ProbePositionFileReader):
                     raise ProbePositionParseError('Bad number of columns!')
 
                 trigger = int(row[VelociprobePositionFileColumn.TRIGGER])
+
+                if trigger < 1:
+                    num_before_first_trigger += 1
+                    continue
+
                 x_nm = int(row[VelociprobePositionFileColumn.X])
                 y_nm = int(row[self._y_column])
 
@@ -107,11 +120,18 @@ class VelociprobePositionFileReader(ProbePositionFileReader):
                     y_nm = -y_nm
 
                 point = ProbePosition(
-                    trigger,
+                    trigger - 1,
                     x_nm * LengthUnit.NANOMETER.meters_per_unit,
                     y_nm * LengthUnit.NANOMETER.meters_per_unit,
                 )
                 point_list.append(point)
+
+        if num_before_first_trigger:
+            logger.warning(
+                'Skipped %d rows of "%s" recorded before the first trigger.',
+                num_before_first_trigger,
+                file_path,
+            )
 
         raw_positions = ProbePositionSequence(point_list)
 

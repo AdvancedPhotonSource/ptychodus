@@ -439,7 +439,8 @@ def estimate_focus_object_distance_m(
     elif estimate.method is DefocusMethod.WINDOW and sampling is not None:
         logger.warning(
             'The parallax defocus is not resolved at %g standard errors and %g depths of '
-            'focus; the defocus is %g m, where the probe fills half its %g m window. %s',
+            'focus; the defocus is %g m, where the probe fills half its %g m window, with '
+            'the object assumed downstream of the focus. %s',
             minimum_significance,
             minimum_defocus_dof,
             estimate.defocus_distance_m,

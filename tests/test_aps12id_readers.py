@@ -38,7 +38,7 @@ from ptychodus.plugins.aps12id.tiff import (
 )
 from ptychodus.plugins.bad_pixels import APS12IDValidPixelMaskFileReader
 from ptychodus.api.probe_positions import ProbePositionParseError
-from ptychodus.plugins.mda.mda_position_file import RASTER_LINE_INDEX_STRIDE
+from ptychodus.api.probe_positions import RASTER_LINE_INDEX_STRIDE
 
 from mda_file_fixtures import write_nested_mda
 

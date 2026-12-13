@@ -12,6 +12,13 @@ files that record a different line, files past the scan's last row, and lines sh
 full line are left out, as the beamline's own preprocessing leaves them; the log names them.
 I0 is the upstream ion chamber over the elapsed time, from the MDA.
 
+Patterns whose detector sums lie more than 7.4 median absolute deviations from the median
+(a robust 5 sigma, the beamline's threshold) are dropped by default. When the Eiger exposes
+for as long as the scaler counts, the first points of every line, where the stage
+accelerates, are overexposed, and left in they collapse the reconstructed probe; with a
+fixed exposure the filter drops nothing. ``--drop-line-leading-patterns 10`` drops those
+columns outright, as the 2026-3 beamline scripts do.
+
 Scope and limitations
 ---------------------
 
@@ -56,6 +63,8 @@ PROFILE = InstrumentProfile(
         'Ignored with --probe-file.'
     ),
     default_detector_distance_m=2.06,
+    offers_pattern_filters=True,
+    default_dp_mad_k=7.4,
 )
 
 

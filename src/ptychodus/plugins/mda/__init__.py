@@ -1,9 +1,9 @@
 import math
 
 from ptychodus.api.plugins import PluginRegistry
+from ptychodus.api.probe_positions import RASTER_LINE_INDEX_STRIDE
 
 from .mda_position_file import (
-    RASTER_LINE_INDEX_STRIDE,
     MDADetectorChannelPositionFileReader,
     MDAI0Source,
     MDAPositionFileReader,

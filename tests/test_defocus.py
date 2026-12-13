@@ -211,37 +211,34 @@ def test_an_unresolved_defocus_at_focus_takes_the_window_prior() -> None:
     assert estimate.parallax is not None and not estimate.parallax.is_resolved()
     assert estimate.method is DefocusMethod.WINDOW
     assert estimate.sampling is not None
-    assert abs(estimate.defocus_distance_m) == estimate.sampling.window_defocus_magnitude_m
-    assert math.copysign(1.0, estimate.defocus_distance_m) == math.copysign(
-        1.0, estimate.parallax.defocus_distance_m
-    )
+    assert estimate.defocus_distance_m == estimate.sampling.window_defocus_magnitude_m
 
 
 @pytest.mark.parametrize(
-    ('answer', 'sign'),
+    'answer',
     [
-        (
-            ParallaxEstimate(
-                defocus_distance_m=-1.0e-6,
-                standard_error_m=1.0e-3,
-                depth_of_focus_m=1.0e-3,
-                num_bins=9,
-            ),
-            -1.0,
+        ParallaxEstimate(
+            defocus_distance_m=-1.0e-6,
+            standard_error_m=1.0e-3,
+            depth_of_focus_m=1.0e-3,
+            num_bins=9,
         ),
-        (None, 1.0),
+        ParallaxEstimate(
+            defocus_distance_m=-0.0, standard_error_m=1.0e-3, depth_of_focus_m=1.0e-3, num_bins=9
+        ),
+        None,
     ],
-    ids=['insignificant', 'none'],
+    ids=['insignificant-negative', 'negative-zero', 'none'],
 )
-def test_the_window_prior_takes_the_sign_of_any_parallax_estimate(
-    monkeypatch: pytest.MonkeyPatch, answer: ParallaxEstimate | None, sign: float
+def test_the_window_prior_is_positive_whatever_an_unresolved_parallax_says(
+    monkeypatch: pytest.MonkeyPatch, answer: ParallaxEstimate | None
 ) -> None:
     _parallax_answers(monkeypatch, answer)
 
     estimate = _estimate()
 
     assert estimate.method is DefocusMethod.WINDOW
-    assert math.copysign(1.0, estimate.defocus_distance_m) == sign
+    assert estimate.defocus_distance_m > 0.0
 
 
 def test_unbinned_moments_take_the_window_prior_without_a_parallax(

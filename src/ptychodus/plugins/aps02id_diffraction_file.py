@@ -46,7 +46,9 @@ from ptychodus.api.diffraction import (
 from ptychodus.api.plugins import PluginRegistry
 
 from .h5_diffraction_file import H5DiffractionPatternArray, warn_on_dropped_frames
-from .mda.mda_position_file import RASTER_LINE_INDEX_STRIDE, MDAFile
+from ptychodus.api.probe_positions import RASTER_LINE_INDEX_STRIDE
+
+from .mda.mda_position_file import MDAFile
 
 logger = logging.getLogger(__name__)
 

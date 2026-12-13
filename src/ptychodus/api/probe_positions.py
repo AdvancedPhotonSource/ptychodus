@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import cast, overload, TypeVar
+from typing import cast, overload, Final, TypeVar
 import logging
 import math
 
@@ -16,6 +16,24 @@ from .typing import BooleanArrayType, IntegerArrayType, RealArrayType
 
 
 logger = logging.getLogger(__name__)
+
+# Stride for line-major scan indexes: a point on scan line `line`, at column `column`
+# within that line, is numbered `line * RASTER_LINE_INDEX_STRIDE + column`.
+#
+# Flattening a raster by running count instead ties the numbering to how many points
+# each side of the pairing happens to hold. A fly scan drives the positioner over more
+# points per line than the detector records, so a running count numbers the same physical
+# point differently in the two files and the association slides by the surplus, one line's
+# worth at a time, without ever failing to find a match. Line-major numbering names the
+# point rather than counting arrivals, so the two agree by construction: surplus commanded
+# points simply go unclaimed, a short line claims fewer, and a detector line past the end
+# of the positioner record falls outside the position range.
+#
+# The stride bounds the points per line, and a scan line of a million points is not
+# reachable at any dwell time an instrument runs. Readers that adopt this numbering must
+# share this value and reject a line that reaches it, since a longer line would run into
+# the next line's numbers.
+RASTER_LINE_INDEX_STRIDE: Final = 1_000_000
 
 _ArrayT = TypeVar('_ArrayT', bound=numpy.ndarray)
 

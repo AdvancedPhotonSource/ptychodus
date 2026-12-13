@@ -744,7 +744,8 @@ class ProductAPI:
                 ):
                     logger.warning(
                         'No resolved defocus; setting the focus position where the probe '
-                        f'fills half its window, {estimate.defocus_distance_m * 1e3:.4g} mm.'
+                        f'fills half its window, {estimate.defocus_distance_m * 1e3:.4g} mm, '
+                        'with the object assumed downstream of the focus.'
                     )
                     item.get_metadata_item().focus_object_distance_m.set_value(
                         -estimate.defocus_distance_m

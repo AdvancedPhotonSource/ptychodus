@@ -50,6 +50,7 @@ PROFILE = InstrumentProfile(
         'Ignored with --probe-file.'
     ),
     default_detector_distance_m=2.12,
+    offers_pattern_filters=True,
 )
 
 

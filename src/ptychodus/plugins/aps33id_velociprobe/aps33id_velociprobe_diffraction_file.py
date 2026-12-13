@@ -1,7 +1,8 @@
 """Reader for VelociProbe master files, at 2-ID-D before APS-U and at 33-ID-C since.
 
-The master is a Dectris NXmx file whose ``/entry/data`` links to the data files. Three
-quirks of the 2-ID-D era are handled here:
+The master is a Dectris NXmx file whose ``/entry/data`` links to the data files. Frames
+are numbered from 0 across them; frame k is exposed at trigger k + 1 of the PMAC position
+file, whose reader numbers positions to match. Three quirks of the 2-ID-D era are handled here:
 
 - The acquisition script requested ten times the images a scan needed and aborted when the
   motion finished, so a master links to data files that were never written. Those after

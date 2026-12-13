@@ -35,7 +35,9 @@ from .aps33id_velociprobe.aps33id_velociprobe_diffraction_file import (
 from .aps33id_velociprobe.aps33id_velociprobe_position_file import (
     VelociprobePositionFileReader,
 )
-from .mda.mda_position_file import RASTER_LINE_INDEX_STRIDE, MDAI0Source, MDAPositionFileReader
+from ptychodus.api.probe_positions import RASTER_LINE_INDEX_STRIDE
+
+from .mda.mda_position_file import MDAI0Source, MDAPositionFileReader
 
 logger = logging.getLogger(__name__)
 

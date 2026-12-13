@@ -22,7 +22,7 @@ from ptychodus.plugins.aps02id_microprobe import (
 from ptychodus.plugins.aps33id_velociprobe.aps33id_velociprobe_diffraction_file import (
     VelociprobeDiffractionFileReader,
 )
-from ptychodus.plugins.mda.mda_position_file import RASTER_LINE_INDEX_STRIDE
+from ptychodus.api.probe_positions import RASTER_LINE_INDEX_STRIDE
 
 from mda_file_fixtures import write_spectrum_raster_mda
 from test_velociprobe_readers import write_encoder_file, write_master
@@ -63,7 +63,7 @@ def test_an_encoder_file_is_read_by_the_velociprobe_reader(tmp_path: Path) -> No
 
     positions = position_reader.read(path)
 
-    assert sorted(set(positions.get_indexes().tolist())) == [1, 2]
+    assert sorted(set(positions.get_indexes().tolist())) == [0, 1]
     assert positions.get_i0() is None
 
 

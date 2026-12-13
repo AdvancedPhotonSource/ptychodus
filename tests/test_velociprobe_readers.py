@@ -139,6 +139,39 @@ def write_encoder_file(path: Path, *, interferometer_y: int) -> Path:
     return path
 
 
+def test_trigger_k_plus_one_pairs_with_frame_k(tmp_path: Path) -> None:
+    master = write_master(tmp_path, written=[True])
+    path = write_encoder_file(tmp_path / 'fly001_0.txt', interferometer_y=0)
+    reader = VelociprobePositionFileReader.create_position_encoder_instance(
+        VelociprobeDiffractionFileReader()
+    )
+
+    positions = reader.read(path)
+    indexes = positions.get_indexes()
+    x_m = positions.get_coordinates_x_m()
+
+    # Trigger 1 (encoder x 0 and 100 nm) is frame 0; trigger 2 (200 and 300 nm) is frame 1.
+    assert sorted(set(indexes.tolist())) == [0, 1]
+    assert numpy.mean(x_m[indexes == 1]) - numpy.mean(x_m[indexes == 0]) == pytest.approx(200e-9)
+    assert _indexes(master)[:2] == [0, 1]
+
+
+def test_rows_before_the_first_trigger_are_skipped(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = write_encoder_file(tmp_path / 'fly001_0.txt', interferometer_y=0)
+    path.write_text('0, -100, 0, 0, -1, 0, 0, 0\n' + path.read_text())
+    reader = VelociprobePositionFileReader.create_position_encoder_instance(
+        VelociprobeDiffractionFileReader()
+    )
+
+    with caplog.at_level('WARNING'):
+        positions = reader.read(path)
+
+    assert sorted(set(positions.get_indexes().tolist())) == [0, 1]
+    assert 'Skipped 1 rows' in caplog.text
+
+
 def test_the_interferometer_reader_warns_on_a_column_never_measured(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

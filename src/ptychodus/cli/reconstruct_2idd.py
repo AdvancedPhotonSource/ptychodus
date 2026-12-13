@@ -58,6 +58,7 @@ PROFILE = InstrumentProfile(
         'default, so the initial probe is generated from the mean pattern. Ignored with '
         '--probe-file.'
     ),
+    offers_pattern_filters=True,
 )
 
 

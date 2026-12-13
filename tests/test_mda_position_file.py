@@ -33,8 +33,8 @@ from ptychodus.api.product import Product, ProductMetadata
 from ptychodus.api.reconstruct import prepare_reconstruct_input
 from ptychodus.plugins.aps02id_diffraction_file import APS2IDDiffractionFileReader
 from ptychodus.plugins.mda import _xdrlib, mda_position_file
+from ptychodus.api.probe_positions import RASTER_LINE_INDEX_STRIDE
 from ptychodus.plugins.mda.mda_position_file import (
-    RASTER_LINE_INDEX_STRIDE,
     EpicsType,
     MDADetectorChannelPositionFileReader,
     MDAFile,

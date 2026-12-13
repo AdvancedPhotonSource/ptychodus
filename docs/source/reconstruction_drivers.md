@@ -19,7 +19,7 @@ Ten commands differ only in which instrument they read. The last four differ in 
 | `ptychodus-reconstruct-isn` | APS 19-ID-E In-situ Nanoprobe | `PTYCHO/scan_NNNN_FFFFF.h5` series | `Processed/SOCKETSERVER/Scan_NNNN_position.h5`, or for an older scan its EPICS MDA, `mda/19ide_NNNN.mda` |
 | `ptychodus-reconstruct-lamni` | APS 31-ID-E LamNI | Raw LamNI HDF5 | LamNI `.dat` (Orchestra or softGlueZynq) |
 | `ptychodus-reconstruct-polar` | APS 4-ID-B,G,H POLAR | `scan_NNNNNN_master.hdf` | The same master file, or its `pos_stream` file |
-| `ptychodus-reconstruct-velociprobe` | APS VelociProbe, at 2-ID-D and 33-ID-C | `fly###_master.h5` | Encoder text file, `fly###_0.txt` |
+| `ptychodus-reconstruct-velociprobe` | APS VelociProbe, at 2-ID-D and 33-ID-C | `fly###_master.h5` | Encoder text file, `fly###_0.txt`, whose trigger k + 1 pairs with frame k |
 | `ptychodus-reconstruct-foldslice` | Any, via fold_slice | Preprocessed `..._dp.hdf5` | Matching `..._para.hdf5` |
 | `ptychodus-reconstruct-pear` | Any, via a PEAR parameter file | Named in the parameter file | Named in the parameter file |
 | `ptychodus-reconstruct-batch-lamni` | APS 31-ID-E LamNI, a whole tomogram | Named in the settings file | Named in the settings file |
@@ -65,15 +65,18 @@ The remaining arguments fall into four groups.
 : The signed focus position, negative upstream of the object. Its negation is the defocus every generated initial probe is propagated to, the average-pattern cold start included, and under angular-spectrum (near-field) propagation it sets the magnification besides. Unset, it is read from the data file; failing that, Fraunhofer and Fresnel-transform propagation estimate it from the data (below) and the angular spectrum stops with an error, since nothing measures it there (0 states a parallel beam).
 
 `--parallax-bin-size-px`, `--parallax-min-significance`, `--parallax-min-defocus-dof`
-: When far-field data states no focus, the defocus is estimated as the GUI's **Estimate Defocus** does (see [Measuring the Defocus](initial_guesses.md#measuring-the-defocus)), from the parallax between bright-field images binned as the patterns are assembled. A parallax defocus resolved by the significance and depth-of-focus thresholds is applied; otherwise the defocus is the one at which the probe fills half its window, and a warning says so. Either way the probe is made to span the step between probe positions. Stating `--focus-object-distance-m`, 0 included, skips the estimate, as does `--probe-file`, whose probe uses no focus; the focus is then zero unless the data file records one.
+: When far-field data states no focus, the defocus is estimated as the GUI's **Estimate Defocus** does (see [Measuring the Defocus](initial_guesses.md#measuring-the-defocus)), from the parallax between bright-field images binned as the patterns are assembled. A parallax defocus resolved by the significance and depth-of-focus thresholds is applied; otherwise the defocus is the one at which the probe fills half its window, with the object downstream of the focus, and a warning says so. Either way the probe is made to span the step between probe positions. Stating `--focus-object-distance-m`, 0 included, skips the estimate, as does `--probe-file`, whose probe uses no focus; the focus is then zero unless the data file records one.
 
 `--defocus-estimate`
 : `parallax` (the default) applies the parallax estimate; `autofocus` refines a resolved one by autofocus, which keeps the parallax value near focus and costs a minute or more (see [Measuring the Defocus](initial_guesses.md#measuring-the-defocus)).
 
+`--dp-mad-k`, `--i0-mad-k`, `--drop-leading-patterns`, `--drop-trailing-patterns`, `--drop-line-leading-patterns`, `--drop-line-trailing-patterns`
+: Drop patterns before reconstruction, offered by `ptychodus-reconstruct-polar`, `-bnp`, `-2ide` and `-2idd`. The two MAD filters drop patterns whose detector sum, or whose I0, lies more than the given number of median absolute deviations from the median (unscaled, so a robust 5σ is 7.4). The end trims drop patterns from the start and end of the whole probe path; the per-line trims drop the first and last columns of every line of a line-by-line raster. `ptychodus-reconstruct-bnp` drops detector sums beyond 7.4 by default (`--dp-mad-k none` turns it off): where the Eiger exposes for as long as the scaler counts, the first points of each line are overexposed while the stage accelerates, and left in they collapse the probe. `--drop-line-leading-patterns 10` drops those columns outright, as the 2026-3 beamline scripts do.
+
 Six more control the run itself: `--options` chooses the reconstruction algorithm and its options, `--num-sync-epochs` overrides how often the run checkpoints and reports progress, `--save-images` writes PNG images at each checkpoint (see [Checkpoint images](#checkpoint-images)), `--dry-run` reports the resolved configuration without reconstructing, `--prepare-only` writes a prepared directory and stops (see [Preparing and reconstructing separately](#preparing-and-reconstructing-separately)), and `--log-level` takes a Python logging level as an integer (`10` for DEBUG, `20` for INFO).
 
 ```{note}
-A profile can add or remove arguments. `ptychodus-reconstruct-foldslice` has no cropping, bad-pixel, background or flat-field options, because it reads patterns that are already prepared. `ptychodus-reconstruct-polar` adds statistical pattern filters. Run any command with `--help` for the list it actually accepts.
+A profile can add or remove arguments. `ptychodus-reconstruct-foldslice` has no cropping, bad-pixel, background or flat-field options, because it reads patterns that are already prepared. `ptychodus-reconstruct-polar` and the three 2-ID commands add the pattern filters. Run any command with `--help` for the list it actually accepts.
 ```
 
 ## The output directory

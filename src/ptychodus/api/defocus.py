@@ -700,9 +700,9 @@ def estimate_defocus(
     A resolved defocus whose probe would not span the coverage step is raised to the floor,
     keeping its sign. Otherwise the defocus is the window prior: a probe at focus gives a
     parallax estimate near zero, which is insignificant, so an unresolved estimate is no
-    evidence of focus. Its sign is the parallax estimate's where one was made, else
-    positive, the object downstream of the focus. Without a sampling estimate an
-    unresolved defocus is zero.
+    evidence of focus. Its sign is positive, the object downstream of the focus: the sign
+    of an unresolved parallax estimate is noise. Without a sampling estimate an unresolved
+    defocus is zero.
 
     A parallax or autofocus estimate that refuses its inputs is logged and treated as
     absent, as is a sampling estimate the mean pattern cannot give.
@@ -789,9 +789,8 @@ def estimate_defocus(
     if sampling is None:
         return DefocusEstimate(0.0, DefocusMethod.NONE, parallax, None, None, False)
 
-    sign = 1.0 if parallax is None else math.copysign(1.0, parallax.defocus_distance_m)
     return DefocusEstimate(
-        sign * sampling.window_defocus_magnitude_m,
+        sampling.window_defocus_magnitude_m,
         DefocusMethod.WINDOW,
         parallax,
         None,
