@@ -2,8 +2,10 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import TypeVar
+import logging
 import math
 
 from scipy.fft import fft2, fftfreq, fftshift, ifft2, ifftshift
@@ -15,6 +17,37 @@ from .typing import ComplexArrayType, RealArrayType
 from .geometry import ImageExtent, PixelGeometry
 
 _InexactT = TypeVar('_InexactT', bound=numpy.inexact)
+
+logger = logging.getLogger(__name__)
+
+
+class ExitWavePropagation(StrEnum):
+    """How the exit wave reaches the detector plane, which fixes the object-plane sampling.
+
+    Stored as its string value for a stable, human-readable HDF5/INI round trip.
+
+    - **Fraunhofer** -- far field. The object pitch follows the Fourier relation
+      ``lambda z_d / (N dx_d)`` at the lab-frame detector distance, and the probe keeps the
+      curvature its optic gives it.
+    - **Fresnel transform** -- Fraunhofer with the quadratic phase ``exp(i pi x^2 /
+      (lambda z_d))`` kept. Same object pitch, frame and probe, so the full-aperture
+      Fresnel number of the object window (:attr:`ProductGeometry.fresnel_number`) decides
+      between the two: Fraunhofer needs it small, the Fresnel transform is exact at any
+      value.
+    - **Angular spectrum** -- near field. The object grid is the detector grid projected
+      back through the cone beam, ``dx_d / M``, in the equivalent parallel-beam geometry,
+      which propagates over ``z_d / M`` and holds the probe without its defocus curvature.
+    """
+
+    FRAUNHOFER = 'fraunhofer'
+    FRESNEL_TRANSFORM = 'fresnel_transform'
+    ANGULAR_SPECTRUM = 'angular_spectrum'
+
+    @property
+    def is_near_field(self) -> bool:
+        """Whether the object grid is the detector grid projected back, rather than the
+        Fourier-conjugate grid that Fraunhofer and the Fresnel transform share."""
+        return self is ExitWavePropagation.ANGULAR_SPECTRUM
 
 
 def intensity(wavefield: ComplexArrayType) -> RealArrayType:
@@ -104,6 +137,200 @@ def compute_near_field_pixel_geometry(
         width_m=pixel_geometry.width_m / magnification,
         height_m=pixel_geometry.height_m / magnification,
     )
+
+
+def _check_binning_factor(binning_factor: int) -> None:
+    if binning_factor < 1:
+        raise ValueError(f'Binning factor must be at least 1; got {binning_factor}.')
+
+
+def compute_object_plane_pixel_geometry(
+    detector_pixel_geometry: PixelGeometry,
+    detector_extent: ImageExtent,
+    *,
+    exit_wave_propagation: ExitWavePropagation,
+    wavelength_m: float,
+    detector_distance_m: float,
+    magnification: float,
+    binning_factor: int = 1,
+) -> PixelGeometry:
+    """Object-plane pixel geometry the detector sampling implies under a declared propagation.
+
+    Fraunhofer and the Fresnel transform share the Fourier relation at the lab-frame
+    distance: by the Fresnel scaling theorem a cone beam scales pixel and distance alike,
+    so the magnification cancels. The angular spectrum projects the detector pixel back
+    through the cone, which involves no wavelength or distance.
+
+    *binning_factor* ``U`` is the number of simulated wave-grid samples per detector pixel
+    and axis: the wave grid is the detector simulated at ``U`` times the pixels and ``1 /
+    U`` of the pitch, and *detector_extent* stays the detector's. The Fourier relation is
+    then unchanged, ``lambda z / (U N p / U)``, while the angular spectrum divides the
+    pitch by ``U``.
+
+    Raises:
+        ValueError: for a binning factor below one.
+        ZeroDivisionError: from :func:`compute_far_field_pixel_geometry` or
+            :func:`compute_near_field_pixel_geometry` on a degenerate geometry.
+    """
+    _check_binning_factor(binning_factor)
+
+    if exit_wave_propagation.is_near_field:
+        simulated_pixel_geometry = PixelGeometry(
+            width_m=detector_pixel_geometry.width_m / binning_factor,
+            height_m=detector_pixel_geometry.height_m / binning_factor,
+        )
+        return compute_near_field_pixel_geometry(
+            simulated_pixel_geometry, magnification=magnification
+        )
+
+    return compute_far_field_pixel_geometry(
+        detector_pixel_geometry,
+        detector_extent,
+        wavelength_m=wavelength_m,
+        propagation_distance_m=detector_distance_m,
+    )
+
+
+def compute_detector_pixel_geometry(
+    object_pixel_geometry: PixelGeometry,
+    extent: ImageExtent,
+    *,
+    exit_wave_propagation: ExitWavePropagation,
+    wavelength_m: float,
+    detector_distance_m: float,
+    magnification: float,
+    binning_factor: int = 1,
+) -> PixelGeometry:
+    """Detector pixel geometry an object-plane sampling implies; the inverse of
+    :func:`compute_object_plane_pixel_geometry`, whose *extent* and *binning_factor* it
+    takes.
+
+    Raises:
+        ValueError: for a binning factor below one.
+        ZeroDivisionError: on a degenerate geometry, for the reason
+            :func:`compute_far_field_pixel_geometry` gives.
+    """
+    _check_binning_factor(binning_factor)
+
+    if exit_wave_propagation.is_near_field:
+        return PixelGeometry(
+            width_m=object_pixel_geometry.width_m * magnification * binning_factor,
+            height_m=object_pixel_geometry.height_m * magnification * binning_factor,
+        )
+
+    # The Fourier relation is its own inverse.
+    return compute_far_field_pixel_geometry(
+        object_pixel_geometry,
+        extent,
+        wavelength_m=wavelength_m,
+        propagation_distance_m=detector_distance_m,
+    )
+
+
+def compute_sampling_numbers(
+    detector_pixel_geometry: PixelGeometry,
+    detector_extent: ImageExtent,
+    *,
+    exit_wave_propagation: ExitWavePropagation,
+    wavelength_m: float,
+    detector_distance_m: float,
+    magnification: float,
+    binning_factor: int = 1,
+) -> tuple[float, float]:
+    """Sampling number ``S = N p^2 / (lambda |z|)`` along the width and height axes.
+
+    The extent times the detector pixel's Fresnel number at the declared propagation
+    distance, in the declared frame: the equivalent parallel-beam pitch ``dx_d / M`` and
+    distance ``z_d / M`` for the angular spectrum, so ``S = N dx_d^2 / (lambda z_d M)``, and
+    the lab-frame pitch and distance for the Fresnel transform, ``M`` times that. Distinct
+    from the full-aperture Fresnel number, which is ``N S`` under the angular spectrum.
+
+    ``S >= 1`` is the condition for the declared propagator to be sampled correctly over
+    the whole grid. For the angular spectrum it is necessary: its transfer function is
+    undersampled below it. For the Fresnel transform it is sufficient but not necessary,
+    since the quadratic phase need only be sampled where the illumination is nonzero.
+    The object pixel's Fresnel number satisfies ``N F_obj = S`` under the angular spectrum
+    and ``N F_obj = 1 / S`` under the Fresnel transform, so the two coincide at ``S = 1``.
+
+    *binning_factor* is the number of simulated wave-grid samples per detector pixel and
+    axis. It divides the pitch by ``U`` and multiplies the extent by ``U``, so it divides
+    ``S`` by ``U``.
+
+    Raises:
+        ValueError: for Fraunhofer, which samples no quadratic phase, or for a binning
+            factor below one.
+        ZeroDivisionError: at zero wavelength, distance or magnification.
+    """
+    if exit_wave_propagation is ExitWavePropagation.FRAUNHOFER:
+        raise ValueError('Fraunhofer propagation has no sampling number.')
+
+    _check_binning_factor(binning_factor)
+
+    propagation_m2 = wavelength_m * abs(detector_distance_m)
+
+    if exit_wave_propagation.is_near_field:
+        propagation_m2 *= magnification
+
+    return (
+        detector_extent.width_px
+        * detector_pixel_geometry.width_m**2
+        / (propagation_m2 * binning_factor),
+        detector_extent.height_px
+        * detector_pixel_geometry.height_m**2
+        / (propagation_m2 * binning_factor),
+    )
+
+
+def compute_minimum_sampled_extent(
+    detector_pixel_geometry: PixelGeometry,
+    detector_extent: ImageExtent,
+    *,
+    exit_wave_propagation: ExitWavePropagation,
+    wavelength_m: float,
+    detector_distance_m: float,
+    magnification: float,
+    binning_factor: int = 1,
+    rel_tol: float = 1e-12,
+) -> ImageExtent:
+    """Smallest wave grid that samples the declared propagator and covers the detector.
+
+    Per axis, the smallest multiple of *binning_factor* ``U`` that is at least ``U N``
+    and at least ``U N / S``, with ``S`` from :func:`compute_sampling_numbers`. A bound
+    within *rel_tol* of a whole number of bins counts as that number, so floating-point
+    roundoff never adds a spurious bin.
+
+    Raises:
+        ValueError, ZeroDivisionError: as :func:`compute_sampling_numbers` does.
+    """
+    sampling_width, sampling_height = compute_sampling_numbers(
+        detector_pixel_geometry,
+        detector_extent,
+        exit_wave_propagation=exit_wave_propagation,
+        wavelength_m=wavelength_m,
+        detector_distance_m=detector_distance_m,
+        magnification=magnification,
+        binning_factor=binning_factor,
+    )
+    return ImageExtent(
+        width_px=_round_up_to_bins(
+            detector_extent.width_px, sampling_width, binning_factor, rel_tol=rel_tol
+        ),
+        height_px=_round_up_to_bins(
+            detector_extent.height_px, sampling_height, binning_factor, rel_tol=rel_tol
+        ),
+    )
+
+
+def _round_up_to_bins(
+    detector_px: int, sampling_number: float, binning_factor: int, *, rel_tol: float
+) -> int:
+    min_bins = detector_px / sampling_number
+    nearest = round(min_bins)
+
+    if math.isclose(min_bins, nearest, rel_tol=rel_tol):
+        min_bins = nearest
+
+    return binning_factor * max(detector_px, math.ceil(min_bins))
 
 
 def compute_full_aperture_fresnel_number(
@@ -238,16 +465,15 @@ class ProductGeometry:
     numerator cannot vanish alongside it, so the quotient genuinely diverges there.
     """
     object_plane_pixel_geometry: PixelGeometry
-    """Sample-plane sampling implied by the detector and the declared regime.
+    """Sample-plane sampling implied by the detector and the declared exit-wave propagation.
 
-    Far field samples the Fraunhofer reciprocal relation; near field is the geometric
-    back-projection of the detector pixels through the cone, which without a focusing
-    optic leaves them unchanged. The regime is taken as declared rather than inferred
-    from the magnification: the two are independent, and a focusing optic constrains
-    neither.
+    See :func:`compute_object_plane_pixel_geometry`. The propagation is taken as declared
+    rather than inferred from the magnification: the two are independent, and a focusing
+    optic constrains neither.
 
-    Magnification-invariant in the far field: the equivalent parallel-beam geometry
-    scales the pixel by the same factor as the distance, so the two cancel.
+    Magnification-invariant under Fraunhofer and the Fresnel transform: the equivalent
+    parallel-beam geometry scales the pixel by the same factor as the distance, so the
+    two cancel.
 
     **Exception to the limit rule.** A degenerate geometry gives ``PixelGeometry(0, 0)``
     rather than a divergent pitch. A zero pitch is unmistakably unusable, so a caller
@@ -311,7 +537,7 @@ def compute_product_geometry(
     exposure_time_s: float,
     detector_distance_m: float,
     focus_object_distance_m: float = 0.0,
-    far_field: bool = True,
+    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
     detector_extent: ImageExtent | None = None,
     detector_pixel_geometry: PixelGeometry | None = None,
 ) -> ProductGeometry:
@@ -364,21 +590,15 @@ def compute_product_geometry(
         propagation_distance_m = math.copysign(math.inf, detector_distance_m)
 
     try:
-        if far_field:
-            # Fresnel scaling: a cone beam of magnification M images like a parallel
-            # beam propagating z_d / M onto pixels dx_d / M. Both scale, so M cancels in
-            # lambda z / (N dx) and the lab-frame distance is the one to pass here.
-            # The Fresnel number below is deliberately not invariant -- see its docstring.
-            object_plane_pixel_geometry = compute_far_field_pixel_geometry(
-                pixel_geometry,
-                extent,
-                wavelength_m=wavelength_m,
-                propagation_distance_m=detector_distance_m,
-            )
-        else:
-            object_plane_pixel_geometry = compute_near_field_pixel_geometry(
-                pixel_geometry, magnification=magnification
-            )
+        # The Fresnel number below is deliberately not invariant -- see its docstring.
+        object_plane_pixel_geometry = compute_object_plane_pixel_geometry(
+            pixel_geometry,
+            extent,
+            exit_wave_propagation=exit_wave_propagation,
+            wavelength_m=wavelength_m,
+            detector_distance_m=detector_distance_m,
+            magnification=magnification,
+        )
     except ZeroDivisionError:
         # Exception to the limit rule; see ProductGeometry.object_plane_pixel_geometry.
         object_plane_pixel_geometry = PixelGeometry(width_m=0.0, height_m=0.0)
@@ -493,6 +713,16 @@ class PropagatorParameters:
         height_px * (dy / dx)``.
         """
         return numpy.square(self.dx) / self.z
+
+    @property
+    def pixel_fresnel_number_y(self) -> float:
+        """Signed per-pixel Fresnel number ``dy^2 / (lambda z)`` along the height axis.
+
+        The counterpart of :attr:`pixel_fresnel_number_x` for per-axis tests, such as
+        the sampling conditions in :func:`build_exit_wave_propagator`. The propagator
+        algebra carries the height through the aspect ratio instead and never reads it.
+        """
+        return numpy.square(self.pixel_height_m / self.wavelength_m) / self.z
 
     def get_spatial_coordinates(self) -> tuple[RealArrayType, RealArrayType]:
         JJ, II = numpy.mgrid[: self.height_px, : self.width_px]  # noqa: N806
@@ -660,54 +890,60 @@ class FraunhoferPropagator(Propagator):
             return fftshift(ifft2(ifftshift(wavefield * self._A), norm='ortho'))
 
 
-def choose_propagator(parameters: PropagatorParameters) -> tuple[Propagator, PixelGeometry]:
-    """Select the correctly-sampled propagator and report the plane its output lives on.
+def build_exit_wave_propagator(
+    exit_wave_propagation: ExitWavePropagation,
+    parameters: PropagatorParameters,
+    *,
+    rel_tol: float = 1e-12,
+) -> Propagator:
+    """Build the propagator a declared exit-wave propagation names, over *parameters*.
 
-    The single-FFT and transfer-function families sample opposite regimes, and each
-    carries an implicit output grid, so the choice cannot be hidden inside either class:
-    swapping silently would return a field on a plane the caller did not ask for. The
-    returned :class:`PixelGeometry` is therefore part of the answer.
+    Fraunhofer and the Fresnel transform both build :class:`FresnelTransformPropagator`:
+    the two share a grid, and keeping the quadratic phase is strictly more accurate for
+    one extra multiply. :class:`FraunhoferPropagator` is that propagator with the phase
+    dropped. The angular spectrum builds :class:`AngularSpectrumPropagator`, which keeps
+    the pitch.
 
-    Selection is per-axis with the conservative outcome, so an anisotropic geometry is
-    never aliased on its narrow axis:
+    The output plane follows from the declaration rather than from a selection, so it
+    is :func:`compute_far_field_pixel_geometry` of the source grid for the single-FFT
+    propagator and the source grid itself for the angular spectrum.
 
-    - far-field pitch <= source pitch on *both* axes -> :class:`AngularSpectrumPropagator`
-      on the source grid;
-    - otherwise -> :class:`FresnelTransformPropagator` on the far-field grid.
-
-    For square pixels this is the scalar condition ``|pixel_fresnel_number_x| <= 1 / N``.
-    The two methods are numerically interchangeable at that crossover (measured
-    agreement 2.5e-08); away from it they disagree by tens of percent, but that is grid
-    disagreement rather than physics.
-
-    At ``z = 0`` the far-field pitch is zero, so this selects angular spectrum on the
-    source grid -- the identity for any geometry without evanescent modes. Zero distance
-    is thus resolved by construction rather than by special case.
-
-    Two propagators are never selected. :class:`FraunhoferPropagator` is
-    :class:`FresnelTransformPropagator` with the input quadratic phase dropped, so the
-    latter is strictly more accurate for one extra multiply.
-    :class:`FresnelTransferFunctionPropagator` is the paraxial approximation of angular
-    spectrum over the same grid.
+    Logs a warning when the grid undersamples the declared propagator on either axis:
+    the angular spectrum needs ``N F >= 1`` and the single-FFT propagator ``N F <= 1``,
+    with ``F`` the source pixel's Fresnel number. Both hold at ``N F = 1``, which counts
+    within *rel_tol* so that roundoff at the crossover does not warn. A warning rather
+    than an error, since the result is still a usable approximation for a simulation or
+    an initial guess.
     """
-    source_pixel_geometry = PixelGeometry(
-        width_m=parameters.pixel_width_m, height_m=parameters.pixel_height_m
-    )
-    extent = ImageExtent(width_px=parameters.width_px, height_px=parameters.height_px)
-    far_field_pixel_geometry = compute_far_field_pixel_geometry(
-        source_pixel_geometry,
-        extent,
-        wavelength_m=parameters.wavelength_m,
-        propagation_distance_m=parameters.propagation_distance_m,
-    )
+    if exit_wave_propagation.is_near_field:
+        propagator: Propagator = AngularSpectrumPropagator(parameters)
+    else:
+        propagator = FresnelTransformPropagator(parameters)
 
-    if (
-        far_field_pixel_geometry.width_m <= source_pixel_geometry.width_m
-        and far_field_pixel_geometry.height_m <= source_pixel_geometry.height_m
-    ):
-        return AngularSpectrumPropagator(parameters), source_pixel_geometry
+    if parameters.propagation_distance_m != 0.0:
+        sampling_x = parameters.width_px * abs(parameters.pixel_fresnel_number_x)
+        sampling_y = parameters.height_px * abs(parameters.pixel_fresnel_number_y)
+        bound = (
+            min(sampling_x, sampling_y)
+            if exit_wave_propagation.is_near_field
+            else max(sampling_x, sampling_y)
+        )
+        is_sampled = math.isclose(bound, 1.0, rel_tol=rel_tol) or (
+            bound > 1.0 if exit_wave_propagation.is_near_field else bound < 1.0
+        )
 
-    return FresnelTransformPropagator(parameters), far_field_pixel_geometry
+        if not is_sampled:
+            logger.warning(
+                'The %d x %d grid undersamples %s propagation: N F is %.3g (width) and '
+                '%.3g (height), with F the source pixel Fresnel number.',
+                parameters.width_px,
+                parameters.height_px,
+                exit_wave_propagation.value.replace('_', ' '),
+                sampling_x,
+                sampling_y,
+            )
+
+    return propagator
 
 
 @dataclass(frozen=True)

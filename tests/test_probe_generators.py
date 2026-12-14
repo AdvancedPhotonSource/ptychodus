@@ -17,15 +17,25 @@ from pydantic import BaseModel, Field
 
 from ptychodus.api.accumulate import DiffractionMoments
 from ptychodus.api.assemble import AssembledDiffractionData
-from ptychodus.api.geometry import GeometryNotDefinedError, PixelGeometry, ZernikeMode
+from ptychodus.api.geometry import (
+    GeometryNotDefinedError,
+    HermiteMode,
+    PixelGeometry,
+    ZernikeMode,
+)
 from ptychodus.api.plugins import PluginCatalog, PluginList, PluginRegistry
 from ptychodus.api.probe import Probe, ProbeGeometry, ProbeGeometryProvider
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.simulate.probe import (
     FresnelZonePlate,
     KirkpatrickBaezMirrorPreset,
     ProbeGenerator,
+    apply_defocus_phase,
     generate_disk_probe,
+    generate_hermite_gauss_probe,
     generate_zernike_probe,
+    propagate_probe,
+    to_reconstruction_frame,
 )
 from ptychodus.model.observer import Observable, Observer
 from ptychodus.model.plugins import PluginChooser
@@ -41,8 +51,16 @@ _PROBE_EXTENT_PX = 64
 class _Provider(ProbeGeometryProvider):
     """A bound geometry without diffraction data."""
 
-    def __init__(self, *, pixel_size_m: float = 1.0e-7) -> None:
+    def __init__(
+        self,
+        *,
+        pixel_size_m: float = 1.0e-7,
+        exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
+        focus_object_distance_m: float = 0.0,
+    ) -> None:
         self._pixel_size_m = pixel_size_m
+        self._exit_wave_propagation = exit_wave_propagation
+        self._focus_object_distance_m = focus_object_distance_m
 
     def get_assembled_data(self) -> AssembledDiffractionData | None:
         return None
@@ -55,12 +73,12 @@ class _Provider(ProbeGeometryProvider):
         return 1.0
 
     @property
-    def far_field(self) -> bool:
-        return True
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        return self._exit_wave_propagation
 
     @property
     def focus_object_distance_m(self) -> float:
-        return 0.0
+        return self._focus_object_distance_m
 
     @property
     def probe_photon_count(self) -> float:
@@ -202,7 +220,7 @@ def test_every_generator_builds_into_a_builder(registry: PluginRegistry) -> None
         assert factory.create(name, has_diffraction_data=True).get_name() == name
 
 
-def test_exactly_the_apertures_estimate_a_size(registry: PluginRegistry) -> None:
+def test_exactly_the_sized_models_estimate_a_size(registry: PluginRegistry) -> None:
     factory = _make_factory(registry)
     estimating = set()
 
@@ -213,7 +231,7 @@ def test_exactly_the_apertures_estimate_a_size(registry: PluginRegistry) -> None
         if builder.estimates_size:
             estimating.add(name)
 
-    assert estimating == {'disk', 'rectangular', 'super_gaussian'}
+    assert estimating == {'disk', 'hermite_gauss', 'rectangular', 'super_gaussian'}
 
 
 def test_only_the_average_pattern_reads_diffraction_data(registry: PluginRegistry) -> None:
@@ -314,6 +332,130 @@ def test_coefficients_set_as_literals_are_stored_as_complex(registry: PluginRegi
 
     assert builder.parameters()['zernike_coefficients'].get_value() == [1 + 0j, 0.5j]
     assert builder.build(_Provider()).num_incoherent_modes == 1
+
+
+# -- the product's defocus -----------------------------------------------------------
+
+# Two millimetres downstream of the focus: curvature the default grid samples, at a Fresnel
+# number above one across a micrometre footprint.
+_FOCUS_OBJECT_DISTANCE_M = -2.0e-3
+_PROPAGATION_DISTANCE_M = 5.0e-6
+# Exactly representable, so the rim of a footprint ten pixels across lands on pixel centers.
+_LATTICE_PIXEL_M = 2.0**-23
+
+
+@pytest.mark.parametrize('exit_wave_propagation', list(ExitWavePropagation))
+def test_a_unit_zernike_expansion_is_the_disk(
+    registry: PluginRegistry, exit_wave_propagation: ExitWavePropagation
+) -> None:
+    """The same footprint, defocus and propagation, rim pixels included."""
+    provider = _Provider(
+        pixel_size_m=_LATTICE_PIXEL_M,
+        exit_wave_propagation=exit_wave_propagation,
+        focus_object_distance_m=_FOCUS_OBJECT_DISTANCE_M,
+    )
+    update = {'diameter_m': 10 * _LATTICE_PIXEL_M, 'propagation_distance_m': 0.0}
+    probes = {}
+
+    for name in ('disk', 'zernike'):
+        generator = registry.probe_generators.get_strategy_by_name(name)
+        options = generator.get_default_options().model_copy(update=update)
+        probes[name] = generator.generate(options, provider).get_array()
+
+    # The on-axis rim pixel is half open, the box filter's share of a pixel the edge bisects.
+    center = _PROBE_EXTENT_PX // 2
+    assert abs(probes['disk'][0, center, center + 5]) == pytest.approx(0.5)
+    numpy.testing.assert_allclose(probes['zernike'], probes['disk'], rtol=1e-12, atol=0.0)
+
+
+def test_a_far_field_zernike_is_curved_by_the_defocus_then_propagated(
+    registry: PluginRegistry,
+) -> None:
+    provider = _Provider(focus_object_distance_m=_FOCUS_OBJECT_DISTANCE_M)
+    coefficients = [1 + 0j, 0.3j, 0j, 0j, 0.2 + 0j]
+    generator = registry.probe_generators.get_strategy_by_name('zernike')
+    options = generator.get_default_options().model_copy(
+        update={
+            'zernike_coefficients': coefficients,
+            'propagation_distance_m': _PROPAGATION_DISTANCE_M,
+        }
+    )
+
+    probe = generator.generate(options, provider)
+
+    footprint = generate_zernike_probe(
+        provider.get_probe_geometry(),
+        [ZernikeMode.from_osa_index(index, value) for index, value in enumerate(coefficients)],
+        radius_m=0.5e-6,
+    )
+    curved = apply_defocus_phase(
+        footprint,
+        photon_wavelength_m=provider.photon_wavelength_m,
+        defocus_distance_m=provider.defocus_distance_m,
+    )
+    expected = propagate_probe(
+        curved,
+        photon_wavelength_m=provider.photon_wavelength_m,
+        propagation_distance_m=_PROPAGATION_DISTANCE_M,
+    )
+    numpy.testing.assert_allclose(probe.get_array(), expected.get_array(), rtol=1e-12, atol=0.0)
+
+
+@pytest.mark.parametrize('exit_wave_propagation', list(ExitWavePropagation))
+def test_a_hermite_gauss_beam_is_framed_like_an_optic_then_propagated(
+    registry: PluginRegistry, exit_wave_propagation: ExitWavePropagation
+) -> None:
+    """At the defocus, its focus's spherical wave divided out in near field, then moved."""
+    provider = _Provider(
+        exit_wave_propagation=exit_wave_propagation,
+        focus_object_distance_m=_FOCUS_OBJECT_DISTANCE_M,
+    )
+    generator = registry.probe_generators.get_strategy_by_name('hermite_gauss')
+    options = generator.get_default_options().model_copy(
+        update={
+            'hermite_gauss_coefficients': [1 + 0j, 0.5j],
+            'propagation_distance_m': _PROPAGATION_DISTANCE_M,
+        }
+    )
+
+    probe = generator.generate(options, provider)
+
+    beam = generate_hermite_gauss_probe(
+        provider.get_probe_geometry(),
+        [HermiteMode.from_index(0, 1 + 0j), HermiteMode.from_index(1, 0.5j)],
+        beam_waist_x_m=1e-6,
+        beam_waist_y_m=1e-6,
+        photon_wavelength_m=provider.photon_wavelength_m,
+        defocus_distance_m=provider.defocus_distance_m,
+    )
+    framed = to_reconstruction_frame(
+        beam,
+        exit_wave_propagation=exit_wave_propagation,
+        photon_wavelength_m=provider.photon_wavelength_m,
+        defocus_distance_m=provider.defocus_distance_m,
+    )
+    expected = propagate_probe(
+        framed,
+        photon_wavelength_m=provider.photon_wavelength_m,
+        propagation_distance_m=_PROPAGATION_DISTANCE_M,
+    )
+    numpy.testing.assert_allclose(probe.get_array(), expected.get_array(), rtol=1e-12, atol=0.0)
+
+
+def test_a_hermite_gauss_beam_grows_with_the_defocus(registry: PluginRegistry) -> None:
+    generator = registry.probe_generators.get_strategy_by_name('hermite_gauss')
+    # A waist of a quarter micrometre, whose Rayleigh range is about 2 mm at 0.1 nm.
+    options = generator.get_default_options().model_copy(
+        update={'beam_waist_x_m': 0.25e-6, 'beam_waist_y_m': 0.25e-6}
+    )
+    widths = []
+
+    for focus_object_distance_m in (0.0, -2.0e-3, -6.0e-3):
+        provider = _Provider(focus_object_distance_m=focus_object_distance_m)
+        intensity = numpy.abs(generator.generate(options, provider).get_array()[0]) ** 2
+        widths.append(numpy.count_nonzero(intensity >= numpy.exp(-2.0) * intensity.max()))
+
+    assert widths[0] < widths[1] < widths[2]
 
 
 # -- presets -------------------------------------------------------------------------

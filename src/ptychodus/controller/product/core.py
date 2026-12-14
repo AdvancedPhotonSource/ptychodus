@@ -26,7 +26,7 @@ from ptychodus.api.product import LossValue
 
 from ...model.diffraction import AssembledDiffractionDataset, DiffractionDatasetRepository
 from ..diffraction.dataset import UNBOUND_DATASET, DiffractionDatasetComboModel
-from .editor import FAR_FIELD_CHOICES
+from .editor import EXIT_WAVE_PROPAGATION_CHOICES, parse_exit_wave_propagation_label
 from ...model.product import (
     ProductAPI,
     ProductRepository,
@@ -62,7 +62,7 @@ class _Column(Enum):
     DETECTOR_DISTANCE_M = ('Detector-Object\nDistance [m]', True)
     PHOTON_ENERGY_KEV = ('Photon Energy\n[keV]', True)
     PROBE_PHOTON_COUNT = ('Probe Photon\nCount', True)
-    FAR_FIELD = ('Far Field', True)
+    EXIT_WAVE_PROPAGATION = ('Exit Wave\nPropagation', True)
     PIXEL_WIDTH_NM = ('Pixel Width\n[nm]', False)
     PIXEL_HEIGHT_NM = ('Pixel Height\n[nm]', False)
     SIZE = ('Size', False)
@@ -168,8 +168,9 @@ class ProductRepositoryTableModel(QAbstractTableModel):
                         if pending or failed:
                             return '—'
                         return f'{metadata_item.probe_photon_count.get_value():.4g}'
-                    case _Column.FAR_FIELD:
-                        return FAR_FIELD_CHOICES[metadata_item.far_field.get_value()]
+                    case _Column.EXIT_WAVE_PROPAGATION:
+                        propagation = metadata_item.get_exit_wave_propagation()
+                        return EXIT_WAVE_PROPAGATION_CHOICES[propagation]
                     case _Column.PIXEL_WIDTH_NM:
                         if pending or failed:
                             return '—'
@@ -279,13 +280,13 @@ class ProductRepositoryTableModel(QAbstractTableModel):
 
                 metadata_item.probe_photon_count.set_value(photon_count)
                 return True
-            elif column is _Column.FAR_FIELD:
-                text = str(value)
+            elif column is _Column.EXIT_WAVE_PROPAGATION:
+                propagation = parse_exit_wave_propagation_label(str(value))
 
-                if text not in FAR_FIELD_CHOICES.values():
+                if propagation is None:
                     return False
 
-                metadata_item.far_field.set_value(text == FAR_FIELD_CHOICES[True])
+                metadata_item.set_exit_wave_propagation(propagation)
                 return True
 
         return False
@@ -459,13 +460,12 @@ class ProductController(ProductRepositoryObserver):
             _Column.DIFFRACTION_DATASET.index,
             ComboBoxItemDelegate(controller._dataset_combo_model, view.table_view),
         )
-        # A two-state physical property reads as a named choice rather than a checkbox,
-        # matching the product editor's row. One delegate per column, so this is a
-        # second instance rather than a widened one.
+        # The propagation reads as a named choice, matching the product editor's row. One
+        # delegate per column, so this is a second instance rather than a widened one.
         view.table_view.setItemDelegateForColumn(
-            _Column.FAR_FIELD.index,
+            _Column.EXIT_WAVE_PROPAGATION.index,
             ComboBoxItemDelegate(
-                QStringListModel(list(FAR_FIELD_CHOICES.values()), view.table_view),
+                QStringListModel(list(EXIT_WAVE_PROPAGATION_CHOICES.values()), view.table_view),
                 view.table_view,
             ),
         )

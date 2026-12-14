@@ -45,6 +45,7 @@ from parallax_scan_fixtures import (
 from ptychodus.api.accumulate import DiffractionMoments, compute_diffraction_moments
 from ptychodus.api.affine import AffineTransform
 from ptychodus.api.defocus import (
+    DefocusMethod,
     ParallaxEstimate,
     estimate_defocus_from_assembled_data,
     estimate_defocus_from_parallax,
@@ -62,6 +63,9 @@ from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product
 from ptychodus.api.scattering.frame import compute_exit_frame_transform
 from ptychodus.api.scattering.geometry import ScatteringGeometry
+from ptychodus.model.diffraction.prep_pipeline import PrepPipelineBuilder
+from ptychodus.model.diffraction.settings import DiffractionSettings
+from ptychodus.model.settings import SettingsRegistry
 from ptychodus.api.simulate.diffraction import generate_scattering_data
 
 
@@ -99,12 +103,15 @@ def test_the_assembled_data_estimate_is_the_binned_moments_estimate() -> None:
         OBJECT_GEOMETRY,
         PROBE_GEOMETRY,
         photon_wavelength_m=WAVELENGTH_M,
+        detector_distance_m=METADATA.detector_distance_m,
         bin_size_px=2,
     )
 
-    assert estimate is not None and expected is not None
+    assert estimate is not None and estimate.parallax is not None and expected is not None
+    assert estimate.parallax.defocus_distance_m == pytest.approx(expected.defocus_distance_m)
+    assert estimate.parallax.standard_error_m == pytest.approx(expected.standard_error_m)
+    assert estimate.method is DefocusMethod.PARALLAX
     assert estimate.defocus_distance_m == pytest.approx(expected.defocus_distance_m)
-    assert estimate.standard_error_m == pytest.approx(expected.standard_error_m)
 
 
 def _estimate_capped(defocus_m: float, **kwargs: int) -> ParallaxEstimate | None:
@@ -238,8 +245,20 @@ def test_there_are_eight_orientations_the_identity_first() -> None:
     assert len({tuple(o.matrix.ravel()) for o in orientations}) == 8
 
 
+def _prep_pipeline(orientation: DetectorOrientation) -> DiffractionPrepPipeline:
+    """The pipeline the diffraction settings build for this orientation's flips."""
+    settings = DiffractionSettings(SettingsRegistry())
+    settings.crop_enabled.set_value(False)
+    settings.hflip.set_value(orientation.hflip)
+    settings.vflip.set_value(orientation.vflip)
+    settings.transpose.set_value(orientation.transpose)
+    plan = PrepPipelineBuilder(settings).get_plan()
+    assert plan.read_region is None
+    return plan.pipeline
+
+
 @pytest.mark.parametrize('orientation', DetectorOrientation.create_all(), ids=repr)
-def test_an_orientations_map_is_what_its_steps_do_to_a_pixel(
+def test_an_orientations_map_is_what_its_settings_do_to_a_pixel(
     orientation: DetectorOrientation,
 ) -> None:
     """A lone pixel moves, about the frame midpoint, exactly as the map says."""
@@ -247,7 +266,7 @@ def test_an_orientations_map_is_what_its_steps_do_to_a_pixel(
     x, y = 3, -2
     frame[0, 4 + y, 4 + x] = 1.0
 
-    moved = DiffractionPrepPipeline(steps=orientation.prep_steps()).apply_to_patterns(frame)
+    moved = _prep_pipeline(orientation).apply_to_patterns(frame)
 
     row, column = numpy.argwhere(moved[0])[0]
     expected_x, expected_y = orientation.matrix @ numpy.array([x, y])
@@ -313,7 +332,7 @@ def test_the_positive_defocus_reading_restores_reoriented_patterns(raw_frames: s
     standard = numpy.array(simulate_scan(2.0e-3).get_patterns())
     raw = _RAW_FRAMES[raw_frames](standard)
 
-    restored = DiffractionPrepPipeline(steps=first.orientation.prep_steps()).apply_to_patterns(raw)
+    restored = _prep_pipeline(first.orientation).apply_to_patterns(raw)
 
     numpy.testing.assert_array_equal(restored, standard)
     # Measured at 2.009 mm whatever the orientation.

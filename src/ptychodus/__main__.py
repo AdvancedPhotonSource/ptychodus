@@ -6,7 +6,7 @@ import logging
 import sys
 
 from ptychodus.api.exit_codes import ExitCode
-from ptychodus.cli import verify_all_arguments_parsed
+from ptychodus.cli import verify_all_arguments_parsed, add_version_argument
 from ptychodus.model import ModelCore
 import ptychodus
 
@@ -34,12 +34,7 @@ def main() -> int:
         help='Path to the settings file.',
         type=argparse.FileType('r'),
     )
-    parser.add_argument(
-        '-v',
-        '--version',
-        action='version',
-        version=ptychodus.VERSION_STRING,
-    )
+    add_version_argument(parser)
 
     parsed_args, unparsed_args = parser.parse_known_args()
     settings_file = Path(parsed_args.settings.name) if parsed_args.settings else None

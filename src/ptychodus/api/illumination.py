@@ -10,13 +10,14 @@ import math
 import numpy
 import scipy.ndimage
 import scipy.signal
-from scipy.spatial import KDTree
+from scipy.spatial import Delaunay, KDTree, QhullError
 
 from .accumulate import compute_i0_scale
 from .typing import RealArrayType
 from .geometry import PixelGeometry
 from .object import ObjectCenter
 from .patch import accumulate_probe_intensity, iter_probe_patches
+from .probe_positions import ProbePositionSequence, select_central_positions
 from .product import Product
 from .propagate import compute_product_geometry
 from .constants import PI
@@ -235,6 +236,10 @@ class ProbeOverlapMetrics:
     center: ObjectCenter
     """Object center, matching :attr:`redundancy`."""
 
+    coverage_step_m: float
+    """The positions' coverage step, :func:`estimate_coverage_step_m`; NaN where it cannot
+    be estimated."""
+
     @property
     def effective_probe_diameter_m(self) -> float:
         """Diameter of the disc whose area is :attr:`effective_probe_area_m2`."""
@@ -269,6 +274,23 @@ class ProbeOverlapMetrics:
             return float('nan')
 
         return 1.0 - self.effective_step_size_m / diameter_m
+
+    @property
+    def coverage_overlap(self) -> float:
+        """``1 - coverage_step_m / effective_probe_diameter_m``, the gap-aware overlap ratio.
+
+        It equals :attr:`equivalent_linear_overlap` on a raster or a spiral, whose coverage
+        step is the effective step. Where scan lines leave gaps the areal measure does not
+        see them, but the coverage step is wider than the effective step, so this falls
+        below it. Values at or below zero mean the footprints do not span the step; they are
+        reported as computed rather than clamped.
+        """
+        diameter_m = self.effective_probe_diameter_m
+
+        if not diameter_m > 0.0:
+            return float('nan')
+
+        return 1.0 - self.coverage_step_m / diameter_m
 
     @property
     def mean_pairwise_overlap(self) -> float:
@@ -383,4 +405,66 @@ def compute_probe_overlap(
         num_positions=num_positions,
         pixel_geometry=pixel_geometry,
         center=object_geometry.get_center(),
+        coverage_step_m=_estimate_coverage_step_or_nan(product.probe_positions),
     )
+
+
+def _estimate_coverage_step_or_nan(probe_positions: ProbePositionSequence) -> float:
+    try:
+        return estimate_coverage_step_m(probe_positions)
+    except ValueError:
+        return float('nan')
+
+
+def estimate_coverage_step_m(
+    probe_positions: ProbePositionSequence, *, max_positions: int = 20000
+) -> float:
+    """The scan step a probe must span to leave no gap between the positions.
+
+    It is ``sqrt(2)`` times the median circumradius of the positions' Delaunay triangles,
+    each triangle weighted by its area: a triangle's circumcircle is the largest empty disc
+    among its corners, so the circumradius is how far a probe must reach from the nearest
+    position to cover it. The factor makes the step ``s`` of a square raster read as ``s``;
+    a fly scan whose lines lie ``b`` apart, with points much closer along them, reads as
+    about ``b / sqrt(2)``. Where scan lines leave gaps this exceeds
+    :attr:`ProbeOverlapMetrics.effective_step_size_m`, the area per position, which does not
+    see them.
+
+    The area weighting means no position need be merged first. Qhull leaves exactly
+    coincident positions out of the triangulation, and positions almost coincident -- a
+    burst at one site, or a revisit -- form triangles too small to carry weight, as do the
+    slivers along the hull. Beyond *max_positions*, the central block
+    :func:`~ptychodus.api.probe_positions.select_central_positions` keeps is measured.
+
+    Raises:
+        ValueError: if fewer than three positions are not collinear.
+    """
+    rows = select_central_positions(probe_positions, max_positions)
+    xy = numpy.column_stack(
+        (probe_positions.get_coordinates_x_m()[rows], probe_positions.get_coordinates_y_m()[rows])
+    )
+
+    try:
+        triangulation = Delaunay(xy)
+    except (ValueError, QhullError) as exc:
+        raise ValueError('No coverage step: the positions span no area.') from exc
+
+    corners = xy[triangulation.simplices]
+    edge_a = corners[:, 2] - corners[:, 1]
+    edge_b = corners[:, 0] - corners[:, 2]
+    edge_c = corners[:, 1] - corners[:, 0]
+    area = 0.5 * numpy.abs(edge_c[:, 0] * edge_b[:, 1] - edge_c[:, 1] * edge_b[:, 0])
+    is_proper = area > 0.0
+
+    if not numpy.any(is_proper):
+        raise ValueError('No coverage step: the positions span no area.')
+
+    lengths = numpy.prod(
+        numpy.stack([numpy.hypot(*edge.T) for edge in (edge_a, edge_b, edge_c)]), axis=0
+    )
+    circumradius = lengths[is_proper] / (4.0 * area[is_proper])
+    weight = area[is_proper]
+    order = numpy.argsort(circumradius)
+    cumulative = numpy.cumsum(weight[order])
+    median = circumradius[order][numpy.searchsorted(cumulative, 0.5 * cumulative[-1])]
+    return math.sqrt(2.0) * float(median)

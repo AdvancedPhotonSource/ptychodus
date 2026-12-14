@@ -22,6 +22,7 @@ from ptychodus.api.object import (
     estimate_object_alignment_shift,
     resample_object,
     resample_object_to_pixel_size,
+    unwrap_finite_phase_rad,
 )
 from ptychodus.api.probe import ProbeGeometry
 from ptychodus.api.probe_positions import ProbePosition
@@ -959,3 +960,30 @@ def test_resample_object_onto_a_shifted_grid_fills_outside_the_source() -> None:
 
     assert resampled.get_geometry().center_x_m == pytest.approx(source.width_m)
     numpy.testing.assert_allclose(array[0, :, -1], 1.0)
+
+
+def _wrapped_ramp_rad(height_px: int, width_px: int) -> numpy.ndarray:
+    """A phase rising 20 rad across the columns, wrapped into (-pi, pi]."""
+    ramp_rad = numpy.tile(numpy.linspace(0.0, 20.0, width_px), (height_px, 1))
+    return numpy.angle(numpy.exp(1j * ramp_rad))
+
+
+def test_unwrap_finite_phase_rad_unwraps_a_finite_phase() -> None:
+    unwrapped = unwrap_finite_phase_rad(_wrapped_ramp_rad(16, 64))
+
+    # Unwrapping recovers the ramp up to a whole number of turns.
+    numpy.testing.assert_allclose(numpy.diff(unwrapped, axis=1), 20.0 / 63, atol=1e-9)
+
+
+def test_unwrap_finite_phase_rad_leaves_non_finite_pixels_nan() -> None:
+    # skimage's unwrap_phase does not return on a NaN, so a diverged object would hang
+    # every caller that unwraps it.
+    phase_rad = _wrapped_ramp_rad(16, 64)
+    phase_rad[3, 4] = numpy.nan
+    phase_rad[10, 40] = numpy.inf
+
+    unwrapped = unwrap_finite_phase_rad(phase_rad)
+
+    assert numpy.argwhere(~numpy.isfinite(unwrapped)).tolist() == [[3, 4], [10, 40]]
+    assert numpy.isnan(unwrapped[3, 4]) and numpy.isnan(unwrapped[10, 40])
+    numpy.testing.assert_allclose(numpy.diff(unwrapped[0], axis=0), 20.0 / 63, atol=1e-9)

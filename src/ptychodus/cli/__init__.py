@@ -20,6 +20,8 @@ import sys
 import threading
 from pathlib import Path
 
+from ptychodus import __version__
+
 if TYPE_CHECKING:
     from ptychodus.api.assemble import DetectorCorrections
     from ptychodus.api.diffraction import DiffractionDataset
@@ -33,6 +35,7 @@ __all__ = [
     'DirectoryType',
     'add_detector_map_arguments',
     'add_log_level_argument',
+    'add_version_argument',
     'configure_logging',
     'crop_extent_px',
     'install_signal_handlers',
@@ -96,6 +99,16 @@ def add_log_level_argument(parser: argparse.ArgumentParser) -> None:
         default=logging.INFO,
         type=int,
         help='Python logging level.',
+    )
+
+
+def add_version_argument(parser: argparse.ArgumentParser) -> None:
+    """Add ``-v/--version``, printing the command's own name and the ptychodus version."""
+    parser.add_argument(
+        '-v',
+        '--version',
+        action='version',
+        version=f'%(prog)s {__version__}',
     )
 
 
@@ -269,7 +282,10 @@ def add_detector_map_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         '--subtract-background',
         action='store_true',
-        help='Subtract the background from the patterns rather than carrying it alongside.',
+        help=(
+            'Subtract the background from the patterns rather than carrying it alongside.'
+            ' Does nothing without a background from --background-file or the diffraction file.'
+        ),
     )
     parser.add_argument(
         '--flat-field-file',
@@ -288,7 +304,10 @@ def add_detector_map_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         '--divide-flat-field',
         action='store_true',
-        help='Divide the patterns by the flat field rather than carrying it alongside.',
+        help=(
+            'Divide the patterns by the flat field rather than carrying it alongside.'
+            ' Does nothing without a flat field from --flat-field-file or the diffraction file.'
+        ),
     )
 
 

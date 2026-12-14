@@ -13,7 +13,11 @@ from ptychodus.api.probe_positions import (
     ProbePositionParseError,
 )
 
+from .mda.mda_position_file import MDADetectorChannelPositionFileReader
+
 logger = logging.getLogger(__name__)
+
+_DESCRIPTION: Final[str] = 'APS 19-ID-E In-situ Nanoprobe Files'
 
 
 class ISNPositionFileReader(ProbePositionFileReader):
@@ -29,7 +33,7 @@ class ISNPositionFileReader(ProbePositionFileReader):
     Y_POSITION_PATH: Final[str] = '/entry/data/Y_Position'
 
     def get_file_description(self) -> str:
-        return 'APS 19-ID-E In-situ Nanoprobe Files'
+        return _DESCRIPTION
 
     def get_file_extensions(self) -> set[str]:
         return {'.h5', '.hdf5'}
@@ -59,8 +63,55 @@ class ISNPositionFileReader(ProbePositionFileReader):
         return ProbePositionSequence(point_list)
 
 
+class ISNScanPositionFileReader(ProbePositionFileReader):
+    """Reader for In-situ Nanoprobe probe positions, from either era's file.
+
+    Newer scans average the per-trigger readback into a processed SOCKETSERVER HDF5 file;
+    older ones leave it in the scan's EPICS MDA file. The layout is chosen by suffix rather
+    than by trying a parse, since the MDA reader checks no signature and misreads any other
+    file.
+    """
+
+    def __init__(self) -> None:
+        self._h5_reader = ISNPositionFileReader()
+        # ISN fly scans expose one positioner -- the X setpoint -- and record both axis
+        # encoders as detector channels, so the positions are read from the channels.
+        # Descriptions observed on real 19idAERO files; the index fallbacks match them and
+        # are used only if the descriptions ever change.
+        self._mda_reader = MDADetectorChannelPositionFileReader(
+            scale_to_meters=1.0e-3,
+            description=_DESCRIPTION,
+            x_channel='X Axis',
+            y_channel='Piezo Y',
+            x_index_fallback=1,
+            y_index_fallback=0,
+        )
+
+    def get_file_description(self) -> str:
+        return _DESCRIPTION
+
+    def get_file_extensions(self) -> set[str]:
+        return self._h5_reader.get_file_extensions() | self._mda_reader.get_file_extensions()
+
+    def read(self, file_path: Path) -> ProbePositionSequence:
+        suffix = file_path.suffix.casefold()
+
+        if suffix in self._h5_reader.get_file_extensions():
+            logger.debug(f'Reading "{file_path.name}" as an ISN SOCKETSERVER position file.')
+            return self._h5_reader.read(file_path)
+
+        if suffix in self._mda_reader.get_file_extensions():
+            logger.debug(f'Reading "{file_path.name}" as an ISN MDA file.')
+            return self._mda_reader.read(file_path)
+
+        raise ProbePositionParseError(
+            f'"{file_path.name}" is neither an ISN SOCKETSERVER position file (.h5) nor an'
+            ' EPICS MDA file (.mda).'
+        )
+
+
 def register_plugins(registry: PluginRegistry) -> None:
     registry.probe_position_file_readers.register_plugin(
-        ISNPositionFileReader(),
+        ISNScanPositionFileReader(),
         simple_name='APS_ISN',
     )

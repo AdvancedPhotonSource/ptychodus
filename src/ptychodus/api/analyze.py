@@ -40,16 +40,17 @@ from .object import Object, resample_object_to_pixel_size
 from .preprocess.noise import subtract_noise_floor
 from .probe import (
     Probe,
-    ProbeEnsemble,
-    ProbeEntropyMetrics,
     ProbeGeometry,
+    compute_probe_mode_spectrum,
+    fit_probe_ensemble,
+    orthogonalize_probe_modes,
+)
+from .probe_metrics import (
+    ProbeEntropyMetrics,
     ProbeSizeMetrics,
     compute_phase_deviation_rad,
-    compute_probe_mode_spectrum,
     estimate_probe_entropy,
     estimate_probe_size,
-    orthogonalize_probe_modes,
-    resample_probe_ensemble,
 )
 from .probe_positions import ProbePositionSequence
 from .product import Product, ProductMetadata
@@ -162,6 +163,8 @@ class ProbeOverlapScalars:
     equivalent_linear_overlap: float
     effective_probe_diameter_m: float
     effective_step_size_m: float
+    coverage_overlap: float
+    coverage_step_m: float
     mean_pairwise_overlap: float
     median_pairwise_overlap: float
     minimum_pairwise_overlap: float
@@ -175,6 +178,8 @@ class ProbeOverlapScalars:
             equivalent_linear_overlap=float(metrics.equivalent_linear_overlap),
             effective_probe_diameter_m=float(metrics.effective_probe_diameter_m),
             effective_step_size_m=float(metrics.effective_step_size_m),
+            coverage_overlap=float(metrics.coverage_overlap),
+            coverage_step_m=float(metrics.coverage_step_m),
             mean_pairwise_overlap=float(metrics.mean_pairwise_overlap),
             median_pairwise_overlap=float(metrics.median_pairwise_overlap),
             minimum_pairwise_overlap=float(metrics.minimum_pairwise_overlap),
@@ -225,32 +230,6 @@ def compute_probe_metrics_report(product: Product) -> ProbeMetricsReport:
     )
 
 
-def _center_crop_or_pad(array: ComplexArrayType, height_px: int, width_px: int) -> ComplexArrayType:
-    """Cut or zero-pad the trailing two axes of *array* to ``(height_px, width_px)`` about its beam axis.
-
-    The beam axis is pixel ``N // 2`` of each axis, so it lands on pixel ``N // 2`` of
-    the result whatever the parity of either size.
-    """
-    source_height_px, source_width_px = array.shape[-2:]
-    kept_height_px = min(source_height_px, height_px)
-    kept_width_px = min(source_width_px, width_px)
-    source_row = source_height_px // 2 - kept_height_px // 2
-    source_column = source_width_px // 2 - kept_width_px // 2
-    target_row = height_px // 2 - kept_height_px // 2
-    target_column = width_px // 2 - kept_width_px // 2
-    result = numpy.zeros((*array.shape[:-2], height_px, width_px), dtype=array.dtype)
-    result[
-        ...,
-        target_row : target_row + kept_height_px,
-        target_column : target_column + kept_width_px,
-    ] = array[
-        ...,
-        source_row : source_row + kept_height_px,
-        source_column : source_column + kept_width_px,
-    ]
-    return result
-
-
 def _resample_onto_reference(
     reference: Product, test: Product, *, resample_test: bool
 ) -> tuple[Product, PixelGeometry | None, ProbeGeometry | None]:
@@ -297,18 +276,7 @@ def _resample_onto_reference(
                 f' vs test {test_probe_geometry}!'
             )
 
-        # Resampling matches the pitch; a frame of another size at the same pitch is
-        # then cropped or padded about its center, with zeros where no light fell.
-        probes = resample_probe_ensemble(test.probes, reference_probe_geometry)
-        probes = ProbeEnsemble(
-            _center_crop_or_pad(
-                probes.get_array(),
-                reference_probe_geometry.height_px,
-                reference_probe_geometry.width_px,
-            ),
-            probes.get_opr_weights_or_none(),
-            reference_probe_geometry.get_pixel_geometry(),
-        )
+        probes = fit_probe_ensemble(test.probes, reference_probe_geometry)
         probe_resampled_from = test_probe_geometry
 
     return (
@@ -390,7 +358,7 @@ def compute_probe_comparison_report(
         erosion_divisor: See :func:`~ptychodus.api.metrics.compute_product_scoring_region`.
         mad_threshold: Significance threshold of the phase support, in units of the
             median absolute deviation above the background; see
-            :func:`~ptychodus.api.probe.estimate_probe_size`.
+            :func:`~ptychodus.api.probe_metrics.estimate_probe_size`.
         resample_test: Resample the test object and probes onto the reference's grids
             where they differ; otherwise a mismatch raises.
 
@@ -688,7 +656,9 @@ def _resolve_exit_transform(metadata: ProductMetadata) -> AffineTransform:
     """The product's exit-frame map, the identity where the frame is undefined, without warning."""
     geometry = metadata.scattering_geometry
 
-    if geometry.is_forward or find_scattering_issues(geometry, far_field=metadata.far_field):
+    if geometry.is_forward or find_scattering_issues(
+        geometry, near_field=metadata.exit_wave_propagation.is_near_field
+    ):
         return AffineTransform.create_identity()
 
     return compute_exit_frame_transform(geometry)

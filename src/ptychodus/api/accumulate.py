@@ -14,7 +14,6 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 import logging
 import threading
-from typing import cast
 
 import numpy
 
@@ -32,9 +31,9 @@ from .diffraction import (
     FlatField,
 )
 from .geometry import ImageExtent
-from .inpaint import BiharmonicInpainter
+from .preprocess.inpaint import BiharmonicInpainter
 from .moments import PatternStatistics, compute_intensity_moments
-from .preprocess.diffraction import BinningStep, inpaint_bad_pixels
+from .preprocess.diffraction import BinningStep
 from .typing import IntegerArrayType, RealArrayType
 
 __all__ = [
@@ -80,15 +79,6 @@ class DiffractionMoments:
     binning: BinningStep | None = None
     binned_patterns: RealArrayType | None = None
 
-    def inpainted_mean_pattern(self) -> RealArrayType:
-        """The mean pattern with its bad pixels inpainted.
-
-        Inpainting is linear for a fixed mask, so this equals the mean of the inpainted
-        patterns exactly, while costing one fill rather than one per pattern.
-        """
-        # A float64 pattern inpaints to float64; the overload only promises the dtype family.
-        return cast(RealArrayType, inpaint_bad_pixels(self.mean_pattern, self.bad_pixels))
-
     def select(self, indexes: Sequence[int] | IntegerArrayType) -> DiffractionMoments:
         """Keep the per-pattern rows whose index is in *indexes*, in their stored order.
 
@@ -121,6 +111,11 @@ class DiffractionMoments:
             center_of_mass_y_px=self.center_of_mass_y_px[order],
             binned_patterns=None if self.binned_patterns is None else self.binned_patterns[order],
         )
+
+    def without_binned_patterns(self) -> DiffractionMoments:
+        """The same moments without the binned patterns, which cost four bytes per bin per
+        pattern; a no-op copy when none were kept."""
+        return replace(self, binning=None, binned_patterns=None)
 
     def normalize_by_i0(
         self, i0_indexes: IntegerArrayType, i0_counts: RealArrayType
@@ -448,10 +443,14 @@ class AssemblyMomentAccumulator:
     :meth:`get_moments`, after the reads. The default *chunk_size* keeps that remainder
     small, which costs nothing, because the factorized fill makes a chunk of a few dozen
     patterns as cheap per pattern as a chunk of hundreds.
+
+    A *binning* step also keeps every pattern binned, as :class:`DiffractionMomentAccumulator`
+    does, so a parallax estimate needs no second pass over the patterns.
     """
 
-    def __init__(self, *, chunk_size: int = 32) -> None:
+    def __init__(self, *, chunk_size: int = 32, binning: BinningStep | None = None) -> None:
         self._chunk_size = chunk_size
+        self._binning = binning
         self._lock = threading.Lock()
         self._accumulator: DiffractionMomentAccumulator | None = None
         # The first array assembled, whose mask and maps the accumulation was set up with.
@@ -467,7 +466,7 @@ class AssemblyMomentAccumulator:
 
                 if self._accumulator is None or self._first_view is None:
                     accumulator = DiffractionMomentAccumulator.from_assembled_data(
-                        view, chunk_size=self._chunk_size
+                        view, chunk_size=self._chunk_size, binning=self._binning
                     )
                     self._accumulator = accumulator
                     self._first_view = view
@@ -535,6 +534,7 @@ class AssemblyMomentAccumulator:
             background=data.get_background(),
             flat_field=data.get_flat_field(),
             chunk_size=self._chunk_size,
+            binning=self._binning,
         )
         return None if moments is None else moments.sort_by_index()
 

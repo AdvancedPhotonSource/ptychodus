@@ -18,6 +18,7 @@ import tifffile
 
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.plugins.aps26id_hxn_file import (
+    APS26IDDiffractionFileReader,
     APS26IDH5DiffractionFileReader,
     APS26IDTiffDiffractionFileReader,
 )
@@ -258,14 +259,32 @@ def test_a_scan_with_no_frames_is_refused(tmp_path: Path) -> None:
         APS26IDH5DiffractionFileReader().read(snapshot)
 
 
-def test_both_readers_register() -> None:
+@pytest.mark.parametrize('gzipped', [False, True])
+def test_one_reader_takes_either_medipix_year(gzipped: bool, tmp_path: Path) -> None:
+    first = _write_tiff_series(tmp_path, _frames(), gzipped=gzipped)
+
+    dataset = APS26IDDiffractionFileReader().read(first)
+
+    assert sum(dataset.get_metadata().num_patterns_per_array) == 3
+
+
+def test_one_reader_takes_an_eiger_member(tmp_path: Path) -> None:
+    _, data = _write_eiger_scan(tmp_path, _frames(dtype=numpy.int32))
+
+    dataset = APS26IDDiffractionFileReader().read(data)
+
+    assert dataset.get_metadata().num_patterns_per_array == [3]
+
+
+def test_an_unknown_suffix_names_every_layout(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match='Medipix3 TIFF .* Eiger member'):
+        APS26IDDiffractionFileReader().read(tmp_path / 'scan_29_img_005604.npy')
+
+
+def test_one_diffraction_reader_registers() -> None:
     registry = PluginRegistry.load_plugins()
 
     assert isinstance(
-        registry.diffraction_file_readers.get_strategy_by_name('CNM_APS_HXN_TIFF'),
-        APS26IDTiffDiffractionFileReader,
-    )
-    assert isinstance(
         registry.diffraction_file_readers.get_strategy_by_name('CNM_APS_HXN'),
-        APS26IDH5DiffractionFileReader,
+        APS26IDDiffractionFileReader,
     )

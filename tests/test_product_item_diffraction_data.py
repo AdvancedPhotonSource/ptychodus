@@ -50,34 +50,36 @@ def test_the_provider_answers_from_the_bound_dataset_without_notifying() -> None
     assert observer.count == 0
 
 
-def _make_item() -> ProductRepositoryItem:
-    # Bypass __init__: only the dataset binding and its two sub-item calls are exercised.
-    item = ProductRepositoryItem.__new__(ProductRepositoryItem)
-    item._parent = MagicMock()
-    item._probe_item = MagicMock()
-    item._object_item = MagicMock()
-    item._geometry = ProductGeometryProvider(MagicMock(), MagicMock())
-    item._dataset = None
-    item._dataset_observer = None
-    item._state = ProductState.READY
-    item.estimates = 0  # type: ignore[attr-defined]
+class _CountingItem(ProductRepositoryItem):
+    """Counts beam estimates instead of making them, over mock probe and object items."""
 
-    def count_estimate(**_: object) -> None:
-        item.estimates += 1  # type: ignore[attr-defined]
+    def __init__(self) -> None:
+        # Bypass the base __init__: only the dataset binding and its two sub-item calls
+        # are exercised.
+        self.probe_item = MagicMock()
+        self.object_item = MagicMock()
+        self.estimates = 0
+        self._parent = MagicMock()
+        self._probe_item = self.probe_item
+        self._object_item = self.object_item
+        self._geometry = ProductGeometryProvider(MagicMock(), MagicMock())
+        self._dataset = None
+        self._dataset_observer = None
+        self._state = ProductState.READY
 
-    item._estimate_incident_beam = count_estimate  # type: ignore[method-assign]
-    return item
+    def _estimate_incident_beam(self, *, replace_photon_count: bool = False) -> None:
+        self.estimates += 1
 
 
-def _rebuild_requests(item: ProductRepositoryItem) -> int:
-    probe_calls = item._probe_item.handle_diffraction_data_changed.call_count  # type: ignore[attr-defined]
-    object_calls = item._object_item.handle_diffraction_data_changed.call_count  # type: ignore[attr-defined]
+def _rebuild_requests(item: _CountingItem) -> int:
+    probe_calls = item.probe_item.handle_diffraction_data_changed.call_count
+    object_calls = item.object_item.handle_diffraction_data_changed.call_count
     assert probe_calls == object_calls
     return probe_calls
 
 
 def test_binding_other_data_rebuilds_what_reads_it() -> None:
-    item = _make_item()
+    item = _CountingItem()
     first, second = MagicMock(), MagicMock()
 
     item.bind_dataset(first)
@@ -97,7 +99,7 @@ def test_binding_other_data_rebuilds_what_reads_it() -> None:
 
 
 def test_a_reload_rebuilds_what_reads_the_data() -> None:
-    item = _make_item()
+    item = _CountingItem()
     item.bind_dataset(MagicMock())
     before = _rebuild_requests(item)
 
@@ -107,15 +109,15 @@ def test_a_reload_rebuilds_what_reads_the_data() -> None:
 
 
 def test_the_moments_arriving_reestimate_and_rebuild() -> None:
-    item = _make_item()
+    item = _CountingItem()
     item.bind_dataset(MagicMock())
     before = _rebuild_requests(item)
-    estimates = item.estimates  # type: ignore[attr-defined]
+    estimates = item.estimates
 
     _BoundDatasetObserver(item).handle_moments_changed()
 
     assert _rebuild_requests(item) == before + 1
-    assert item.estimates == estimates + 1  # type: ignore[attr-defined]
+    assert item.estimates == estimates + 1
 
 
 def _moments(detector_sums: list[float]) -> DiffractionMoments:

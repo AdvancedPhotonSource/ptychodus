@@ -402,12 +402,16 @@ def test_mismatched_shapes_are_rejected() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_the_inpainted_mean_is_the_mean_of_the_inpainted_patterns() -> None:
+def test_inpainting_the_mean_is_the_mean_of_the_inpainted_patterns() -> None:
+    """Inpainting is linear for a fixed mask, so a summary inpaints its mean once rather
+    than every pattern."""
     patterns = _patterns(12)
     moments = _accumulate(numpy.arange(12), patterns, chunk_size=5, step=4)
 
     expected = numpy.mean(inpaint_bad_pixels(patterns.astype(numpy.float64), _bad_pixels()), axis=0)
-    numpy.testing.assert_allclose(moments.inpainted_mean_pattern(), expected, rtol=1e-10)
+    numpy.testing.assert_allclose(
+        inpaint_bad_pixels(moments.mean_pattern, moments.bad_pixels), expected, rtol=1e-10
+    )
 
 
 def test_select_keeps_the_rows_and_the_patterns() -> None:
@@ -452,6 +456,7 @@ def test_i0_removes_a_beam_decay(caplog: pytest.LogCaptureFixture) -> None:
     normalized = moments.normalize_by_i0(indexes[::-1], 1000.0 * decay[::-1])
 
     ratio = normalized.detector_sums / reference.detector_sums
+    # Rounding the decayed counts to integers leaves 9e-4; twice that.
     numpy.testing.assert_allclose(ratio / ratio.mean(), 1.0, rtol=2e-3)
 
     counts = 1000.0 * decay
@@ -592,13 +597,16 @@ def _assemble_with(
     )
 
 
-def _one_pass(data: AssembledDiffractionData) -> DiffractionMoments:
+def _one_pass(
+    data: AssembledDiffractionData, *, binning: BinningStep | None = None
+) -> DiffractionMoments:
     moments = compute_diffraction_moments(
         data.get_indexes(),
         data.get_patterns(),
         bad_pixels=data.get_bad_pixels(),
         background=data.get_background(),
         flat_field=data.get_flat_field(),
+        binning=binning,
     )
     assert moments is not None
     return moments.sort_by_index()
@@ -617,6 +625,32 @@ def test_moments_accumulated_during_assembly_equal_one_pass(
     assert 'accumulated during assembly' in caplog.text
     numpy.testing.assert_array_equal(moments.indexes, numpy.arange(9))
     _assert_same_moments(moments, _one_pass(data))
+
+
+@pytest.mark.parametrize('nan_at', [None, 7], ids=['accumulated', 'one-pass-fallback'])
+def test_binned_moments_from_assembly_equal_one_binned_pass(nan_at: int | None) -> None:
+    """Binned as they land, or in the one pass a widened mask falls back to."""
+    binning = BinningStep(bin_size_x=2, bin_size_y=2)
+    assembly_moments = AssemblyMomentAccumulator(chunk_size=4, binning=binning)
+    data = _assemble_with(_assembly_dataset(nan_at=nan_at), assembly_moments)
+
+    moments = assembly_moments.get_moments(data)
+
+    assert moments is not None and moments.binned_patterns is not None
+    expected = _one_pass(data, binning=binning)
+    _assert_same_moments(moments, expected)
+    _assert_same_moments(moments.select([1, 2, 5, 7]), expected.select([1, 2, 5, 7]))
+
+
+def test_dropping_the_binned_patterns_keeps_every_other_moment() -> None:
+    moments = _accumulate(numpy.arange(6), _patterns(6), chunk_size=4, step=6)
+    assert moments.binned_patterns is not None
+
+    dropped = moments.without_binned_patterns()
+
+    assert dropped.binning is None and dropped.binned_patterns is None
+    numpy.testing.assert_array_equal(dropped.mean_pattern, moments.mean_pattern)
+    numpy.testing.assert_array_equal(dropped.detector_sums, moments.detector_sums)
 
 
 def test_accumulated_moments_serve_a_selection_of_the_assembled_patterns() -> None:

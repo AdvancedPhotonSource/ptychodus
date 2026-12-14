@@ -1,15 +1,21 @@
-"""Reader for APS 4-ID-B,G,H POLAR probe positions, entered through the master file.
+"""Reader for APS 4-ID-B,G,H POLAR probe positions, from a master or a position-stream file.
+
+It reads whichever of three layouts the file holds: a fly-scan master, a step-scan
+master, or a fly scan's softGlueZynq position stream opened directly. Eiger files hold no
+usable positions and are refused.
 
 POLAR records positions two different ways, and the two carry *different* index
 conventions against the diffraction reader. Both are correct; neither is documented
 anywhere at the instrument, so they are spelled out here.
 
 Fly scans (``plan_name == 'flyscan'``) stream positions to ``pos_stream/scan_NNNNNN.h5``,
-which the master advertises as an external link. Those positions are indexed by the raw
-softGlueZynq trigger counter, which starts at **0**, while the diffraction reader emits
-``uid - uid[0] + 1``, which starts at **1**. Frame ``k`` therefore pairs with trigger
-``k + 1``, leaving trigger 0 unmatched -- the offset ``process_flyscan.plot_data``
-implements as ``x[1:]``.
+which the master advertises as an external link. The stream is oversampled relative to
+the detector, so its samples are averaged over each trigger, as
+``process_flyscan.process_position_stream`` groups them. Those positions are indexed by
+the raw softGlueZynq trigger counter, which starts at **0**, while the diffraction reader
+emits ``uid - uid[0] + 1``, which starts at **1**. Frame ``k`` therefore pairs with
+trigger ``k + 1``, leaving trigger 0 unmatched -- the offset ``process_flyscan.plot_data``
+implements as ``x[1:]``. Their I0 is the rise of the I0 counter over each trigger.
 
 Step scans (``grid_scan``, ``rel_grid_scan``, ...) record motor readbacks in the bluesky
 ``primary`` stream. Those positions are indexed from the same eiger ``NDArrayUniqueId``
@@ -50,9 +56,15 @@ from ptychodus.api.probe_positions import (
     ProbePositionParseError,
 )
 
-from .aps04id_polar_sgz_position_file import read_position_stream
-
 logger = logging.getLogger(__name__)
+
+STREAM_DATA_PATH: Final[str] = '/entry/data/data'
+COL_I0_COUNTER: Final[int] = 0
+COL_SAMPLE_COUNTER: Final[int] = 1
+COL_TRIGGER: Final[int] = 2
+COL_X: Final[int] = 3
+COL_Y: Final[int] = 4
+EXPECTED_NUM_COLUMNS: Final[int] = 24
 
 
 class _BlueskyMetadataLoader(yaml.SafeLoader):
@@ -75,6 +87,92 @@ def _decode(value: Any) -> str:
     return value.decode() if isinstance(value, bytes) else str(value)
 
 
+def _read_position_stream(h5_file: h5py.File, file_path: Path) -> ProbePositionSequence:
+    """Aggregate a softGlueZynq position stream into one position per trigger.
+
+    The emitted index is the **raw** trigger counter; do not shift it here.
+    """
+    pos_raw = h5_file[STREAM_DATA_PATH][()]
+
+    if pos_raw.ndim != 2 or pos_raw.shape[1] <= max(COL_X, COL_Y):
+        raise ProbePositionParseError(
+            f'Unexpected dataset shape {pos_raw.shape} at {STREAM_DATA_PATH}.'
+        )
+    if pos_raw.shape[0] < 2:
+        raise ProbePositionParseError(
+            f'Need at least 2 samples at {STREAM_DATA_PATH}; got {pos_raw.shape[0]}.'
+        )
+
+    num_columns = pos_raw.shape[1]
+    logger.debug(f'{file_path.name}: {num_columns} columns at {STREAM_DATA_PATH}.')
+
+    if num_columns != EXPECTED_NUM_COLUMNS:
+        logger.warning(
+            f'{file_path.name}: expected {EXPECTED_NUM_COLUMNS} columns at {STREAM_DATA_PATH}, '
+            f'found {num_columns}. The column assignment (trigger={COL_TRIGGER}, '
+            f'x={COL_X}, y={COL_Y}) may no longer be correct.'
+        )
+
+    counter = pos_raw[:, COL_SAMPLE_COUNTER]
+    plateau = numpy.where(numpy.diff(counter) == 0)[0]
+    n_valid = int(plateau[0]) + 1 if plateau.size else pos_raw.shape[0]
+    pos = pos_raw[:n_valid]
+
+    trig = pos[:, COL_TRIGGER]
+
+    if numpy.any(numpy.diff(trig) < 0):
+        raise ProbePositionParseError(
+            f'Trigger column {COL_TRIGGER} at {STREAM_DATA_PATH} is not non-decreasing; '
+            'grouping by trigger would silently interleave unrelated samples.'
+        )
+
+    starts = numpy.concatenate(([0], numpy.where(numpy.diff(trig) != 0)[0] + 1))
+    counts = numpy.diff(numpy.concatenate((starts, [len(trig)])))
+    trigger_indexes = trig[starts].astype(int)
+
+    if trigger_indexes[0] != 0:
+        logger.warning(
+            f'{file_path.name}: trigger column starts at {trigger_indexes[0]}, not 0. '
+            'The diffraction reader emits 1-based frame indexes, so positions are '
+            'expected to run 0..N. A large offset means a free-running trigger counter, '
+            'which puts every pattern outside the position-index range and makes '
+            'prepare_reconstruct_input drop the whole scan.'
+        )
+
+    xs = numpy.add.reduceat(pos[:, COL_X], starts) / counts
+    ys = numpy.add.reduceat(pos[:, COL_Y], starts) / counts
+
+    dxs = numpy.maximum.reduceat(pos[:, COL_X], starts) - numpy.minimum.reduceat(
+        pos[:, COL_X], starts
+    )
+    dys = numpy.maximum.reduceat(pos[:, COL_Y], starts) - numpy.minimum.reduceat(
+        pos[:, COL_Y], starts
+    )
+    i0s = numpy.maximum.reduceat(pos[:, COL_I0_COUNTER], starts) - numpy.minimum.reduceat(
+        pos[:, COL_I0_COUNTER], starts
+    )
+    logger.debug(
+        f'{file_path.name}: {len(trigger_indexes)} triggers from '
+        f'{n_valid}/{pos_raw.shape[0]} rows (trailing plateau trimmed: '
+        f'{pos_raw.shape[0] - n_valid}). '
+        f'x-jitter mean/max = {dxs.mean():.1f}/{dxs.max()} nm; '
+        f'y-jitter mean/max = {dys.mean():.1f}/{dys.max()} nm; '
+        f'I0 delta mean/min/max = {i0s.mean():.1f}/{i0s.min()}/{i0s.max()}.'
+    )
+
+    return ProbePositionSequence(
+        [
+            ProbePosition(
+                int(trigger_index),
+                -LengthUnit.NANOMETER.to_meters(float(x)),
+                -LengthUnit.NANOMETER.to_meters(float(y)),
+                i0=float(i0),
+            )
+            for trigger_index, x, y, i0 in zip(trigger_indexes, xs, ys, i0s)
+        ]
+    )
+
+
 class PolarPositionFileReader(ProbePositionFileReader):
     POS_STREAM_EXTERNAL_LINK: Final[str] = '/entry/externals/pos_stream'
     EIGER_EXTERNAL_LINK: Final[str] = '/entry/externals/eiger'
@@ -88,7 +186,7 @@ class PolarPositionFileReader(ProbePositionFileReader):
         return 'APS 4-ID-B,G,H POLAR Files'
 
     def get_file_extensions(self) -> set[str]:
-        return {'.hdf'}
+        return {'.hdf', '.h5'}
 
     def read(self, file_path: Path) -> ProbePositionSequence:
         with h5py.File(file_path, 'r') as h5_file:
@@ -101,7 +199,14 @@ class PolarPositionFileReader(ProbePositionFileReader):
                 # which is not where the stream data lives.
                 stream_path = resolve_external_link_path(file_path.parent, link.filename)
                 logger.debug(f'Fly scan ({plan_name}); reading positions from "{stream_path}".')
-                return read_position_stream(stream_path)
+
+                with h5py.File(stream_path, 'r') as stream_file:
+                    if not isinstance(stream_file.get(STREAM_DATA_PATH), h5py.Dataset):
+                        raise ProbePositionParseError(
+                            f'"{stream_path}" holds no dataset at {STREAM_DATA_PATH!r}.'
+                        )
+
+                    return _read_position_stream(stream_file, stream_path)
 
             primary = h5_file.get(self.PRIMARY_STREAM_PATH)
 
@@ -109,13 +214,21 @@ class PolarPositionFileReader(ProbePositionFileReader):
                 logger.debug(f'Step scan ({plan_name}); reading positions from primary stream.')
                 return self._read_primary_stream(h5_file, primary, file_path, plan_name)
 
+            stream = h5_file.get(STREAM_DATA_PATH)
+
+            # Eiger files hold frames at the same path, but in three dimensions.
+            if isinstance(stream, h5py.Dataset) and stream.ndim == 2:
+                logger.debug(f'Reading "{file_path.name}" as a softGlueZynq position stream.')
+                return _read_position_stream(h5_file, file_path)
+
         raise ProbePositionParseError(
             f'"{file_path.name}" (plan_name "{plan_name}") matches no known POLAR position '
-            f'layout. Fly scans carry an external link at "{self.POS_STREAM_EXTERNAL_LINK}"; '
-            f'step scans carry a bluesky stream at "{self.PRIMARY_STREAM_PATH}". Neither is '
-            "present. Select the scan's master file rather than an eiger or pos_stream file; "
-            'if this is the master, the scan recorded no probe positions and is not a '
-            'ptychography scan.'
+            f'layout. Fly-scan masters carry an external link at '
+            f'"{self.POS_STREAM_EXTERNAL_LINK}"; step-scan masters carry a bluesky stream at '
+            f'"{self.PRIMARY_STREAM_PATH}"; a softGlueZynq position stream holds a 2-D array '
+            f'at "{STREAM_DATA_PATH}". None is present. Select the scan\'s master file or its '
+            'pos_stream file, since eiger files hold no positions; if this is the master, the '
+            'scan recorded no probe positions and is not a ptychography scan.'
         )
 
     def _read_plan_name(self, h5_file: h5py.File) -> str:

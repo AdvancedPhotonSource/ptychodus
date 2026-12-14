@@ -4,7 +4,8 @@
 The In-situ Nanoprobe focuses with KB mirrors. Its fly scans expose a single trajectory
 positioner; its per-trigger X/Y readback is averaged downstream into a companion
 ``Processed/SOCKETSERVER/Scan_NNNN_position.h5`` file alongside the
-``Raw/Scan_NNNN/PTYCHO/`` diffraction series, read by the ``APS_ISN`` position reader.
+``Raw/Scan_NNNN/PTYCHO/`` diffraction series, read by the ``APS_ISN`` position reader. Older
+scans keep the readback in their EPICS MDA file, which the same reader also takes.
 
 Scope and limitations
 ---------------------
@@ -42,7 +43,10 @@ PROFILE = InstrumentProfile(
         'Any member of the PTYCHO/scan_NNNN_FFFFF.h5 (or older 19ide_NNNN_NNN.h5) series; '
         'the rest are globbed.'
     ),
-    position_file_help='HDF5 file, normally Processed/SOCKETSERVER/Scan_NNNN_position.h5.',
+    position_file_help=(
+        'HDF5 file, normally Processed/SOCKETSERVER/Scan_NNNN_position.h5, or for an older '
+        'scan its EPICS MDA file, mda/19ide_NNNN.mda.'
+    ),
     fzp_preset_help=(
         'Zone-plate preset to generate the initial probe from. This instrument focuses with KB '
         'mirrors, so a zone plate is the wrong optic. Empty by default, so the initial probe is '

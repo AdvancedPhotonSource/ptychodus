@@ -18,6 +18,7 @@ import pytest
 from ptychodus.api.files import FileHandler
 from ptychodus.api.object import Object, ObjectFileReader
 from ptychodus.api.plugins import PluginList, PluginRegistry
+from ptychodus.api.simulate.probe import KirkpatrickBaezMirrorPreset
 
 
 def test_empty_catalog_is_falsy() -> None:
@@ -147,7 +148,15 @@ def test_load_plugins_freezes_every_catalog() -> None:
 def test_a_directly_built_registry_accepts_registration() -> None:
     """Only load_plugins freezes, so a test can still assemble a registry by hand."""
     registry = PluginRegistry()
-    registry.kb_mirrors.register_plugin(object(), display_name='Mirrors')  # type: ignore[arg-type]
+    mirrors = KirkpatrickBaezMirrorPreset(
+        horizontal_acceptance_length_m=0.1,
+        horizontal_grazing_angle_rad=3.0e-3,
+        horizontal_focus_distance_m=0.2,
+        vertical_acceptance_length_m=0.1,
+        vertical_grazing_angle_rad=3.0e-3,
+        vertical_focus_distance_m=0.5,
+    )
+    registry.kb_mirrors.register_plugin(mirrors, display_name='Mirrors')
 
     assert len(registry.kb_mirrors) == 1
 

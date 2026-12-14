@@ -74,7 +74,6 @@ import traceback
 from pathlib import Path
 from typing import IO, Any
 
-import ptychodus
 from ptychodus.api.exit_codes import ExitCode
 from ptychodus.api.io import StandardFileLayout, load_diffraction_data, load_product
 from ptychodus.api.processing import RunState
@@ -84,6 +83,7 @@ from ptychodus.cli import (
     CancellationToken,
     DirectoryType,
     add_log_level_argument,
+    add_version_argument,
     configure_logging,
     install_signal_handlers,
     open_action_log,
@@ -223,9 +223,11 @@ def _reconstruct(
     product = load_product(StandardFileLayout.PRODUCT.path(input_directory))
 
     if resolved is None:
-        # The stock algorithm follows the propagation regime, which only the product states.
+        # The stock algorithm follows the exit-wave propagation, which only the product states.
         try:
-            resolved = default_reconstruction(libraries, far_field=product.metadata.far_field)
+            resolved = default_reconstruction(
+                libraries, exit_wave_propagation=product.metadata.exit_wave_propagation
+            )
         except ValueError as exc:
             stream.emit_failure(exc)
             logger.exception('No options, and no default to fall back to.')
@@ -346,12 +348,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     add_log_level_argument(parser)
-    parser.add_argument(
-        '-v',
-        '--version',
-        action='version',
-        version=ptychodus.VERSION_STRING,
-    )
+    add_version_argument(parser)
     return parser
 
 

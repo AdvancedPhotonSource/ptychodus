@@ -32,6 +32,10 @@ class ProbeRepository(ObservableSequence[ProbeRepositoryItem], ProductRepository
     def get_dataset(self, index: int) -> AssembledDiffractionDataset | None:
         return self._repository[index].get_dataset()
 
+    def get_metadata_item(self, index: int) -> MetadataRepositoryItem:
+        """The metadata of the product whose probe is at *index*, which holds its defocus."""
+        return self._repository[index].get_metadata_item()
+
     @overload
     def __getitem__(self, index: int) -> ProbeRepositoryItem: ...
 

@@ -11,16 +11,17 @@ between pixels, so a transposed axis, a dropped center or a half-pixel slip all 
 
 from __future__ import annotations
 
-from dataclasses import replace
+from collections.abc import Sequence
 
 import numpy
 
+from ptychodus.api.diffraction import DetectorBackground, FlatField
 from ptychodus.api.geometry import PixelGeometry
 from ptychodus.api.object import Object, ObjectCenter
 from ptychodus.api.patch import iter_probe_patches
 from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
-from ptychodus.api.product import Product, ProductMetadata
+from ptychodus.api.product import LossValue, Product, ProductMetadata
 from ptychodus.api.reconstruct import ReconstructInput
 from ptychodus.api.typing import ComplexArrayType, RealArrayType
 
@@ -96,16 +97,22 @@ def make_positions(*, seed: int = 2, spread_px: float = 10.0) -> ProbePositionSe
     )
 
 
-def make_product(**kwargs: object) -> Product:
+def make_product(
+    *,
+    metadata: ProductMetadata = METADATA,
+    probe_positions: ProbePositionSequence | None = None,
+    probes: ProbeEnsemble | None = None,
+    object_: Object | None = None,
+    losses: Sequence[LossValue] | None = None,
+) -> Product:
     """The fixture product; any keyword replaces that field of it."""
-    product = Product(
-        metadata=METADATA,
-        probe_positions=make_positions(),
-        probes=make_probes(),
-        object_=make_object(),
-        losses=[],
+    return Product(
+        metadata=metadata,
+        probe_positions=make_positions() if probe_positions is None else probe_positions,
+        probes=make_probes() if probes is None else probes,
+        object_=make_object() if object_ is None else object_,
+        losses=[] if losses is None else losses,
     )
-    return replace(product, **kwargs)  # type: ignore[arg-type]
 
 
 def simulate_patterns(product: Product) -> RealArrayType:
@@ -123,7 +130,13 @@ def simulate_patterns(product: Product) -> RealArrayType:
     return numpy.asarray(patterns)
 
 
-def make_input(product: Product | None = None, **kwargs: object) -> ReconstructInput:
+def make_input(
+    product: Product | None = None,
+    *,
+    background: DetectorBackground | None = None,
+    flat_field: FlatField | None = None,
+    detector_pixel_geometry: PixelGeometry | None = None,
+) -> ReconstructInput:
     """A reconstruct input whose patterns *product* predicts exactly.
 
     Keywords other than the product are passed to the input, so a test can attach a
@@ -135,5 +148,7 @@ def make_input(product: Product | None = None, **kwargs: object) -> ReconstructI
         diffraction_patterns=patterns,
         bad_pixels=numpy.zeros(patterns.shape[-2:], dtype=numpy.bool_),
         product=product,
-        **kwargs,  # type: ignore[arg-type]
+        background=background,
+        flat_field=flat_field,
+        detector_pixel_geometry=detector_pixel_geometry,
     )

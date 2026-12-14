@@ -1,9 +1,11 @@
 #!/usr/bin/env python
-"""Reconstruct one APS 33-ID-C VelociProbe ptychography dataset through the ptychodus api.
+"""Reconstruct one APS VelociProbe ptychography dataset through the ptychodus api.
 
-The VelociProbe master file records its own detector distance, energy, pixel pitch and beam
-center, so the built-in fallbacks below are rarely reached. It is the one instrument here with
-a verified zone-plate preset.
+The VelociProbe was at 2-ID-D before APS-U and is at 33-ID-C since; both eras' files are read.
+The master file records its own detector distance, energy, pixel pitch and beam center, so the
+built-in fallbacks below are rarely reached. A distance recorded in millimeters is read as such,
+and one recorded as 0 is left unknown, to be given with ``--detector-distance-m``. It is the one
+instrument here with a verified zone-plate preset.
 
 Scope and limitations
 ---------------------
@@ -31,7 +33,7 @@ from ptychodus.cli._reconstruct_standard import (
 
 PROFILE = InstrumentProfile(
     logger_name='reconstruct_velociprobe',
-    description='APS 33-ID-C VelociProbe ptychography reconstruction via the ptychodus api.',
+    description='APS VelociProbe (2-ID-D, 33-ID-C) ptychography reconstruction via the ptychodus api.',
     product_name='velociprobe-reconstruct',
     diffraction_reader='APS_Velociprobe',
     position_reader='APS_Velociprobe_PE',

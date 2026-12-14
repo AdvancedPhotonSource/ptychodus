@@ -835,7 +835,8 @@ class TestStxmDpcObject:
         scaled = obj.get_array() * estimate_incident_beam(moments).mean_amplitude_transmission
 
         _, scanned = _stxm_map(geometry, data, positions)
-        assert numpy.abs(scaled[0][scanned]).max() == pytest.approx(1.0, rel=5e-3)
+        # 7.8e-4 measured; twice that.
+        assert numpy.abs(scaled[0][scanned]).max() == pytest.approx(1.0, rel=2e-3)
 
     def test_zero_mean_intensity_raises(self) -> None:
         geometry = _make_geometry(32, 32)

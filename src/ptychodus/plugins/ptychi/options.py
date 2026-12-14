@@ -39,6 +39,7 @@ from ptychi.api import (
     DMOptions,
     EPIEOptions,
     LSQMLOptions,
+    ObjProbeJointStepSizeMethods,
     PIEOptions,
     RAAROptions,
     RPIEOptions,
@@ -79,6 +80,7 @@ _DATA_DERIVED_TASK_FIELDS: Final = (
     'data_options.wavelength_m',
     'data_options.free_space_propagation_distance_m',
     'data_options.fft_shift',
+    'reconstructor_options.forward_model_options.near_field_propagator',
     'object_options.pixel_size_m',
     'object_options.pixel_size_aspect_ratio',
     'object_options.slice_spacings_m',
@@ -231,19 +233,15 @@ def default_options(task_options_cls: type[PtychographyTaskOptions]) -> PtyChiOp
     constraint starts with no degrees of freedom selected, so that enabling
     the constraint does not silently also enable four corrections.
 
-    LSQML's first-epoch probe rescale is turned off for a related reason. That epoch
-    performs no object or probe update at all -- it only measures intensity, to correct
-    a probe whose power does not match the data -- and ptychodus already hands over a
-    probe scaled to match. Leaving it on would spend an epoch confirming a correction of
-    one. It stays available for anyone who wants pty-chi's own estimate instead, and the
-    two agree where both run.
+    LSQML solves its joint object and probe step sizes as real least squares, the
+    default pty-chi announces for 2.7.0, rather than its current PtychoShelves form.
     """
     task = task_options_cls()
     task.probe_position_options.affine_transform_constraint.degrees_of_freedom = []
 
-    # Only LSQML declares it; every other algorithm's reconstructor options lack the
-    # field, and a library must not fail to offer itself over a default.
-    if hasattr(task.reconstructor_options, 'rescale_probe_intensity_in_first_epoch'):
-        task.reconstructor_options.rescale_probe_intensity_in_first_epoch = False
+    if isinstance(task, LSQMLOptions):
+        task.reconstructor_options.obj_prb_joint_step_size_method = (
+            ObjProbeJointStepSizeMethods.REAL_LSQ
+        )
 
     return options_class_for(task_options_cls)(task=task)

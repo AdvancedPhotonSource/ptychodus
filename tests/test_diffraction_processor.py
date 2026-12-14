@@ -373,18 +373,6 @@ def test_identity_steps_do_not_change_extent_or_geometry() -> None:
         assert step.apply_to_pixel_geometry(geometry) == geometry
 
 
-def test_pipeline_compute_output_extent_composes_all_shape_steps() -> None:
-    """With crop hoisted to load time, the pipeline sees an already-cropped input;
-    compute_output_extent folds only the remaining shape-affecting steps."""
-    pipeline = _pipeline(
-        BinningStep(bin_size_x=2, bin_size_y=2),
-        PaddingStep(pad_x=1, pad_y=1),
-        TransposeStep(),
-    )
-    # 16x16 (already-cropped input) → bin 2x2 → 8x8 → pad → 10x10 → transpose → 10x10
-    assert pipeline.compute_output_extent(ImageExtent(16, 16)) == ImageExtent(10, 10)
-
-
 def test_pipeline_compute_output_pixel_geometry_composes_binning_and_transpose() -> None:
     pipeline = _pipeline(
         BinningStep(bin_size_x=2, bin_size_y=4),
@@ -445,7 +433,7 @@ def test_sizer_processed_size_accounts_for_double_sided_padding(
     """B4: padding is applied on both sides; processed size adds 2 * pad.
 
     Crop is hoisted to a load-time read_region, so the pipeline sees the
-    cropped input and compute_output_extent is folded from the region extent.
+    cropped input.
     """
     diff, det = settings
     diff.crop_enabled.set_value(True)
@@ -464,18 +452,13 @@ def test_sizer_processed_size_accounts_for_double_sided_padding(
     cropped_extent = ImageExtent(
         width_px=plan.read_region.width_px, height_px=plan.read_region.height_px
     )
-    extent = plan.pipeline.compute_output_extent(cropped_extent)
-    assert extent.width_px == 32 + 2 * 4
-    assert extent.height_px == 32 + 2 * 4
-
-    # Cross-check against the pipeline's actual output shape on the cropped input.
     array = SimpleDiffractionArray(
         'a',
         numpy.zeros(1, dtype=int),
         numpy.zeros((1, cropped_extent.height_px, cropped_extent.width_px), dtype=numpy.uint16),
     )
     out_shape = plan.pipeline(array).get_patterns().shape
-    assert out_shape == (1, extent.height_px, extent.width_px)
+    assert out_shape == (1, 32 + 2 * 4, 32 + 2 * 4)
 
 
 def test_sizer_processed_extent_reflects_transpose(
@@ -489,18 +472,15 @@ def test_sizer_processed_extent_reflects_transpose(
     detector_extent = ImageExtent(width_px=64, height_px=32)
     plan = PrepPipelineBuilder(diff).get_plan(detector_extent)
     assert plan.read_region is None
-    extent = plan.pipeline.compute_output_extent(detector_extent)
-    assert (extent.width_px, extent.height_px) == (32, 64)
-
     geo = plan.pipeline.compute_output_pixel_geometry(PixelGeometry(width_m=1e-5, height_m=2e-5))
     assert (geo.width_m, geo.height_m) == (2e-5, 1e-5)
 
-    # Cross-check: pipeline's actual output stack shape agrees with compute_output_extent.
     array = SimpleDiffractionArray(
         'a', numpy.zeros(1, dtype=int), numpy.zeros((1, 32, 64), dtype=numpy.uint16)
     )
     out_shape = plan.pipeline(array).get_patterns().shape
-    assert out_shape == (1, extent.height_px, extent.width_px)
+    # 64 wide by 32 high becomes 32 wide by 64 high.
+    assert out_shape == (1, 64, 32)
 
 
 def _filter_step(pipeline: DiffractionPrepPipeline) -> FilterValuesStep | None:

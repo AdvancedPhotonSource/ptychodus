@@ -13,7 +13,7 @@ from ptychodus.api.object import Object, ObjectCenter
 from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
-from ptychodus.api.propagate import compute_magnification
+from ptychodus.api.propagate import ExitWavePropagation, compute_magnification
 
 
 def _make_metadata() -> ProductMetadata:
@@ -159,16 +159,13 @@ class TestMetadataMagnification:
         assert _make_metadata().magnification == 1.0
 
 
-class TestMetadataFarField:
-    """The propagation regime is declared, not inferred from the illumination.
-
-    Regression guard for the conflation this field removed: a nonzero focus-object
-    distance used to be the only near-field signal, which made parallel-beam near
-    field and far field with a focusing optic both inexpressible.
+class TestMetadataExitWavePropagation:
+    """The exit-wave propagation is declared, not inferred from the illumination, so
+    parallel-beam near field and far field with a focusing optic are both expressible.
     """
 
-    def test_defaults_to_far_field(self) -> None:
-        assert _make_metadata().far_field
+    def test_defaults_to_fraunhofer(self) -> None:
+        assert _make_metadata().exit_wave_propagation is ExitWavePropagation.FRAUNHOFER
 
     def test_is_independent_of_the_magnification(self) -> None:
         with_optic = replace(
@@ -176,10 +173,14 @@ class TestMetadataFarField:
         )
 
         assert with_optic.magnification != 1.0
-        assert with_optic.far_field
+        assert with_optic.exit_wave_propagation is ExitWavePropagation.FRAUNHOFER
 
     def test_near_field_without_a_focusing_optic_is_expressible(self) -> None:
-        parallel_beam = replace(_make_metadata(), focus_object_distance_m=0.0, far_field=False)
+        parallel_beam = replace(
+            _make_metadata(),
+            focus_object_distance_m=0.0,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+        )
 
         assert parallel_beam.magnification == 1.0
-        assert not parallel_beam.far_field
+        assert parallel_beam.exit_wave_propagation.is_near_field

@@ -14,6 +14,7 @@ import pytest
 from ptychodus.api.diffraction import Polarization
 from ptychodus.api.geometry import PixelGeometry
 from ptychodus.api.io import (
+    CheckpointImage,
     ProductFileKeys,
     StandardFileLayout,
     load_diffraction_data,
@@ -28,6 +29,7 @@ from ptychodus.api.object import Object, ObjectCenter
 from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import LossValue, Product, ProductMetadata
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.scattering.geometry import ScatteringGeometry
 from ptychodus.api.assemble import AssembledDiffractionData
 
@@ -177,6 +179,26 @@ class TestStandardFileLayout:
         assert StandardFileLayout.FLUORESCENCE.checkpoint_path(Path('/x'), 42) == Path(
             '/x/fluorescence.000042.h5'
         )
+
+    def test_checkpoint_images_are_numbered_like_products_in_the_images_folder(self) -> None:
+        assert CheckpointImage.OBJECT_PHASE.checkpoint_path(Path('/x'), 200) == Path(
+            '/x/images/object_phase.000200.png'
+        )
+        assert CheckpointImage.PROBE_POSITIONS_AFFINE.checkpoint_path(Path('/x'), 7) == Path(
+            '/x/images/probe_positions_affine.000007.png'
+        )
+
+    def test_per_layer_images_are_numbered_by_layer(self) -> None:
+        assert CheckpointImage.OBJECT_LAYER_PHASE.checkpoint_path(
+            Path('/x'), 100, layer_number=2
+        ) == Path('/x/images/object_layer02_phase.000100.png')
+
+    def test_a_layer_number_belongs_to_per_layer_images_only(self) -> None:
+        with pytest.raises(ValueError):
+            CheckpointImage.OBJECT_LAYER_AMPLITUDE.checkpoint_path(Path('/x'), 100)
+
+        with pytest.raises(ValueError):
+            CheckpointImage.OBJECT_PHASE.checkpoint_path(Path('/x'), 100, layer_number=0)
 
 
 # ---------------------------------------------------------------------------
@@ -385,7 +407,7 @@ class TestProductRoundTrip:
         assert a.focus_object_distance_m == pytest.approx(b.focus_object_distance_m)
         assert a.tilt_angle_deg == pytest.approx(b.tilt_angle_deg)
         assert a.polarization == b.polarization
-        assert a.far_field == b.far_field
+        assert a.exit_wave_propagation == b.exit_wave_propagation
 
     def test_basic_round_trip(self, tmp_path: Path) -> None:
         original = _make_product()
@@ -414,6 +436,56 @@ class TestProductRoundTrip:
         loaded = load_product(file)
 
         assert loaded.metadata.photon_energy_eV == pytest.approx(original.metadata.photon_energy_eV)
+
+    @pytest.mark.parametrize(
+        ('far_field', 'expected'),
+        [
+            (True, ExitWavePropagation.FRAUNHOFER),
+            (False, ExitWavePropagation.ANGULAR_SPECTRUM),
+        ],
+    )
+    def test_reads_the_legacy_far_field_flag(
+        self, tmp_path: Path, far_field: bool, expected: ExitWavePropagation
+    ) -> None:
+        """A product written before the exit-wave propagation was declared still opens as
+        the propagation its far-field flag meant."""
+        original = _make_product()
+        file = tmp_path / 'product.h5'
+        save_product(file, original)
+
+        with h5py.File(file, 'r+') as h5_file:
+            del h5_file.attrs[ProductFileKeys.EXIT_WAVE_PROPAGATION]
+            h5_file.attrs['far_field'] = far_field
+
+        assert load_product(file).metadata.exit_wave_propagation is expected
+
+    def test_a_product_declaring_no_propagation_reads_as_fraunhofer(self, tmp_path: Path) -> None:
+        original = _make_product()
+        file = tmp_path / 'product.h5'
+        save_product(file, original)
+
+        with h5py.File(file, 'r+') as h5_file:
+            del h5_file.attrs[ProductFileKeys.EXIT_WAVE_PROPAGATION]
+
+        loaded = load_product(file)
+
+        assert loaded.metadata.exit_wave_propagation is ExitWavePropagation.FRAUNHOFER
+
+    def test_an_unknown_propagation_warns_and_reads_as_fraunhofer(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        original = _make_product()
+        file = tmp_path / 'product.h5'
+        save_product(file, original)
+
+        with h5py.File(file, 'r+') as h5_file:
+            h5_file.attrs[ProductFileKeys.EXIT_WAVE_PROPAGATION] = 'holographic'
+
+        with caplog.at_level('WARNING', logger='ptychodus.api.io'):
+            loaded = load_product(file)
+
+        assert loaded.metadata.exit_wave_propagation is ExitWavePropagation.FRAUNHOFER
+        assert 'holographic' in caplog.text
 
     def test_missing_photon_energy_raises_rather_than_defaulting(self, tmp_path: Path) -> None:
         """Every wavelength downstream follows from it, so zero is not a safe default."""
@@ -854,8 +926,8 @@ DISTINCTIVE_METADATA: Final[dict[str, Any]] = {
     'focus_object_distance_m': -2.5e-3,
     'tilt_angle_deg': 61.0,
     'polarization': Polarization.RIGHT_CIRCULAR,
-    # Away from the True default, so a writer that drops the field is caught.
-    'far_field': False,
+    # Away from the Fraunhofer default, so a writer that drops the field is caught.
+    'exit_wave_propagation': ExitWavePropagation.FRESNEL_TRANSFORM,
     'i0_photons_per_count': 37.5,
     'scattering_geometry': ScatteringGeometry(
         two_theta_deg=47.35, detector_gamma_deg=-0.27, incidence_angle_deg=24.15

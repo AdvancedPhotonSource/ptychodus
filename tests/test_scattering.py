@@ -19,6 +19,7 @@ from ptychodus.api.object import Object, ObjectCenter, compute_object_geometry
 from ptychodus.api.probe import ProbeEnsemble, ProbeGeometry
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.scattering.geometry import (
     ScatteringGeometry,
     ScatteringIssue,
@@ -47,15 +48,19 @@ def _matrix(transform: AffineTransform) -> RealArrayType:
 
 
 def _probe_geometry() -> ProbeGeometry:
-    return ProbeGeometry.from_far_field(
+    return ProbeGeometry.from_detector(
         PixelGeometry(width_m=_DETECTOR_PIXEL_SIZE_M, height_m=_DETECTOR_PIXEL_SIZE_M),
         ImageExtent(width_px=_DETECTOR_PX, height_px=_DETECTOR_PX),
+        exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
         wavelength_m=energy_eV_to_wavelength_m(_PHOTON_ENERGY_EV),
-        distance_m=_DETECTOR_DISTANCE_M,
+        detector_distance_m=_DETECTOR_DISTANCE_M,
+        magnification=1.0,
     )
 
 
-def _metadata(*, far_field: bool = True) -> ProductMetadata:
+def _metadata(
+    *, exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER
+) -> ProductMetadata:
     return ProductMetadata(
         name='scattering',
         comments='',
@@ -65,7 +70,7 @@ def _metadata(*, far_field: bool = True) -> ProductMetadata:
         exposure_time_s=1.0,
         mass_attenuation_m2_per_kg=0.0,
         tomography_angle_deg=0.0,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
     )
 
 
@@ -495,10 +500,11 @@ def test_a_multislice_object_is_refused() -> None:
 
 def test_a_near_field_product_is_refused() -> None:
     product = replace(
-        _lab_product(_surface_object(_surface_reflectivity)), metadata=_metadata(far_field=False)
+        _lab_product(_surface_object(_surface_reflectivity)),
+        metadata=_metadata(exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM),
     )
 
-    with pytest.raises(ValueError, match='far-field'):
+    with pytest.raises(ValueError, match='angular-spectrum'):
         generate_scattering_data(product, _BRAGG_ASYMMETRIC)
 
 
@@ -533,24 +539,24 @@ def test_the_regime_follows_from_the_angles(
 
 
 def test_a_forward_geometry_has_no_issues_whatever_else_is_true() -> None:
-    assert find_scattering_issues(ScatteringGeometry(), far_field=False, num_object_layers=4) == ()
+    assert find_scattering_issues(ScatteringGeometry(), near_field=True, num_object_layers=4) == ()
 
 
 @pytest.mark.parametrize(
-    ('geometry', 'far_field', 'num_object_layers', 'expected'),
+    ('geometry', 'near_field', 'num_object_layers', 'expected'),
     [
-        (_BRAGG_ASYMMETRIC, True, 1, ()),
-        (_BRAGG_ASYMMETRIC, False, 1, (ScatteringIssue.NEAR_FIELD,)),
-        (_LAUE, True, 3, (ScatteringIssue.MULTISLICE,)),
+        (_BRAGG_ASYMMETRIC, False, 1, ()),
+        (_BRAGG_ASYMMETRIC, True, 1, (ScatteringIssue.NEAR_FIELD,)),
+        (_LAUE, False, 3, (ScatteringIssue.MULTISLICE,)),
         (
             ScatteringGeometry(two_theta_deg=30.0, incidence_angle_deg=0.0),
-            True,
+            False,
             1,
             (ScatteringIssue.GRAZING_INCIDENCE,),
         ),
         (
             ScatteringGeometry(two_theta_deg=30.0, incidence_angle_deg=30.0),
-            False,
+            True,
             2,
             (ScatteringIssue.NEAR_FIELD, ScatteringIssue.MULTISLICE, ScatteringIssue.GRAZING_EXIT),
         ),
@@ -558,12 +564,12 @@ def test_a_forward_geometry_has_no_issues_whatever_else_is_true() -> None:
 )
 def test_issues_name_what_the_model_does_not_cover(
     geometry: ScatteringGeometry,
-    far_field: bool,
+    near_field: bool,
     num_object_layers: int,
     expected: tuple[ScatteringIssue, ...],
 ) -> None:
     issues = find_scattering_issues(
-        geometry, far_field=far_field, num_object_layers=num_object_layers
+        geometry, near_field=near_field, num_object_layers=num_object_layers
     )
 
     assert issues == expected
@@ -572,21 +578,21 @@ def test_issues_name_what_the_model_does_not_cover(
 
 def test_the_exit_frame_transform_is_the_full_one_where_defined() -> None:
     assert resolve_exit_frame_transform(
-        _BRAGG_ASYMMETRIC, far_field=True
+        _BRAGG_ASYMMETRIC, near_field=False
     ) == compute_exit_frame_transform(_BRAGG_ASYMMETRIC)
 
 
 @pytest.mark.parametrize(
-    ('geometry', 'far_field'),
+    ('geometry', 'near_field'),
     [
-        (_BRAGG_ASYMMETRIC, False),
-        (ScatteringGeometry(two_theta_deg=30.0, incidence_angle_deg=30.0), True),
+        (_BRAGG_ASYMMETRIC, True),
+        (ScatteringGeometry(two_theta_deg=30.0, incidence_angle_deg=30.0), False),
     ],
 )
 def test_the_exit_frame_transform_is_the_identity_where_undefined(
-    geometry: ScatteringGeometry, far_field: bool, caplog: pytest.LogCaptureFixture
+    geometry: ScatteringGeometry, near_field: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    transform = resolve_exit_frame_transform(geometry, far_field=far_field)
+    transform = resolve_exit_frame_transform(geometry, near_field=near_field)
 
     assert transform == AffineTransform.create_identity()
     assert 'untransformed' in caplog.text
@@ -612,8 +618,8 @@ def test_a_singular_transform_has_no_inverse() -> None:
 def test_a_probe_is_not_resampled_where_the_exit_frame_is_undefined() -> None:
     probes = _probes(_incident_probe)
 
-    assert transform_probe_to_exit_frame(probes, _BRAGG_ASYMMETRIC, far_field=False) is probes
-    assert transform_probe_to_exit_frame(probes, ScatteringGeometry(), far_field=True) is probes
+    assert transform_probe_to_exit_frame(probes, _BRAGG_ASYMMETRIC, near_field=True) is probes
+    assert transform_probe_to_exit_frame(probes, ScatteringGeometry(), near_field=False) is probes
 
 
 def test_the_simulated_truth_carries_its_geometry() -> None:

@@ -198,7 +198,7 @@ Unlike ALCF and NERSC, OLCF does not support running podman directly: an image h
 - Load `olcf-container-tools` (`apptainer-enable-mpi`, `apptainer-enable-gpu`) only when running. Loading it before `apptainer build` breaks the build with a `mount /opt/cray->/opt/cray` error.
 
 ```sh
-podman save -o ptychodus.tar localhost/ptychodus:<version>-rocm7.2.4
+podman save -o ptychodus.tar localhost/ptychodus:<version>-rocm7.0.2
 apptainer build ptychodus.sif docker-archive:ptychodus.tar
 ```
 

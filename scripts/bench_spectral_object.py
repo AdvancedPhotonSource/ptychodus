@@ -74,6 +74,7 @@ from ptychodus.api.probe import Probe, ProbeEnsemble, ProbeGeometry
 from ptychodus.api.probe_positions import ProbePosition
 from ptychodus.api.product import Product
 from ptychodus.api.propagate import (
+    ExitWavePropagation,
     FresnelTransformPropagator,
     PropagatorParameters,
     compute_far_field_pixel_geometry,
@@ -176,19 +177,17 @@ def _estimate_defocus_m(
     probe_geometry: ProbeGeometry,
     wavelength_m: float,
 ) -> float:
-    """The parallax defocus, as a new GUI product measures it, or zero when unresolved."""
+    """The defocus a new GUI product is given: the parallax where it resolves, else the
+    window prior; zero only when nothing could be estimated."""
     estimate = estimate_defocus_from_assembled_data(
         assembled_data,
         reference.probe_positions,
         reference.object_.get_geometry(),
         probe_geometry,
         photon_wavelength_m=wavelength_m,
+        detector_distance_m=reference.metadata.detector_distance_m,
     )
-
-    if estimate is None or not estimate.is_resolved():
-        return 0.0
-
-    return estimate.defocus_distance_m
+    return 0.0 if estimate is None else estimate.defocus_distance_m
 
 
 def load_case(data_root: Path, name: str) -> Case:
@@ -324,8 +323,8 @@ class CaseGeometryProvider(ObjectGeometryProvider):
         return self._case.distance_m
 
     @property
-    def far_field(self) -> bool:
-        return True
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        return ExitWavePropagation.FRAUNHOFER
 
     def get_probe_positions(self) -> Sequence[ProbePosition]:
         return self._case.reference.probe_positions

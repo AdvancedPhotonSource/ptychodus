@@ -28,8 +28,10 @@ from ptychodus.controller.parameters import (
 )
 
 
-def _real(value: float, *, minimum: float | None = None) -> RealParameter:
-    return RealParameter(value, None, minimum=minimum)
+def _real(
+    value: float, *, minimum: float | None = None, maximum: float | None = None
+) -> RealParameter:
+    return RealParameter(value, None, minimum=minimum, maximum=maximum)
 
 
 def _uuid(value: str = '123e4567-e89b-12d3-a456-426614174000') -> UUIDParameter:
@@ -156,6 +158,55 @@ class TestLength:
         vc = LengthParameterViewController(_real(float('nan')))
 
         assert vc._units_combo_box.currentData() is LengthUnit.METER
+
+
+class TestNegatedLength:
+    """A length shown with the opposite sign to the one it is stored with."""
+
+    def test_the_negation_is_shown(self, qapp: QApplication) -> None:
+        vc = LengthParameterViewController(_real(-2e-3), is_negated=True)
+
+        assert vc._units_combo_box.currentData() is LengthUnit.MILLIMETER
+        assert vc._line_edit.get_value() == Decimal(2)
+
+    def test_the_negation_is_stored(self, qapp: QApplication) -> None:
+        parameter = _real(0.0)
+        vc = LengthParameterViewController(
+            parameter, is_negated=True, default_unit=LengthUnit.MICROMETER
+        )
+        vc._line_edit.set_value(Decimal(5))
+
+        assert parameter.get_value() == pytest.approx(-5e-6)
+
+    def test_an_unbounded_parameter_is_edited_signed(self, qapp: QApplication) -> None:
+        parameter = _real(0.0)
+        vc = LengthParameterViewController(
+            parameter, is_negated=True, default_unit=LengthUnit.MICROMETER
+        )
+        vc._line_edit.set_value(Decimal(-5))
+
+        assert parameter.get_value() == pytest.approx(5e-6)
+
+    def test_signedness_is_inferred_from_a_zero_maximum(self, qapp: QApplication) -> None:
+        """A parameter that is never positive shows a negation that is never negative."""
+        parameter = _real(0.0, maximum=0.0)
+        vc = LengthParameterViewController(parameter, is_negated=True)
+        vc._line_edit.set_value(Decimal(-5))
+
+        assert parameter.get_value() == pytest.approx(0.0)
+
+    @pytest.mark.parametrize('value', [0.0, -0.0])
+    def test_a_zero_shows_unsigned(self, qapp: QApplication, value: float) -> None:
+        vc = LengthParameterViewController(_real(value), is_negated=True)
+
+        assert not vc._line_edit.get_value().is_signed()
+
+    def test_a_zero_is_stored_unsigned(self, qapp: QApplication) -> None:
+        parameter = _real(1e-6)
+        vc = LengthParameterViewController(parameter, is_negated=True)
+        vc._line_edit.set_value(Decimal(0))
+
+        assert str(parameter.get_value()) == '0.0'
 
 
 class TestAngleUnit:

@@ -5,7 +5,6 @@ from uuid import UUID
 
 from sqlalchemy import (
     JSON,
-    Boolean,
     DateTime,
     Float,
     ForeignKey,
@@ -140,7 +139,7 @@ class Product(RunColumns, Base):
     comments: Mapped[str | None] = mapped_column(String, nullable=True)
     detector_distance_m: Mapped[float | None] = mapped_column(Float, nullable=True)
     focus_object_distance_m: Mapped[float | None] = mapped_column(Float, nullable=True)
-    far_field: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    exit_wave_propagation: Mapped[str | None] = mapped_column(String, nullable=True)
     photon_energy_eV: Mapped[float | None] = mapped_column(Float, nullable=True)  # noqa: N815
     probe_photon_count: Mapped[float | None] = mapped_column(Float, nullable=True)
     exposure_time_s: Mapped[float | None] = mapped_column(Float, nullable=True)

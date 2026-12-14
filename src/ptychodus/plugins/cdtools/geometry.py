@@ -26,6 +26,7 @@ import numpy
 from ptychodus.api.object import Object
 from ptychodus.api.probe_positions import ProbePositionSequence
 from ptychodus.api.product import Product
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.typing import RealArrayType
 
 __all__ = [
@@ -62,16 +63,20 @@ class CDToolsFrame:
 def verify_product(product: Product, *, pixel_rtol: float = 1.0e-6) -> None:
     """Raise :class:`ValueError` unless FancyPtycho can reconstruct *product* as given.
 
-    FancyPtycho propagates by a single far-field FFT, reads one object layer, and
-    samples the probe and the object on one grid. Every probe window must also fit the
-    object canvas, which FancyPtycho does not check: a window past the far edge reads a
-    truncated slice, and one past the near edge wraps around.
+    FancyPtycho propagates by a single far-field FFT, so it models Fraunhofer propagation
+    only, reads one object layer, and samples the probe and the object on one grid. Every
+    probe window must also fit the object canvas, which FancyPtycho does not check: a
+    window past the far edge reads a truncated slice, and one past the near edge wraps
+    around.
 
     *pixel_rtol* is how far the probe and object pixel sizes may disagree before the
     product is refused.
     """
-    if not product.metadata.far_field:
-        raise ValueError('cdtools FancyPtycho reconstructs far-field diffraction data only.')
+    if product.metadata.exit_wave_propagation is not ExitWavePropagation.FRAUNHOFER:
+        raise ValueError(
+            'cdtools FancyPtycho reconstructs Fraunhofer diffraction data only; this product '
+            f'declares {product.metadata.exit_wave_propagation.value} propagation.'
+        )
 
     object_ = product.object_
 

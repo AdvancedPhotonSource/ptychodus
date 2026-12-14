@@ -35,7 +35,7 @@ IFS=$'\n\t'
 # choose_cuda_suffix below.
 declare -A VARIANT_FOR=(
     [nvidia]=cuda13.0
-    [rocm]=rocm7.2.4
+    [rocm]=rocm7.0.2
     [xpu]=xpu
     [cpu]=cpu
 )

@@ -12,7 +12,7 @@ import {
   type ScalarValue,
   type Scalars,
 } from '../api.js';
-import { fmt, MISSING } from '../format.js';
+import { fmt, lengthUnitFromMeters, MISSING } from '../format.js';
 
 export type MetricsView = 'probe' | 'object' | 'positions';
 
@@ -147,17 +147,9 @@ interface Unit {
   render: (x: number) => string;
 }
 
-/** A length with the SI prefix that keeps its mantissa readable. */
+/** A length with the SI prefix that keeps its mantissa readable, as the GUI picks it. */
 function fmtLength(x: number, power = 1): string {
-  const prefixes: [number, string][] = [
-    [1, 'm'],
-    [1e-3, 'mm'],
-    [1e-6, 'µm'],
-    [1e-9, 'nm'],
-  ];
-  const magnitude = Math.abs(x) ** (1 / power);
-  const [factor, symbol] =
-    prefixes.find(([f]) => magnitude >= f) ?? prefixes[prefixes.length - 1]!;
+  const [factor, symbol] = lengthUnitFromMeters(Math.abs(x) ** (1 / power));
   const exponent = power === 1 ? '' : power === 2 ? '²' : `^${power}`;
   return `${fmt(x / factor ** power)} ${symbol}${exponent}`;
 }

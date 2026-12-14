@@ -5,16 +5,16 @@ layer over synthetic arrays, so the fakes live here rather than being forked
 per module. The two differ only in pattern shape, which is a parameter below.
 
 Every fake implements :class:`DiffractionArray` on its real signature,
-``read_region`` keyword included. That matters: ``mypy`` runs over
-``src/ptychodus`` and ``scripts`` but not ``tests``, so an override that quietly
-drops the keyword is caught by nothing until a crop path calls it.
+``read_region`` keyword included, so a crop path reaches them as it reaches a real
+array.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+import logging
 import threading
-import time
 
 import numpy
 
@@ -115,9 +115,9 @@ class BlockingArray(DiffractionArray):
     """Parks `inner`'s read on `gate`, to hold a worker at a known point in the fan-out.
 
     `entered` is set once the read is parked, so a test can wait until a worker is
-    definitely inside this array before acting on that fact. `release_delay_sec`
-    then keeps the worker busy for a beat after the gate opens, giving whoever
-    opened it time to finish before this worker moves on to the next array.
+    definitely inside this array before acting on that fact. `release`, when given,
+    then holds the worker after the gate opens until whoever opened it has finished,
+    so this worker cannot move on to the next array first.
     """
 
     def __init__(
@@ -125,11 +125,11 @@ class BlockingArray(DiffractionArray):
         inner: DiffractionArray,
         gate: threading.Event,
         *,
-        release_delay_sec: float = 0.0,
+        release: threading.Event | None = None,
     ) -> None:
         self._inner = inner
         self._gate = gate
-        self._release_delay_sec = release_delay_sec
+        self._release = release
         self.entered = threading.Event()
         self.timed_out = False
 
@@ -146,10 +146,44 @@ class BlockingArray(DiffractionArray):
         if not self._gate.wait(timeout=GATE_TIMEOUT_SEC):
             self.timed_out = True
 
-        if self._release_delay_sec > 0.0:
-            time.sleep(self._release_delay_sec)
+        if self._release is not None and not self._release.wait(timeout=GATE_TIMEOUT_SEC):
+            self.timed_out = True
 
         return self._inner.get_patterns(read_region=read_region)
 
     def get_num_patterns(self) -> int:
         return self._inner.get_num_patterns()
+
+
+class _RecordEvent(logging.Handler):
+    """Sets `event` when a record whose message starts with `prefix` is emitted."""
+
+    def __init__(self, prefix: str, event: threading.Event) -> None:
+        super().__init__(logging.DEBUG)
+        self._prefix = prefix
+        self._event = event
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.getMessage().startswith(self._prefix):
+            self._event.set()
+
+
+@contextmanager
+def event_on_log(logger_name: str, prefix: str) -> Iterator[threading.Event]:
+    """An event set when `logger_name` logs a message starting with `prefix`.
+
+    The logger is opened to every level for the duration, so the record is emitted
+    whatever level the test session configured.
+    """
+    event = threading.Event()
+    handler = _RecordEvent(prefix, event)
+    logger = logging.getLogger(logger_name)
+    level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.DEBUG)
+
+    try:
+        yield event
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)

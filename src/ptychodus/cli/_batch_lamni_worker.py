@@ -46,6 +46,7 @@ def reconstruct_scan(payload: dict[str, Any], queue: SimpleQueue[Any]) -> None:
 
     from ptychodus.api.diffraction import CropRegion
     from ptychodus.api.plugins import PluginRegistry
+    from ptychodus.api.propagate import ExitWavePropagation
     from ptychodus.cli._batch_lamni_scan import ScanRequest, reconstruct_one_scan
     from ptychodus.cli._batch_lamni_settings import (
         WorkerMessage,
@@ -101,12 +102,16 @@ def reconstruct_scan(payload: dict[str, Any], queue: SimpleQueue[Any]) -> None:
         )
         bad_pixels = reader.read(Path(bad_pixels_file))
 
-    # `far_field` is three-valued in the settings; only an explicit False selects the
-    # near-field fallback, so a batch that says nothing stays on LSQML.
+    # The options are chosen before any file is read, so only the override can select
+    # the near-field fallback, and a batch that says nothing stays on LSQML.
+    stated_propagation = settings.metadata_overrides.exit_wave_propagation
     libraries = registry.reconstructor_libraries
     resolved = (
         default_reconstruction(
-            libraries, far_field=settings.metadata_overrides.far_field is not False
+            libraries,
+            exit_wave_propagation=(
+                ExitWavePropagation.FRAUNHOFER if stated_propagation is None else stated_propagation
+            ),
         )
         if payload['options_document'] is None
         else parse_reconstruction(

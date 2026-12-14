@@ -13,6 +13,7 @@ from ptychodus.api.io import (
     DiffractionFileKeys,
     ProductFileKeys,
     load_fluorescence_data,
+    read_exit_wave_propagation,
     read_photon_energy_eV,
 )
 from ptychodus.api.probe import Probe
@@ -131,6 +132,20 @@ def _probe_path_length_m(h5_file: h5py.File) -> float | None:
     return float(numpy.sum(numpy.hypot(numpy.diff(x_m), numpy.diff(y_m))))
 
 
+def _exit_wave_propagation(h5_file: h5py.File) -> str | None:
+    """The product's exit-wave propagation value, or None when the file records none.
+
+    A file with the far-field flag but no propagation attribute reads as the propagation
+    that flag means.
+    """
+    legacy_key = 'far_field'
+
+    if ProductFileKeys.EXIT_WAVE_PROPAGATION in h5_file.attrs or legacy_key in h5_file.attrs:
+        return read_exit_wave_propagation(h5_file).value
+
+    return None
+
+
 def introspect_product(path: Path) -> dict[str, Any]:
     """Read root-level attrs and probe/object dataset shapes from product.h5.
 
@@ -139,7 +154,8 @@ def introspect_product(path: Path) -> dict[str, Any]:
       * detector_distance_m, focus_object_distance_m, photon_energy_eV,
         probe_photon_count, exposure_time_s, i0_photons_per_count,
         mass_attenuation_m2_per_kg, tomography_angle_deg, tilt_angle_deg,
-        polarization, far_field
+        polarization
+      * exit_wave_propagation: str | None — None in a file that records no propagation
       * two_theta_deg, detector_gamma_deg, incidence_angle_deg: the scattering
         geometry, None in a file that predates it
       * object_shape:        tuple[int, int, int] | None — (layers, h, w)
@@ -247,7 +263,7 @@ def introspect_product(path: Path) -> dict[str, Any]:
                 + _dataset_nbytes(f.get(ProductFileKeys.PROBE_POSITION_Y)),
                 'detector_distance_m': _root_attr(ProductFileKeys.DETECTOR_OBJECT_DISTANCE, float),
                 'focus_object_distance_m': _root_attr(ProductFileKeys.FOCUS_OBJECT_DISTANCE, float),
-                'far_field': _root_attr(ProductFileKeys.FAR_FIELD, bool),
+                'exit_wave_propagation': _exit_wave_propagation(f),
                 'photon_energy_eV': photon_energy_eV,
                 'probe_photon_count': _root_attr(ProductFileKeys.PROBE_PHOTON_COUNT, float),
                 'exposure_time_s': _root_attr(ProductFileKeys.EXPOSURE_TIME, float),

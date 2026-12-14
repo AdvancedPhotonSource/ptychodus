@@ -40,7 +40,7 @@ from ..diffraction import (
     SimpleDiffractionArray,
 )
 from ..geometry import ImageExtent, PixelGeometry
-from ..inpaint import BiharmonicInpainter
+from .inpaint import BiharmonicInpainter
 from ..moments import compute_intensity_moments, compute_ring_indexes
 from ..typing import AnyArrayType, RealArrayType
 from .noise import RobustStatistics, estimate_filtered_noise_floor, subtract_noise_floor
@@ -325,12 +325,6 @@ class DiffractionPrepPipeline(BaseModel):
         patterns = self.apply_to_patterns(array.get_patterns())
         return SimpleDiffractionArray(array.get_label(), array.get_indexes(), patterns)
 
-    def compute_output_extent(self, extent: ImageExtent) -> ImageExtent:
-        """Return the extent the pipeline would produce, without touching pattern data."""
-        for step in self.steps:
-            extent = step.apply_to_extent(extent)
-        return extent
-
     def compute_output_pixel_geometry(self, geometry: PixelGeometry) -> PixelGeometry:
         """Return the pixel geometry the pipeline would produce, without touching pattern data."""
         for step in self.steps:
@@ -406,7 +400,7 @@ def inpaint_bad_pixels(
     interpolate between them.
 
     Returns the input unchanged when `bad_pixels` is None or all-False. Otherwise
-    the result is a new array, from a :class:`~ptychodus.api.inpaint.BiharmonicInpainter`
+    the result is a new array, from a :class:`~ptychodus.api.preprocess.inpaint.BiharmonicInpainter`
     built for this one call; one built once serves many calls under the same mask. A
     stack shares the mask across all its patterns, so the biharmonic system is solved
     once for the whole stack rather than once per pattern; the result is identical

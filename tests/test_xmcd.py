@@ -287,14 +287,15 @@ def test_decompose_objects_end_to_end_with_align_objects_recovers_known_signal()
     structural = structural_object.get_array()[0]
     magnetic = magnetic_object.get_array()[0]
 
-    # Compare only in the support region where amp is significant — outside, the
-    # signals are weak and noise dominates.
+    # Compare only in the support region where amp is significant: outside it, the
+    # epsilon added to the LCP denominator is no longer negligible. Inside, it biases
+    # the quotient by 4e-12.
     support = amp > 0.2
     numpy.testing.assert_allclose(
-        numpy.abs(structural)[support], numpy.abs(o_struct)[support], atol=2e-3
+        numpy.abs(structural)[support], numpy.abs(o_struct)[support], atol=1e-10
     )
     numpy.testing.assert_allclose(
-        numpy.abs(magnetic)[support], numpy.abs(m_factor)[support], atol=2e-3
+        numpy.abs(magnetic)[support], numpy.abs(m_factor)[support], atol=1e-10
     )
 
 
@@ -342,12 +343,13 @@ def test_decompose_objects_end_to_end_with_mismatched_shapes_recovers_known_sign
     structural = structural_object.get_array()[0]
     magnetic = magnetic_object.get_array()[0]
 
+    # The epsilon in the LCP denominator biases the quotient by 4e-12 inside the support.
     support = amp_rcp > 0.2
     numpy.testing.assert_allclose(
-        numpy.abs(structural)[support], numpy.abs(o_struct_rcp)[support], atol=5e-3
+        numpy.abs(structural)[support], numpy.abs(o_struct_rcp)[support], atol=1e-10
     )
     numpy.testing.assert_allclose(
-        numpy.abs(magnetic)[support], numpy.abs(m_factor_rcp)[support], atol=5e-3
+        numpy.abs(magnetic)[support], numpy.abs(m_factor_rcp)[support], atol=1e-10
     )
 
 
@@ -427,7 +429,8 @@ def test_estimate_xmcd_recovers_signal_on_the_rcp_product() -> None:
             estimate[support], estimate[support]
         )
         assert abs(factor - 1.0) < 0.05
-        numpy.testing.assert_allclose(factor * estimate[support], truth[support], atol=5e-3)
+        # 1.8e-12 measured, the epsilon in the LCP denominator.
+        numpy.testing.assert_allclose(factor * estimate[support], truth[support], atol=1e-10)
 
     for product, component in (
         (result.structural_product, 'structural'),
@@ -496,10 +499,11 @@ def test_estimate_xmcd_is_invariant_to_lcp_shift_and_phase_offset(
         (actual.structural_product, expected.structural_product),
         (actual.magnetic_product, expected.magnetic_product),
     ):
+        # Registration undoes the roll and the phase offset to 2.8e-8; twice that.
         numpy.testing.assert_allclose(
             actual_product.object_.get_array()[0][support],
             expected_product.object_.get_array()[0][support],
-            atol=1e-3,
+            atol=1e-7,
         )
 
     # Against the ground truth, up to the scale and phase ramp standardization absorbs: the

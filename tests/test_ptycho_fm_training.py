@@ -35,15 +35,14 @@ NUM_POSITIONS = 3
 PIXEL_SIZE_M = 10e-9
 
 
-def _make_input(**kwargs: object) -> ReconstructInput:
-    defaults: dict[str, object] = {
-        'num_positions': NUM_POSITIONS,
-        'probe_height': IMG_SIZE,
-        'probe_width': IMG_SIZE,
-        'obj_height': 32,
-        'obj_width': 32,
-    }
-    product = _make_product(**{**defaults, **kwargs})  # type: ignore[arg-type]
+def _make_input(*, probe_height: int = IMG_SIZE, probe_width: int = IMG_SIZE) -> ReconstructInput:
+    product = _make_product(
+        num_positions=NUM_POSITIONS,
+        probe_height=probe_height,
+        probe_width=probe_width,
+        obj_height=32,
+        obj_width=32,
+    )
     rng = numpy.random.default_rng(7)
     patterns = rng.integers(0, 500, size=(NUM_POSITIONS, IMG_SIZE, IMG_SIZE)).astype(numpy.uint32)
     return ReconstructInput(

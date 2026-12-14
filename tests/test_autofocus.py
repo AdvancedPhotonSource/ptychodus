@@ -45,17 +45,20 @@ def test_recovers_the_defocus_from_a_wrong_initial_one(
 ) -> None:
     """The residual's minimum, not the start.
 
-    Measured from 1.8 and 4.5 mm: 2.966 and 2.983 mm, and -2.903 mm from either start on
-    the other side of focus, where the weak phase texture images with the opposite
-    contrast and the residual's minimum sits 3 % nearer focus.
+    On the central 13 x 13 block a cap of 200 keeps, which halves the run against the
+    full scan: 2.977 and 2.970 mm from 1.8 and 4.5 mm, and -2.895 and -2.892 mm on the
+    other side of focus, where the weak phase texture images with the opposite contrast
+    and the residual's minimum sits 3.6 % nearer focus.
     """
-    result = _autofocus(true_defocus_m, factor * true_defocus_m, min_defocus_dof=1.0)
+    result = _autofocus(
+        true_defocus_m, factor * true_defocus_m, min_defocus_dof=1.0, max_patterns=200
+    )
 
     assert not result.kept_initial
     assert not result.on_edge
-    # Room for the 3.2 % bias on the far side of focus; a start kept misses by 40 % or more.
+    # Room for the 3.6 % bias on the far side of focus; a start kept misses by 40 % or more.
     assert result.defocus_distance_m == pytest.approx(true_defocus_m, rel=0.05)
-    assert result.num_patterns == len(make_positions())
+    assert result.num_patterns == 13 * 13
     # Seven candidates and the two that refine the best of them.
     assert len(result.candidates_m) == len(result.residuals) == 9
 

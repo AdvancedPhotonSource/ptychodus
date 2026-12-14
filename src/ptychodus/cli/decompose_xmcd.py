@@ -22,14 +22,18 @@ import logging
 import signal
 import sys
 
-import ptychodus
 from ptychodus.api.diffraction import Polarization
 from ptychodus.api.exit_codes import ExitCode
 from ptychodus.api.io import load_product, save_product
 from ptychodus.api.object import RegistrationQuantity
 from ptychodus.api.product import Product
 from ptychodus.api.xmcd import estimate_xmcd
-from ptychodus.cli import add_log_level_argument, configure_logging, positive_int
+from ptychodus.cli import (
+    add_log_level_argument,
+    add_version_argument,
+    configure_logging,
+    positive_int,
+)
 
 logger = logging.getLogger('decompose_xmcd')
 
@@ -135,12 +139,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help='Read and check the inputs, and report them, without decomposing.',
     )
     add_log_level_argument(parser)
-    parser.add_argument(
-        '-v',
-        '--version',
-        action='version',
-        version=ptychodus.VERSION_STRING,
-    )
+    add_version_argument(parser)
     return parser
 
 

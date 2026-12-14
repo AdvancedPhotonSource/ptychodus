@@ -11,7 +11,7 @@ from PyQt5.QtGui import QGuiApplication
 from PyQt5.QtWidgets import QApplication, QHeaderView, QWidget
 
 from ptychodus.api.constants import LengthUnit, format_length
-from ptychodus.api.probe import (
+from ptychodus.api.probe_metrics import (
     FocalPlane,
     ProbeFocusCurves,
     ProbeFocusMetric,

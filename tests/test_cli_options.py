@@ -163,7 +163,8 @@ def test_the_canonical_document_reproduces_the_options_and_their_set_ness() -> N
 
     assert restored == edited
     assert restored.model_fields_set == edited.model_fields_set
-    assert restored.training.model_fields_set == edited.training.model_fields_set  # type: ignore[attr-defined]
+    assert isinstance(restored, _Options) and isinstance(edited, _Options)
+    assert restored.training.model_fields_set == edited.training.model_fields_set
 
 
 def test_a_document_is_parsed_from_text_and_named_in_errors() -> None:

@@ -13,7 +13,7 @@ import h5py
 import numpy
 import numpy.testing
 
-from ptychodus.api.io import load_cxi_product, save_cxi_reconstruct_input
+from ptychodus.api.cxi import load_cxi_product, save_cxi_reconstruct_input
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.preprocess.diffraction import zero_bad_pixels
 from ptychodus.plugins.ptychopinn.training_file import (

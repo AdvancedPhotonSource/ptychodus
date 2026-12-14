@@ -53,7 +53,10 @@ PROFILE = InstrumentProfile(
     diffraction_reader='APS_Polar',
     position_reader='APS_Polar',
     diffraction_file_help='POLAR master HDF5 file (scan_NNNNNN_master.hdf).',
-    position_file_help='POLAR master HDF5 file; normally the same path as --diffraction-file.',
+    position_file_help=(
+        'POLAR master HDF5 file, normally the same path as --diffraction-file, or its '
+        'pos_stream file.'
+    ),
     fzp_preset_help=(
         'Zone-plate preset to generate the initial probe from. None is verified for this '
         'instrument. Empty by default, so the initial probe is generated from the mean pattern. '

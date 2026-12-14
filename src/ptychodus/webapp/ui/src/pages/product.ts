@@ -1,4 +1,4 @@
-import { api, type ProductRead } from '../api.js';
+import { api, type ExitWavePropagation, type ProductRead } from '../api.js';
 import { createDownloadBar } from '../components/download_bar.js';
 import { createTable } from '../components/table.js';
 import { buildPageLayout, infoLabel } from '../layout.js';
@@ -72,7 +72,10 @@ export async function mountProduct(root: HTMLElement, uuid: string | null): Prom
         sortKey: (p) => p.probe_photon_count,
         numeric: true,
       },
-      { header: 'Far Field', render: (p) => farFieldText(p.far_field) },
+      {
+        header: 'Exit Wave\nPropagation',
+        render: (p) => propagationText(p.exit_wave_propagation),
+      },
       {
         header: 'Pixel Width\n[nm]',
         render: (p) => fmt(scale(p.object_pixel_width_m, 1e9)),
@@ -154,7 +157,7 @@ function showDetail(host: HTMLElement, p: ProductRead): void {
     ],
     ['Diffraction Dataset', datasetName(p)],
     ['Focus-Object Distance [mm]', fmt(scale(p.focus_object_distance_m, 1e3))],
-    ['Far Field', farFieldText(p.far_field)],
+    ['Exit Wave Propagation', propagationText(p.exit_wave_propagation)],
     ['Two Theta [deg]', fmt(p.two_theta_deg)],
     ['Detector Gamma [deg]', fmt(p.detector_gamma_deg)],
     ['Incidence Angle [deg]', fmt(p.incidence_angle_deg)],
@@ -207,12 +210,18 @@ function datasetName(p: ProductRead): string {
 function scatteringText(p: ProductRead): string {
   if (p.scattering_regime === null) return MISSING;
   const regime = p.scattering_regime.charAt(0).toUpperCase() + p.scattering_regime.slice(1);
-  return `${regime}, ${farFieldText(p.far_field).toLowerCase()}`;
+  return `${regime}, ${propagationText(p.exit_wave_propagation).toLowerCase()}`;
 }
 
-function farFieldText(farField: boolean | null): string {
-  if (farField === null) return MISSING;
-  return farField ? 'Far Field' : 'Near Field';
+const PROPAGATION_LABELS: Record<ExitWavePropagation, string> = {
+  fraunhofer: 'Fraunhofer (far field)',
+  fresnel_transform: 'Fresnel transform',
+  angular_spectrum: 'Angular spectrum (near field)',
+};
+
+function propagationText(propagation: ExitWavePropagation | null): string {
+  if (propagation === null) return MISSING;
+  return PROPAGATION_LABELS[propagation];
 }
 
 function totalBytes(p: ProductRead): number | null {

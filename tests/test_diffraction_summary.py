@@ -17,6 +17,7 @@ from ptychodus.api.diffraction import (
 from diffraction_dataset_fixtures import (
     BlockingArray,
     FailingArray,
+    event_on_log,
     make_array,
     make_dataset,
 )
@@ -441,28 +442,31 @@ def test_summary_should_stop_returns_a_partial_summary() -> None:
     # then guaranteed to be PENDING when _map_arrays sweeps future.cancel() over
     # them. should_stop has to release the gate as it answers -- the release cannot
     # wait for a later callback, because a cancelled future only wakes as_completed
-    # once a worker dequeues it, and this worker is the only one there is. The
-    # release delay then keeps that worker inside the gated read while the sweep,
-    # microseconds of work on an already-running thread, lands ahead of it.
+    # once a worker dequeues it, and this worker is the only one there is. The worker
+    # then stays inside the gated read until the sweep logs that it has cancelled the
+    # pending arrays, so exactly the first two arrays are read.
     gate = threading.Event()
-    gated = BlockingArray(_array('a1', 10, 2, 2), gate, release_delay_sec=0.05)
-    arrays: list[DiffractionArray] = [_array(f'a{n}', 10 * n, 2, n + 1) for n in range(6)]
-    arrays[1] = gated
 
-    def stop_once_the_worker_is_parked() -> bool:
-        gated.entered.wait(timeout=10.0)
-        gate.set()
-        return True
+    with event_on_log('ptychodus.api.assemble', 'Stop requested') as swept:
+        gated = BlockingArray(_array('a1', 10, 2, 2), gate, release=swept)
+        arrays: list[DiffractionArray] = [_array(f'a{n}', 10 * n, 2, n + 1) for n in range(6)]
+        arrays[1] = gated
 
-    summary = summarize_dataset(
-        make_dataset(arrays, (4, 5)),
-        should_stop=stop_once_the_worker_is_parked,
-        max_workers=1,
-    )
+        def stop_once_the_worker_is_parked() -> bool:
+            gated.entered.wait(timeout=10.0)
+            gate.set()
+            return True
 
+        summary = summarize_dataset(
+            make_dataset(arrays, (4, 5)),
+            should_stop=stop_once_the_worker_is_parked,
+            max_workers=1,
+        )
+
+    assert swept.is_set()
     assert not gated.timed_out
-    # At least the first array landed; the pending ones were cancelled.
-    assert 2 <= summary.indexes.size < 12
+    # The array read before the stop and the one in flight landed; the rest were cancelled.
+    numpy.testing.assert_array_equal(summary.indexes, [0, 1, 10, 11])
     assert summary.indexes.size == summary.detector_sums.size
 
 

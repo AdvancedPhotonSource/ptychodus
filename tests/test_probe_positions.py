@@ -1,8 +1,8 @@
-"""Unit tests for the optional per-position photon-count field on ProbePosition.
+"""Unit tests for the optional per-position I0 field on ProbePosition.
 
-ProbePositionSequence enforces an all-or-nothing invariant: every point supplies a
-i0 or none do. A mix indicates a reader bug and is rejected at
-construction with ValueError.
+ProbePositionSequence enforces an all-or-nothing invariant: every point supplies an
+I0 or none do. A mix indicates a reader bug and is rejected at construction with
+ValueError; an invalid reading discards the I0 of every point with a warning.
 """
 
 from __future__ import annotations
@@ -10,7 +10,11 @@ from __future__ import annotations
 import numpy
 import pytest
 
-from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
+from ptychodus.api.probe_positions import (
+    ProbePosition,
+    ProbePositionSequence,
+    select_central_positions,
+)
 
 
 class TestProbePositionPhotonCount:
@@ -51,25 +55,39 @@ class TestProbePositionSequencePhotonCounts:
                 ]
             )
 
-    def test_negative_probe_photon_count_is_rejected(self) -> None:
-        with pytest.raises(ValueError, match='finite non-negative'):
-            ProbePositionSequence(
+    @pytest.mark.parametrize('invalid', [-1.0, float('nan'), float('inf')])
+    def test_invalid_i0_is_discarded(
+        self, invalid: float, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level('WARNING', logger='ptychodus.api.probe_positions'):
+            seq = ProbePositionSequence(
                 [
                     ProbePosition(0, 0.0, 0.0, i0=10.0),
-                    ProbePosition(1, 1.0, 0.0, i0=-1.0),
+                    ProbePosition(7, 1.0, 0.0, i0=invalid),
                     ProbePosition(2, 2.0, 0.0, i0=30.0),
                 ]
             )
 
-    def test_non_finite_probe_photon_count_is_rejected(self) -> None:
-        with pytest.raises(ValueError, match='finite non-negative'):
-            ProbePositionSequence(
-                [
-                    ProbePosition(0, 0.0, 0.0, i0=10.0),
-                    ProbePosition(1, 1.0, 0.0, i0=float('nan')),
-                    ProbePosition(2, 2.0, 0.0, i0=30.0),
-                ]
-            )
+        assert seq.get_i0() is None
+        assert len(seq) == 3
+        assert '1 of 3 I0 readings' in caplog.text
+        assert 'scan index 7' in caplog.text
+
+    def test_without_i0_keeps_indexes_and_coordinates(self) -> None:
+        seq = ProbePositionSequence(
+            [
+                ProbePosition(4, 0.5, -1.0, i0=10.0),
+                ProbePosition(9, 1.5, 2.0, i0=20.0),
+            ]
+        )
+
+        stripped = seq.without_i0()
+
+        assert stripped.get_i0() is None
+        assert seq.get_i0() is not None
+        numpy.testing.assert_array_equal(stripped.get_indexes(), [4, 9])
+        numpy.testing.assert_array_equal(stripped.get_coordinates_x_m(), [0.5, 1.5])
+        numpy.testing.assert_array_equal(stripped.get_coordinates_y_m(), [-1.0, 2.0])
 
     def test_iteration_yields_populated_counts(self) -> None:
         seq = ProbePositionSequence(
@@ -191,3 +209,30 @@ class TestMatchIndexes:
 
         assert indexes.size == 0
         assert reference_xy_m.shape == test_xy_m.shape == (0, 2)
+
+
+def _square_raster(num_per_side: int) -> ProbePositionSequence:
+    return ProbePositionSequence(
+        [
+            ProbePosition(index=row * num_per_side + col, x_m=col * 1.0e-7, y_m=row * 1.0e-7)
+            for row in range(num_per_side)
+            for col in range(num_per_side)
+        ]
+    )
+
+
+def test_the_central_block_holds_about_the_positions_asked_for_about_the_centre() -> None:
+    positions = _square_raster(40)
+
+    rows = select_central_positions(positions, 400)
+
+    # A box of half the side holds 20 or 21 rows and columns of the raster.
+    assert 400 <= rows.size <= 441
+    x_m = positions.get_coordinates_x_m()[rows]
+    y_m = positions.get_coordinates_y_m()[rows]
+    assert numpy.mean(x_m) == pytest.approx(19.5e-7)
+    assert numpy.mean(y_m) == pytest.approx(19.5e-7)
+
+
+def test_every_position_is_kept_when_no_more_are_asked_for() -> None:
+    numpy.testing.assert_array_equal(select_central_positions(_square_raster(5), 25), range(25))

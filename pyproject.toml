@@ -48,6 +48,7 @@ ptychodus-import = "ptychodus.cli.import_resources:main"
 ptychodus-reconstruct = "ptychodus.cli.reconstruct_prepared:main"
 ptychodus-reconstruct-12ide = "ptychodus.cli.reconstruct_12ide:main"
 ptychodus-reconstruct-26idc = "ptychodus.cli.reconstruct_26idc:main"
+ptychodus-reconstruct-2idd = "ptychodus.cli.reconstruct_2idd:main"
 ptychodus-reconstruct-2ide = "ptychodus.cli.reconstruct_2ide:main"
 ptychodus-reconstruct-34ide = "ptychodus.cli.reconstruct_34ide:main"
 ptychodus-reconstruct-batch-lamni = "ptychodus.cli.reconstruct_batch_lamni:main"
@@ -96,10 +97,10 @@ globus = ["globus-compute-sdk", "globus-sdk>=4.10.0"]
 gui = ["PyQt5"]
 # pty-chi pins torch to a CUDA-matched index in its own pyproject, but uv does not
 # inherit `tool.uv.sources` from a dependency, so ptychodus has to pin it again below.
-ptychi = ["ptychi==2.5.*", "torch>=2.8", "torchvision"]
-ptychi-cuda126 = ["ptychi==2.5.*", "torch>=2.8", "torchvision"]
-ptychi-cuda130 = ["ptychi==2.5.*", "torch>=2.8", "torchvision"]
-ptychi-cuda132 = ["ptychi==2.5.*", "torch>=2.8", "torchvision"]
+ptychi = ["ptychi==2.6.*", "torch>=2.8", "torchvision"]
+ptychi-cuda126 = ["ptychi==2.6.*", "torch>=2.8", "torchvision"]
+ptychi-cuda130 = ["ptychi==2.6.*", "torch>=2.8", "torchvision"]
+ptychi-cuda132 = ["ptychi==2.6.*", "torch>=2.8", "torchvision"]
 ptychozoon = ["ptychozoon"]
 stream = ["pvapy>=5.6"]
 webapp = [

@@ -1,0 +1,29 @@
+{
+  "exact": [
+    {"value": "350", "text": "350"},
+    {"value": "3.5e2", "text": "350"},
+    {"value": "0.00035", "text": "0.00035"},
+    {"value": "0.0001", "text": "0.0001"},
+    {"value": "0.00001", "text": "1e-05"},
+    {"value": "1e-12", "text": "1e-12"},
+    {"value": "2.5e20", "text": "2.5e+20"},
+    {"value": "1e16", "text": "1e+16"},
+    {"value": "9999999999999998", "text": "9999999999999998"},
+    {"value": "123.456", "text": "123.456"},
+    {"value": "-350", "text": "-350"},
+    {"value": "-0.00001", "text": "-1e-05"},
+    {"value": "0", "text": "0"},
+    {"value": "-0.0", "text": "0"},
+    {"value": "2e3", "text": "2000"}
+  ],
+  "length_unit": [
+    {"meters": 0, "label": "m"},
+    {"meters": 5e3, "label": "m"},
+    {"meters": 2e-3, "label": "mm"},
+    {"meters": 1e-3, "label": "mm"},
+    {"meters": -2e-6, "label": "µm"},
+    {"meters": 999e-9, "label": "nm"},
+    {"meters": 5e-10, "label": "pm"},
+    {"meters": 1e-15, "label": "pm"}
+  ]
+}

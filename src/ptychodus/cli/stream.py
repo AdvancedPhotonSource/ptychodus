@@ -35,7 +35,7 @@ from ptychodus.api.exit_codes import ExitCode
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.product import Product
 from ptychodus.api.reconstruct import ReconstructOutput
-from ptychodus.cli import add_log_level_argument, configure_logging
+from ptychodus.cli import add_log_level_argument, add_version_argument, configure_logging
 from ptychodus.cli._stream import (
     PvProtocol,
     ScanPipeline,
@@ -441,6 +441,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help='Seconds between statistics reports in the log; zero reports none.',
     )
     add_log_level_argument(parser)
+    add_version_argument(parser)
     return parser
 
 

@@ -10,7 +10,8 @@ from pydantic import BaseModel
 
 from ptychodus.api.scattering.frame import transform_probe_to_exit_frame
 from ptychodus.api.plugins import Plugin, PluginCatalog
-from ptychodus.api.probe import ProbeEnsemble, ProbeExtent, ProbeGeometryProvider
+from ptychodus.api.probe import ProbeEnsemble, ProbeGeometryProvider
+from ptychodus.api.probe_metrics import ProbeExtent
 from ptychodus.api.simulate.probe import (
     FresnelZonePlate,
     KirkpatrickBaezMirrorPreset,
@@ -227,5 +228,7 @@ class PluginProbeBuilder(ProbeEnsembleBuilder):
 
         # A model probe describes the beam's cross section; carry it into the exit frame.
         return transform_probe_to_exit_frame(
-            probes, geometry_provider.scattering_geometry, far_field=geometry_provider.far_field
+            probes,
+            geometry_provider.scattering_geometry,
+            near_field=geometry_provider.exit_wave_propagation.is_near_field,
         )

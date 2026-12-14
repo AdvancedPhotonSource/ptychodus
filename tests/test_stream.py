@@ -37,6 +37,7 @@ from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.preprocess.diffraction import BinningStep
 from ptychodus.api.probe_positions import ProbePositionSequence
 from ptychodus.api.product import Product
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.reconstruct import (
     ReconstructInput,
     ReconstructOutput,
@@ -469,16 +470,54 @@ def test_i0_is_left_out_when_it_does_not_cover_every_frame(
     stream.append(PositionUpdate(Axis.Y, indexes, numpy.zeros(4)), 0)
     stream.append(PositionUpdate(Axis.I0, indexes[:2], numpy.ones(2)), 0)
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.INFO, logger='ptychodus.cli._stream'):
         _, partial = stream.at(indexes)
-
-    _, covered = stream.at(indexes[:2])
+        _, again = stream.at(indexes)
+        _, covered = stream.at(indexes[:2])
 
     assert partial.get_i0() is None
-    assert any('I0' in record.getMessage() for record in caplog.records)
+    assert again.get_i0() is None
     counts = covered.get_i0()
     assert counts is not None
     numpy.testing.assert_allclose(counts, [1.0, 1.0])
+    # I0 commonly trails x and y, so each change is information, logged once.
+    messages = [record.getMessage() for record in caplog.records]
+    assert all(record.levelno == logging.INFO for record in caplog.records)
+    assert messages == [
+        'I0 does not cover every paired frame; leaving it out.',
+        'I0 covers every paired frame; using it.',
+    ]
+
+
+def test_invalid_samples_are_discarded_and_interpolated_across(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stream = ProbePositionStream([Axis.X, Axis.Y, Axis.I0])
+    indexes = numpy.arange(5)
+
+    with caplog.at_level(logging.WARNING, logger='ptychodus.cli._stream'):
+        stream.append(
+            PositionUpdate(Axis.X, indexes, numpy.array([0.0, 1.0, numpy.nan, 3.0, 4.0])), 0
+        )
+        stream.append(PositionUpdate(Axis.Y, indexes, numpy.zeros(5)), 0)
+        stream.append(
+            PositionUpdate(Axis.I0, indexes, numpy.array([10.0, numpy.inf, 30.0, -1.0, 50.0])), 0
+        )
+        stream.append(PositionUpdate(Axis.I0, numpy.array([5]), numpy.array([numpy.nan])), 0)
+
+    covered, positions = stream.at(indexes)
+
+    assert covered.all()
+    assert stream.num_samples_invalid == 4
+    numpy.testing.assert_allclose(positions.get_coordinates_x_m(), [0.0, 1.0, 2.0, 3.0, 4.0])
+    counts = positions.get_i0()
+    assert counts is not None
+    numpy.testing.assert_allclose(counts, [10.0, 20.0, 30.0, 40.0, 50.0])
+    # The first invalid sample of each axis is logged; later ones are only counted.
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 2
+    assert messages[0].startswith('1 X sample(s) are not finite;')
+    assert messages[1].startswith('2 I0 sample(s) are not finite and non-negative;')
 
 
 def test_pruning_keeps_what_frames_still_need() -> None:
@@ -994,17 +1033,54 @@ def test_positions_before_the_first_frame_are_kept_and_index_anomalies_counted()
     assert counters['num_frames_regressed'] == 1
 
 
+def test_invalid_samples_are_counted_and_a_final_estimate_without_i0_is_warned_about(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    recorder = _Recorder()
+    pipeline, _ = _pipeline(recorder, i0_name='I0')
+    indexes, patterns = _frames()
+    x_update, y_update = _position_updates()
+    x_values = x_update.values.copy()
+    x_values[3] = numpy.nan
+    # Discarded, the leading I0 readings leave the first frames uncovered, as nothing is
+    # extrapolated.
+    i0_values = numpy.full(x_update.indexes.shape, 1e5)
+    i0_values[:2] = numpy.nan
+    pipeline.submit_positions(
+        [
+            PositionUpdate(Axis.X, x_update.indexes, x_values),
+            y_update,
+            PositionUpdate(Axis.I0, x_update.indexes, i0_values),
+        ]
+    )
+    pipeline.start()
+
+    for index, pattern in zip(indexes, patterns, strict=True):
+        pipeline.submit_frame(int(index), pattern)
+
+    with caplog.at_level(logging.WARNING, logger='ptychodus.cli._stream'):
+        pipeline.stop(timeout_s=120.0)
+
+    counters = pipeline.get_counters()
+    assert counters['num_frames_paired'] == len(indexes)
+    assert counters['num_samples_invalid'] == 3
+    without_i0 = [message for message in caplog.messages if 'has no I0' in message]
+    assert len(without_i0) == 1
+
+
 def test_the_parallax_is_not_measured_in_near_field(monkeypatch: pytest.MonkeyPatch) -> None:
     setup = _setup()
     session = _streamed_session(setup)
     metadata = setup.configuration.create_metadata('scan', tomography_angle_deg=0.0)
-    snapshot = session.snapshot(replace(metadata, far_field=False))
+    snapshot = session.snapshot(
+        replace(metadata, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM)
+    )
     assert snapshot is not None
 
-    def fail(*args: object) -> None:
-        raise AssertionError('The parallax answers in far field only.')
+    def fail(*args: object, **kwargs: object) -> None:
+        raise AssertionError('The defocus is estimated in far field only.')
 
-    monkeypatch.setattr('ptychodus.cli._stream._estimate_parallax', fail)
+    monkeypatch.setattr('ptychodus.cli._stream.estimate_defocus', fail)
 
     product = estimate_product(snapshot, setup)
 
@@ -1020,17 +1096,19 @@ def test_an_explicit_zero_focus_skips_the_parallax(monkeypatch: pytest.MonkeyPat
     )
     assert snapshot is not None
 
-    def fail(*args: object) -> None:
-        raise AssertionError('A stated focus is not measured.')
+    def fail(*args: object, **kwargs: object) -> None:
+        raise AssertionError('A stated focus is not estimated.')
 
-    monkeypatch.setattr('ptychodus.cli._stream._estimate_parallax', fail)
+    monkeypatch.setattr('ptychodus.cli._stream.estimate_defocus', fail)
 
     product = estimate_product(snapshot, setup)
 
     assert product.metadata.focus_object_distance_m == 0.0
 
 
-def test_an_unset_focus_is_measured(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_unresolved_focus_takes_the_window_prior(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no parallax estimate the probe fills half its window rather than focusing, and
+    the object starts uniform."""
     setup = _setup()
     assert setup.configuration.focus_object_distance_m is None
     session = _streamed_session(setup)
@@ -1038,16 +1116,16 @@ def test_an_unset_focus_is_measured(monkeypatch: pytest.MonkeyPatch) -> None:
         setup.configuration.create_metadata('scan', tomography_angle_deg=0.0)
     )
     assert snapshot is not None
-    calls: list[object] = []
+    monkeypatch.setattr(
+        'ptychodus.api.defocus.estimate_defocus_from_parallax', lambda *args, **kwargs: None
+    )
 
-    def record(*args: object) -> None:
-        calls.append(args)
+    product = estimate_product(snapshot, setup)
 
-    monkeypatch.setattr('ptychodus.cli._stream._estimate_parallax', record)
-
-    estimate_product(snapshot, setup)
-
-    assert len(calls) == 1
+    assert product.metadata.focus_object_distance_m < 0.0
+    # STXM-DPC would correct for a probe phase the window prior does not know.
+    array = product.object_.get_array()
+    assert numpy.ptp(numpy.abs(array)) == 0.0 and not numpy.any(numpy.angle(array))
 
 
 _RESOLVED_PARALLAX = ParallaxEstimate(
@@ -1074,10 +1152,11 @@ def _estimate_with_autofocus(
         on_edge=False,
     )
     monkeypatch.setattr(
-        'ptychodus.cli._stream._estimate_parallax', lambda *args: _RESOLVED_PARALLAX
+        'ptychodus.api.defocus.estimate_defocus_from_parallax',
+        lambda *args, **kwargs: _RESOLVED_PARALLAX,
     )
     monkeypatch.setattr(
-        'ptychodus.cli._stream.estimate_defocus_by_autofocus', lambda *args, **kwargs: refined
+        'ptychodus.api.defocus.estimate_defocus_by_autofocus', lambda *args, **kwargs: refined
     )
     data = session.assemble() if final else None
     return estimate_product(snapshot, setup, assembled_data=data)
@@ -1086,20 +1165,20 @@ def _estimate_with_autofocus(
 def test_the_final_estimate_refines_the_defocus_by_autofocus(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    product = _estimate_with_autofocus(monkeypatch, final=True)
+    product = _estimate_with_autofocus(monkeypatch, final=True, defocus_estimate='autofocus')
 
     assert product.metadata.focus_object_distance_m == pytest.approx(-2.6e-3)
 
 
 def test_a_periodic_estimate_uses_the_parallax_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     """Periodic estimates see moments only, which autofocus cannot use."""
-    product = _estimate_with_autofocus(monkeypatch, final=False)
+    product = _estimate_with_autofocus(monkeypatch, final=False, defocus_estimate='autofocus')
 
     assert product.metadata.focus_object_distance_m == pytest.approx(-2.0e-3)
 
 
-def test_the_parallax_setting_skips_autofocus(monkeypatch: pytest.MonkeyPatch) -> None:
-    product = _estimate_with_autofocus(monkeypatch, final=True, defocus_estimate='parallax')
+def test_autofocus_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    product = _estimate_with_autofocus(monkeypatch, final=True)
 
     assert product.metadata.focus_object_distance_m == pytest.approx(-2.0e-3)
 

@@ -2,6 +2,7 @@ import logging
 
 from ptychodus.api.diffraction import Polarization
 from ptychodus.api.product import Product, ProductFileReader
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.scattering.geometry import ScatteringGeometry
 
 from ..diffraction import AssembledDiffractionDataset
@@ -82,7 +83,7 @@ class ProductRepositoryItemFactory:
         tomography_angle_deg: float | None = None,
         tilt_angle_deg: float | None = None,
         polarization: Polarization | None = None,
-        far_field: bool | None = None,
+        exit_wave_propagation: ExitWavePropagation | None = None,
         i0_photons_per_count: float | None = None,
         scattering_geometry: ScatteringGeometry | None = None,
         dataset: AssembledDiffractionDataset | None = None,
@@ -101,7 +102,7 @@ class ProductRepositoryItemFactory:
             tomography_angle_deg=tomography_angle_deg,
             tilt_angle_deg=tilt_angle_deg,
             polarization=polarization,
-            far_field=far_field,
+            exit_wave_propagation=exit_wave_propagation,
             i0_photons_per_count=i0_photons_per_count,
             scattering_geometry=scattering_geometry,
         )
@@ -153,7 +154,7 @@ class ProductRepositoryItemFactory:
             tomography_angle_deg=product.metadata.tomography_angle_deg,
             tilt_angle_deg=product.metadata.tilt_angle_deg,
             polarization=product.metadata.polarization,
-            far_field=product.metadata.far_field,
+            exit_wave_propagation=product.metadata.exit_wave_propagation,
             i0_photons_per_count=product.metadata.i0_photons_per_count,
             scattering_geometry=product.metadata.scattering_geometry,
         )

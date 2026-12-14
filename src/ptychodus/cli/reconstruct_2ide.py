@@ -7,9 +7,10 @@ series is identified by the trailing field.
 
 The positioner is driven over more points per line than the detector records, so both readers
 number their output line-major -- `line * stride + column` -- rather than by running count.
-Pairing then falls out of the scan index: the surplus commanded points go unclaimed, a line the
-detector cut short claims fewer, and a detector line past the end of the positioner record has
-no position and is dropped.
+Pairing then falls out of the scan index: the surplus commanded points go unclaimed, and line
+files past the scan's last row and lines shorter than a full line are left out, as the
+beamline's own preprocessing leaves them. The sample faces the beam at 15 degrees, so x is
+foreshortened by its cosine, and I0 is the upstream ion chamber over the elapsed time.
 
 Scope and limitations
 ---------------------
@@ -49,6 +50,7 @@ PROFILE = InstrumentProfile(
         'Ignored with --probe-file.'
     ),
     default_detector_distance_m=2.12,
+    offers_pattern_filters=True,
 )
 
 

@@ -1,4 +1,4 @@
-"""Unit tests for the APS 19-ID-E In-situ Nanoprobe probe-position reader."""
+"""Unit tests for the APS 19-ID-E In-situ Nanoprobe probe-position readers."""
 
 from __future__ import annotations
 
@@ -9,8 +9,14 @@ import numpy
 import pytest
 
 from ptychodus.api.constants import LengthUnit
+from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.probe_positions import ProbePositionParseError
-from ptychodus.plugins.aps19id_isn_position_file import ISNPositionFileReader
+from ptychodus.plugins.aps19id_isn_position_file import (
+    ISNPositionFileReader,
+    ISNScanPositionFileReader,
+)
+
+from mda_file_fixtures import write_channel_mda
 
 
 @pytest.fixture
@@ -70,3 +76,45 @@ def test_missing_dataset_is_rejected(reader: ISNPositionFileReader, tmp_path: Pa
 
     with pytest.raises(ProbePositionParseError, match='Missing position dataset'):
         reader.read(file_path)
+
+
+def test_one_reader_takes_a_socketserver_file(tmp_path: Path) -> None:
+    path = _write_position_file(
+        tmp_path / 'Scan_0001_position.h5', numpy.array([1.0, 2.0]), numpy.array([3.0, 4.0])
+    )
+
+    positions = ISNScanPositionFileReader().read(path)
+
+    assert [point.x_m for point in positions] == pytest.approx(
+        [LengthUnit.MICROMETER.to_meters(value) for value in (1.0, 2.0)]
+    )
+
+
+def test_one_reader_takes_an_older_scans_mda_file(tmp_path: Path) -> None:
+    """The encoders are detector channels, named as real 19idAERO files name them."""
+    path = write_channel_mda(
+        tmp_path / '19ide_0394.mda',
+        positioner=[1.0, 2.0, 3.0],
+        channels=[('Piezo Y (all)', [10.0, 20.0, 30.0]), ('X Axis', [1.0, 2.0, 3.0])],
+    )
+
+    positions = ISNScanPositionFileReader().read(path)
+
+    assert [point.x_m for point in positions] == pytest.approx(
+        [LengthUnit.MILLIMETER.to_meters(value) for value in (1.0, 2.0, 3.0)]
+    )
+    assert [point.y_m for point in positions] == pytest.approx(
+        [LengthUnit.MILLIMETER.to_meters(value) for value in (10.0, 20.0, 30.0)]
+    )
+
+
+def test_an_unknown_suffix_names_both_files(tmp_path: Path) -> None:
+    with pytest.raises(ProbePositionParseError, match='SOCKETSERVER .* EPICS MDA'):
+        ISNScanPositionFileReader().read(tmp_path / 'Scan_0001_position.txt')
+
+
+def test_it_registers_as_aps_isn() -> None:
+    registry = PluginRegistry.load_plugins()
+    reader = registry.probe_position_file_readers.get_strategy_by_name('APS_ISN')
+
+    assert isinstance(reader, ISNScanPositionFileReader)

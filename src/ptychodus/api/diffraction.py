@@ -13,6 +13,7 @@ import numpy
 
 from .files import FileReader, FileWriter
 from .geometry import ImageExtent, PixelGeometry
+from .propagate import ExitWavePropagation
 from .scattering.geometry import ScatteringGeometry
 
 BadPixels: TypeAlias = numpy.ndarray[tuple[int, int], numpy.dtype[numpy.bool]]
@@ -236,7 +237,7 @@ class DiffractionMetadata:
     detector_extent: ImageExtent
     detector_distance_m: float | None = None
     focus_object_distance_m: float | None = None
-    far_field: bool | None = None
+    exit_wave_propagation: ExitWavePropagation | None = None
     detector_pixel_geometry: PixelGeometry | None = None
     beam_center: BeamCenter | None = None
     photon_energy_eV: float | None = None  # noqa: N815
@@ -265,7 +266,7 @@ class DiffractionMetadata:
         sz += getsizeof(self.detector_extent)
         sz += getsizeof(self.detector_distance_m)
         sz += getsizeof(self.focus_object_distance_m)
-        sz += getsizeof(self.far_field)
+        sz += getsizeof(self.exit_wave_propagation)
         sz += getsizeof(self.detector_pixel_geometry)
         sz += getsizeof(self.beam_center)
         sz += getsizeof(self.photon_energy_eV)

@@ -163,3 +163,25 @@ def test_introspect_product_reads_the_legacy_energy_attribute(tmp_path: Path) ->
         f.attrs['probe_energy_eV'] = 6722.0
 
     assert introspect_product(path)['photon_energy_eV'] == pytest.approx(6722.0)
+
+
+@pytest.mark.parametrize(
+    ('attrs', 'expected'),
+    [
+        ({'exit_wave_propagation': 'fresnel_transform'}, 'fresnel_transform'),
+        ({'exit_wave_propagation': 'angular_spectrum', 'far_field': True}, 'angular_spectrum'),
+        ({'far_field': False}, 'angular_spectrum'),
+        ({'far_field': True}, 'fraunhofer'),
+        ({}, None),
+    ],
+)
+def test_introspect_product_reads_the_exit_wave_propagation(
+    tmp_path: Path, attrs: dict[str, object], expected: str | None
+) -> None:
+    """The propagation attribute wins over the far-field flag; a file with neither has none."""
+    path = tmp_path / 'product.h5'
+    with h5py.File(path, 'w') as f:
+        for key, value in attrs.items():
+            f.attrs[key] = value
+
+    assert introspect_product(path)['exit_wave_propagation'] == expected

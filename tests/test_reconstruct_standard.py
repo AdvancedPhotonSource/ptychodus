@@ -19,12 +19,17 @@ import pytest
 pytest.importorskip('ptychi')
 
 from ptychodus.api.assemble import AssembledDiffractionData  # noqa: E402
+from ptychodus.api.defocus import DefocusMethod  # noqa: E402
 from ptychodus.api.diffraction import (  # noqa: E402
     DiffractionIndexes,
     SimpleDiffractionDataset,
 )
 from ptychodus.api.geometry import PixelGeometry  # noqa: E402
-from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence  # noqa: E402
+from ptychodus.api.probe_positions import (  # noqa: E402
+    RASTER_LINE_INDEX_STRIDE,
+    ProbePosition,
+    ProbePositionSequence,
+)
 from ptychodus.cli import _reconstruct_standard as rs  # noqa: E402
 from ptychodus.cli._reconstruct_common import invalid_count_threshold  # noqa: E402
 from ptychodus.cli._reconstruct_standard import InstrumentProfile
@@ -36,7 +41,7 @@ from ptychodus.api.object import Object, ObjectGeometry, compute_object_geometry
 from ptychodus.api.product import Product, ProductMetadata
 from ptychodus.api.scattering.geometry import ScatteringGeometry
 from ptychodus.api.simulate.diffraction import generate_diffraction_data
-from ptychodus.api.propagate import compute_magnification
+from ptychodus.api.propagate import ExitWavePropagation, compute_magnification
 
 DETECTOR_PIXEL_M = 7.5e-5
 # noqa: E402
@@ -52,6 +57,7 @@ def _profiles() -> dict[str, InstrumentProfile]:
     names = (
         '12ide',
         '26idc',
+        '2idd',
         '2ide',
         '34ide',
         'bnp',
@@ -196,32 +202,52 @@ def test_unconditioned_profile_drops_the_conditioning_options() -> None:
     assert args.probe_photon_count is None
 
 
+_PATTERN_FILTERS = (
+    'dp_mad_k',
+    'i0_mad_k',
+    'drop_leading_patterns',
+    'drop_trailing_patterns',
+    'drop_line_leading_patterns',
+    'drop_line_trailing_patterns',
+)
+
+
 def test_pattern_filters_are_offered_only_where_the_profile_asks() -> None:
     profiles = _profiles()
-    polar = _defaults(profiles['polar'])
 
-    assert polar.dp_mad_k is None
-    assert polar.i0_mad_k is None
-    assert polar.drop_leading_patterns == 0
-    assert polar.drop_trailing_patterns == 0
-
-    for name in ('12ide', '26idc', '2ide', '34ide', 'bnp', 'isn', 'lamni', 'velociprobe'):
+    for name in ('2idd', '2ide', 'bnp', 'polar'):
         args = _defaults(profiles[name])
-        for absent in ('dp_mad_k', 'i0_mad_k', 'drop_leading_patterns', 'drop_trailing_patterns'):
+        assert args.dp_mad_k == (7.4 if name == 'bnp' else None), name
+        assert args.i0_mad_k is None
+        assert args.drop_leading_patterns == 0
+        assert args.drop_trailing_patterns == 0
+        assert args.drop_line_leading_patterns == 0
+        assert args.drop_line_trailing_patterns == 0
+
+    for name in ('12ide', '26idc', '34ide', 'isn', 'lamni', 'velociprobe'):
+        args = _defaults(profiles[name])
+        for absent in _PATTERN_FILTERS:
             assert not hasattr(args, absent), f'{name}.{absent}'
 
 
-def test_diffraction_reader_follows_the_file_suffix() -> None:
-    from pathlib import Path
+def test_a_default_detector_sum_filter_can_be_turned_off() -> None:
+    parser = rs.build_standard_parser(_profiles()['bnp'])
+    required = ['--diffraction-file', 'd', '--position-file', 'p', '--output-directory', 'o']
 
-    profile = _profiles()['26idc']
+    assert parser.parse_args([*required, '--dp-mad-k', 'none']).dp_mad_k is None
+    assert parser.parse_args([*required, '--dp-mad-k', '3']).dp_mad_k == 3.0
 
-    assert profile.get_diffraction_reader(Path('scan_29_img_005604.tif')) == 'CNM_APS_HXN_TIFF'
-    assert profile.get_diffraction_reader(Path('scan_126_img_075988.tif.gz')) == 'CNM_APS_HXN_TIFF'
-    assert profile.get_diffraction_reader(Path('scan_43_000099.h5')) == 'CNM_APS_HXN'
-    # A profile without a suffix table always uses its one reader.
-    isn = _profiles()['isn']
-    assert isn.get_diffraction_reader(Path('anything.tif')) == isn.diffraction_reader
+    with pytest.raises(SystemExit):
+        parser.parse_args([*required, '--dp-mad-k', '0'])
+
+
+def test_every_profile_offers_to_discard_i0() -> None:
+    required = ['--diffraction-file', 'd', '--position-file', 'p', '--output-directory', 'o']
+
+    for name, profile in _profiles().items():
+        assert _defaults(profile).discard_i0 is False, name
+        parser = rs.build_standard_parser(profile)
+        assert parser.parse_args([*required, '--discard-i0']).discard_i0 is True, name
 
 
 def test_no_profile_presets_a_zone_plate() -> None:
@@ -232,8 +258,14 @@ def test_no_profile_presets_a_zone_plate() -> None:
 
 
 def test_every_profile_generates_the_initial_object_by_stxm_dpc() -> None:
+    logger = logging.getLogger(__name__)
+
     for name, profile in _profiles().items():
-        assert _defaults(profile).initial_object is rs.InitialObject.STXM_DPC, name
+        assert _defaults(profile).initial_object is None, name
+        assert (
+            rs._resolve_initial_object(logger, None, profile, DefocusMethod.PARALLAX)
+            is rs.InitialObject.STXM_DPC
+        ), name
 
     parser = rs.build_standard_parser(_profiles()['bnp'])
     base = ['--diffraction-file', 'd', '--position-file', 'p', '--output-directory', 'o']
@@ -244,6 +276,27 @@ def test_every_profile_generates_the_initial_object_by_stxm_dpc() -> None:
 
     with pytest.raises(SystemExit):
         parser.parse_args([*base, '--initial-object', 'random'])
+
+
+@pytest.mark.parametrize(
+    ('requested', 'method', 'expected'),
+    [
+        (None, DefocusMethod.WINDOW, rs.InitialObject.UNIFORM),
+        (None, None, rs.InitialObject.STXM_DPC),
+        (None, DefocusMethod.AUTOFOCUS, rs.InitialObject.STXM_DPC),
+        (rs.InitialObject.STXM_DPC, DefocusMethod.WINDOW, rs.InitialObject.STXM_DPC),
+    ],
+    ids=['window-prior', 'stated-focus', 'measured', 'asked-for'],
+)
+def test_a_window_prior_defocus_starts_from_a_uniform_object_unless_told_otherwise(
+    requested: rs.InitialObject | None,
+    method: DefocusMethod | None,
+    expected: rs.InitialObject,
+) -> None:
+    """STXM-DPC corrects for the probe's phase, which a window prior does not know."""
+    profile = _profiles()['bnp']
+
+    assert rs._resolve_initial_object(logging.getLogger(), requested, profile, method) is expected
 
 
 # --- the initial object ----------------------------------------------------------------
@@ -325,7 +378,7 @@ def _phase_scan() -> tuple[
 def _generate(
     initial_object: rs.InitialObject,
     *,
-    far_field: bool = True,
+    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
     scattering_geometry: ScatteringGeometry | None = None,
     incident_beam: IncidentBeamEstimate | None = None,
 ) -> numpy.ndarray:
@@ -338,7 +391,7 @@ def _generate(
         positions,
         probe,
         detector_extent=extent,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         scattering_geometry=(
             ScatteringGeometry() if scattering_geometry is None else scattering_geometry
         ),
@@ -358,7 +411,10 @@ def test_stxm_dpc_generates_a_structured_object_at_the_measured_transmission() -
     'kwargs',
     [
         dict(initial_object=rs.InitialObject.UNIFORM),
-        dict(initial_object=rs.InitialObject.STXM_DPC, far_field=False),
+        dict(
+            initial_object=rs.InitialObject.STXM_DPC,
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+        ),
         dict(
             initial_object=rs.InitialObject.STXM_DPC,
             scattering_geometry=ScatteringGeometry(two_theta_deg=30.0),
@@ -439,6 +495,29 @@ def test_prepare_only_refuses_to_skip_the_patterns(monkeypatch: pytest.MonkeyPat
     assert caught.value.code == 2
 
 
+def test_prepare_only_refuses_to_save_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A prepared directory has no reconstruction to image.
+    monkeypatch.setattr(
+        'sys.argv',
+        [
+            'ptychodus-reconstruct-2ide',
+            '--diffraction-file',
+            'd',
+            '--position-file',
+            'p',
+            '--output-directory',
+            'o',
+            '--prepare-only',
+            '--save-images',
+        ],
+    )
+
+    with pytest.raises(SystemExit) as caught:
+        rs.run_standard_reconstruction(_profiles()['2ide'])
+
+    assert caught.value.code == 2
+
+
 # --- pattern filters ------------------------------------------------------------------
 
 
@@ -505,6 +584,35 @@ def test_trim_ends_refuses_to_consume_every_pattern() -> None:
         rs._trim_ends(logger, data, 2, 2)
 
 
+def _line_major(line: int, column: int) -> int:
+    return line * RASTER_LINE_INDEX_STRIDE + column
+
+
+def test_trim_line_ends_drops_leading_and_trailing_columns_of_every_line() -> None:
+    # Two lines of five columns; the positions record both lines whole.
+    indexes = numpy.array([_line_major(line, column) for line in (0, 1) for column in range(5)])
+    positions = ProbePositionSequence([ProbePosition(int(i), 0.0, 0.0) for i in indexes])
+    # Line 1 has lost its last pattern to another filter; its last column is still 4.
+    data = _assembled(indexes[:-1])
+
+    trimmed = rs._trim_line_ends(logger, data, positions, 2, 1)
+
+    assert trimmed.get_indexes().tolist() == [
+        _line_major(0, 2),
+        _line_major(0, 3),
+        _line_major(1, 2),
+        _line_major(1, 3),
+    ]
+
+
+def test_trim_line_ends_refuses_running_count_indexes() -> None:
+    data = _assembled(numpy.arange(4))
+    positions = ProbePositionSequence([ProbePosition(i, 0.0, 0.0) for i in range(4)])
+
+    with pytest.raises(ValueError, match='line-by-line raster'):
+        rs._trim_line_ends(logger, data, positions, 1, 0)
+
+
 def test_reject_i0_outliers_is_a_no_op_without_i0() -> None:
     data = _assembled(numpy.arange(4))
     positions = ProbePositionSequence([ProbePosition(i, float(i), 0.0) for i in range(4)])
@@ -556,37 +664,64 @@ def test_conditioning_profiles_offer_the_detector_map_options() -> None:
     assert not args.divide_flat_field
 
 
-class TestNearFieldOptIn:
-    """Near field is declared, never inferred, and no existing run changes."""
+class TestExitWavePropagationOption:
+    """The exit-wave propagation is declared, never inferred."""
 
-    def test_every_profile_defaults_to_far_field(self) -> None:
+    _REQUIRED_ARGUMENTS = (
+        '--diffraction-file',
+        'd',
+        '--position-file',
+        'p',
+        '--output-directory',
+        'o',
+    )
+
+    def test_every_profile_defaults_to_fraunhofer(self) -> None:
         for name, profile in _profiles().items():
-            assert profile.default_far_field is True, name
+            assert profile.default_exit_wave_propagation is ExitWavePropagation.FRAUNHOFER, name
 
-    def test_the_flag_is_unset_rather_than_false_by_default(self) -> None:
-        # The file may declare the regime, so "the user said nothing" has to stay
-        # distinguishable from "the user asked for far field".
+    def test_the_option_is_unset_by_default(self) -> None:
+        # The file may declare the propagation, so "the user said nothing" has to stay
+        # distinguishable from an explicit choice.
         for name, profile in _profiles().items():
-            assert _defaults(profile).near_field is None, name
+            assert _defaults(profile).exit_wave_propagation is None, name
 
-    def test_the_flag_is_accepted_with_a_focus_distance(self) -> None:
+    def test_the_angular_spectrum_is_accepted_with_a_focus_distance(self) -> None:
         parser = rs.build_standard_parser(_profiles()['lamni'])
 
         args = parser.parse_args(
             [
-                '--diffraction-file',
-                'd',
-                '--position-file',
-                'p',
-                '--output-directory',
-                'o',
-                '--near-field',
+                *self._REQUIRED_ARGUMENTS,
+                '--exit-wave-propagation',
+                'angular_spectrum',
                 '--focus-object-distance-m=-9e-4',
             ]
         )
 
-        assert args.near_field is True
+        assert args.exit_wave_propagation is ExitWavePropagation.ANGULAR_SPECTRUM
         assert args.focus_object_distance_m == pytest.approx(-9e-4)
+
+    def test_the_fresnel_transform_parses_to_the_enum(self) -> None:
+        parser = rs.build_standard_parser(_profiles()['lamni'])
+
+        args = parser.parse_args(
+            [*self._REQUIRED_ARGUMENTS, '--exit-wave-propagation', 'fresnel_transform']
+        )
+
+        assert args.exit_wave_propagation is ExitWavePropagation.FRESNEL_TRANSFORM
+
+    @pytest.mark.parametrize(
+        'arguments',
+        [
+            ['--exit-wave-propagation', 'near_field'],
+            ['--near-field'],
+        ],
+    )
+    def test_anything_else_is_rejected(self, arguments: list[str]) -> None:
+        parser = rs.build_standard_parser(_profiles()['lamni'])
+
+        with pytest.raises(SystemExit):
+            parser.parse_args([*self._REQUIRED_ARGUMENTS, *arguments])
 
     def test_a_negative_focus_distance_needs_the_equals_form(self) -> None:
         """The common case is negative, and argparse reads a bare -9e-4 as an option.
@@ -617,12 +752,16 @@ class TestNearFieldOptIn:
 
 
 class TestNearFieldProbeGeometry:
-    """The regime decides how the detector grid maps onto the object."""
+    """The declared propagation decides how the detector grid maps onto the object."""
 
     def _geometry(self, *, magnification: float) -> ProbeGeometry:
-        return ProbeGeometry.from_near_field(
+        # The angular spectrum's pitch involves neither wavelength nor distance.
+        return ProbeGeometry.from_detector(
             PixelGeometry(width_m=DETECTOR_PIXEL_M, height_m=DETECTOR_PIXEL_M),
             ImageExtent(width_px=64, height_px=64),
+            exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+            wavelength_m=1.0e-10,
+            detector_distance_m=1.0,
             magnification=magnification,
         )
 

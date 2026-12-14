@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ptychodus.webapp.db import repositories as repo
 from ptychodus.api.constants import energy_eV_to_wavelength_m
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
-from ptychodus.api.propagate import compute_product_geometry
+from ptychodus.api.propagate import ExitWavePropagation, compute_product_geometry
 
 from ptychodus.webapp.db.models import Diffraction, Fluorescence, Product, RunColumns
 from ptychodus.webapp.service.schemas import (
@@ -134,7 +134,11 @@ async def product_to_read(session: AsyncSession, row: Product) -> ProductRead:
         exposure_time_s=row.exposure_time_s or 0.0,
         detector_distance_m=row.detector_distance_m,
         focus_object_distance_m=row.focus_object_distance_m or 0.0,
-        far_field=True if row.far_field is None else row.far_field,
+        exit_wave_propagation=(
+            ExitWavePropagation.FRAUNHOFER
+            if row.exit_wave_propagation is None
+            else ExitWavePropagation(row.exit_wave_propagation)
+        ),
         detector_extent=extent,
         detector_pixel_geometry=pixel_geometry,
     )

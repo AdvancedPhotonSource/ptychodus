@@ -28,7 +28,11 @@ from ptychodus.api.patch import (
 from ptychodus.api.probe import Probe, ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
-from ptychodus.api.propagate import FresnelTransformPropagator, PropagatorParameters
+from ptychodus.api.propagate import (
+    ExitWavePropagation,
+    FresnelTransformPropagator,
+    PropagatorParameters,
+)
 from ptychodus.api.simulate.diffraction import generate_diffraction_data
 from ptychodus.api.spectral import (
     FourierSandwich,
@@ -126,20 +130,22 @@ def _simulate(
     probe: Probe,
     positions: Sequence[ProbePosition],
     *,
-    far_field: bool = True,
+    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
     with_noise: bool = True,
     truth: numpy.ndarray | None = None,
 ) -> AssembledDiffractionData:
     metadata = ProductMetadata(
         name='spectral',
         comments='',
-        detector_distance_m=_FAR_FIELD_DISTANCE_M if far_field else _NEAR_FIELD_DISTANCE_M,
+        detector_distance_m=_NEAR_FIELD_DISTANCE_M
+        if exit_wave_propagation.is_near_field
+        else _FAR_FIELD_DISTANCE_M,
         photon_energy_eV=_PHOTON_ENERGY_EV,
         probe_photon_count=1.0,
         exposure_time_s=1.0,
         mass_attenuation_m2_per_kg=0.0,
         tomography_angle_deg=0.0,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
     )
     product = Product(
         metadata=metadata,
@@ -189,7 +195,7 @@ def _estimate(
     positions: Sequence[ProbePosition],
     probe: Probe,
     *,
-    far_field: bool = True,
+    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
     geometry: ObjectGeometry | None = None,
     **kwargs: Any,
 ) -> numpy.ndarray:
@@ -199,8 +205,10 @@ def _estimate(
         positions,
         probe=probe,
         photon_wavelength_m=_WAVELENGTH_M,
-        propagation_distance_m=_FAR_FIELD_DISTANCE_M if far_field else _NEAR_FIELD_DISTANCE_M,
-        far_field=far_field,
+        propagation_distance_m=_NEAR_FIELD_DISTANCE_M
+        if exit_wave_propagation.is_near_field
+        else _FAR_FIELD_DISTANCE_M,
+        exit_wave_propagation=exit_wave_propagation,
         **kwargs,
     )
     assert object_.num_layers == 1
@@ -261,15 +269,19 @@ def test_the_identity_preprocessing_returns_a_copy() -> None:
 
 
 @pytest.mark.parametrize(
-    'far_field, distance_m, pixel_size_m',
+    'exit_wave_propagation, distance_m, pixel_size_m',
     [
-        (True, 2.0, 50e-9),  # Fresnel transform onto the reciprocal grid
-        (False, 1.0e-3, 1.0e-6),  # angular spectrum
-        (False, 0.5, 1.0e-7),  # near field past the crossover: Fresnel transform
+        (ExitWavePropagation.FRAUNHOFER, 2.0, 50e-9),  # Fresnel transform onto the reciprocal grid
+        (ExitWavePropagation.ANGULAR_SPECTRUM, 1.0e-3, 1.0e-6),  # angular spectrum
+        (
+            ExitWavePropagation.FRESNEL_TRANSFORM,
+            0.5,
+            1.0e-7,
+        ),  # Fresnel transform past the crossover
     ],
 )
 def test_the_adjoint_is_the_adjoint(
-    far_field: bool, distance_m: float, pixel_size_m: float
+    exit_wave_propagation: ExitWavePropagation, distance_m: float, pixel_size_m: float
 ) -> None:
     parameters = PropagatorParameters(
         wavelength_m=_WAVELENGTH_M,
@@ -279,7 +291,9 @@ def test_the_adjoint_is_the_adjoint(
         pixel_height_m=1.1 * pixel_size_m,
         propagation_distance_m=distance_m,
     )
-    forward, backward = _build_propagator_pair(parameters, far_field=far_field)
+    forward, backward = _build_propagator_pair(
+        parameters, exit_wave_propagation=exit_wave_propagation
+    )
     rng = numpy.random.default_rng(2)
     x = rng.standard_normal((3, 24, 32)) + 1j * rng.standard_normal((3, 24, 32))
     y = rng.standard_normal((3, 24, 32)) + 1j * rng.standard_normal((3, 24, 32))
@@ -291,14 +305,20 @@ def test_the_adjoint_is_the_adjoint(
 
 
 @pytest.mark.parametrize(
-    'far_field, distance_m',
+    'exit_wave_propagation, distance_m',
     [
-        (True, _FAR_FIELD_DISTANCE_M),  # Fresnel transform, as one FFT pair
-        (False, _NEAR_FIELD_DISTANCE_M),  # angular spectrum, through the propagators
+        (
+            ExitWavePropagation.FRAUNHOFER,
+            _FAR_FIELD_DISTANCE_M,
+        ),  # Fresnel transform, as one FFT pair
+        (
+            ExitWavePropagation.ANGULAR_SPECTRUM,
+            _NEAR_FIELD_DISTANCE_M,
+        ),  # angular spectrum, through the propagators
     ],
 )
 def test_the_refinement_is_repeated_products_of_the_dense_covariance(
-    far_field: bool, distance_m: float
+    exit_wave_propagation: ExitWavePropagation, distance_m: float
 ) -> None:
     """On a canvas small enough to write ``Z`` down, the estimate is ``(Z + sigma I)^n`` of
     the start, ``sigma`` the floor of the optimal weights times the peak illumination."""
@@ -333,7 +353,7 @@ def test_the_refinement_is_repeated_products_of_the_dense_covariance(
             pixel_height_m=_PIXEL_SIZE_M,
             propagation_distance_m=distance_m,
         ),
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
     )
     covariance = numpy.zeros((extent_px**2, extent_px**2), dtype=complex)
     patches = iter_probe_patches_on(ProbeEnsemble.from_probe(probe), positions, geometry)
@@ -365,7 +385,7 @@ def test_the_refinement_is_repeated_products_of_the_dense_covariance(
         data,
         positions,
         probe,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         geometry=geometry,
         num_iterations=num_iterations,
         stop_when_residual_rises=False,
@@ -390,14 +410,20 @@ def test_chunking_and_the_probe_cache_change_nothing() -> None:
 
 
 @pytest.mark.parametrize(
-    'far_field, distance_m',
+    'exit_wave_propagation, distance_m',
     [
-        (True, _FAR_FIELD_DISTANCE_M),  # Fresnel transform, as one FFT pair
-        (False, _NEAR_FIELD_DISTANCE_M),  # angular spectrum, through the propagators
+        (
+            ExitWavePropagation.FRAUNHOFER,
+            _FAR_FIELD_DISTANCE_M,
+        ),  # Fresnel transform, as one FFT pair
+        (
+            ExitWavePropagation.ANGULAR_SPECTRUM,
+            _NEAR_FIELD_DISTANCE_M,
+        ),  # angular spectrum, through the propagators
     ],
 )
 def test_the_amplitude_residual_is_the_scaled_misfit_of_the_predicted_amplitudes(
-    far_field: bool, distance_m: float
+    exit_wave_propagation: ExitWavePropagation, distance_m: float
 ) -> None:
     extent_px, probe_px = 16, 8
     geometry = _geometry(extent_px)
@@ -426,7 +452,7 @@ def test_the_amplitude_residual_is_the_scaled_misfit_of_the_predicted_amplitudes
             pixel_height_m=_PIXEL_SIZE_M,
             propagation_distance_m=distance_m,
         ),
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
     )
     ensemble = ProbeEnsemble.from_probe(probe)
     bounds = resolve_probe_patch_bounds_on(ensemble.get_geometry(), positions, geometry)
@@ -537,10 +563,15 @@ def test_the_refinements_own_modulus_concentrates_as_it_nears_the_eigenvector() 
 def test_near_field_recovery_with_structured_illumination() -> None:
     probe = _diffuser_probe()
     positions = _grid_positions(14, 4)
-    data = _simulate(probe, positions, far_field=False)
+    data = _simulate(probe, positions, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM)
     flat = numpy.ones_like(_truth())
 
-    spectral = _correlation(_estimate(data, positions, probe, far_field=False), _truth())
+    spectral = _correlation(
+        _estimate(
+            data, positions, probe, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM
+        ),
+        _truth(),
+    )
 
     # Measured 0.907 from the uniform start near field takes, 0.97 after ten products,
     # and 0.662 flat.
@@ -548,24 +579,29 @@ def test_near_field_recovery_with_structured_illumination() -> None:
 
 
 @pytest.mark.parametrize(
-    'far_field, probe_factory',
-    [(True, _defocused_disk_probe), (False, _diffuser_probe)],
+    'exit_wave_propagation, probe_factory',
+    [
+        (ExitWavePropagation.FRAUNHOFER, _defocused_disk_probe),
+        (ExitWavePropagation.ANGULAR_SPECTRUM, _diffuser_probe),
+    ],
 )
 def test_the_reference_modulus_of_an_empty_object_is_one(
-    far_field: bool, probe_factory: Callable[[], Probe]
+    exit_wave_propagation: ExitWavePropagation, probe_factory: Callable[[], Probe]
 ) -> None:
     """The refinement of an empty object is its own reference, at subpixel positions."""
     probe = probe_factory()
     positions = _grid_positions(14, 4)
     empty = numpy.ones((_OBJECT_PX, _OBJECT_PX), dtype=complex)
-    data = _simulate(probe, positions, far_field=far_field, with_noise=False, truth=empty)
+    data = _simulate(
+        probe, positions, exit_wave_propagation=exit_wave_propagation, with_noise=False, truth=empty
+    )
     support = _support(probe, positions)
 
     estimate = _estimate(
         data,
         positions,
         probe,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         num_iterations=5,
         stop_when_residual_rises=False,
         modulus=SpectralModulus.REFERENCE,
@@ -603,9 +639,15 @@ def test_every_preprocessing_improves_on_a_flat_object(
 ) -> None:
     probe = _diffuser_probe()
     positions = _grid_positions(14, 4)
-    data = _simulate(probe, positions, far_field=False)
+    data = _simulate(probe, positions, exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM)
 
-    estimate = _estimate(data, positions, probe, far_field=False, preprocessing=preprocessing)
+    estimate = _estimate(
+        data,
+        positions,
+        probe,
+        exit_wave_propagation=ExitWavePropagation.ANGULAR_SPECTRUM,
+        preprocessing=preprocessing,
+    )
 
     assert _correlation(estimate, _truth()) > _correlation(numpy.ones_like(_truth()), _truth())
 
@@ -865,7 +907,7 @@ def test_far_field_needs_a_distance() -> None:
             probe=probe,
             photon_wavelength_m=_WAVELENGTH_M,
             propagation_distance_m=0.0,
-            far_field=True,
+            exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
         )
 
 
@@ -903,8 +945,8 @@ class _Provider(ObjectGeometryProvider):
         return _FAR_FIELD_DISTANCE_M
 
     @property
-    def far_field(self) -> bool:
-        return True
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        return ExitWavePropagation.FRAUNHOFER
 
     def get_probe_positions(self) -> Sequence[ProbePosition]:
         return self._positions

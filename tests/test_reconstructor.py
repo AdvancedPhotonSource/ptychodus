@@ -19,6 +19,7 @@ from ptychodus.api.object import Object, ObjectCenter
 from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.assemble import AssembledDiffractionData
 from ptychodus.api.metrics import estimate_reconstruction_ambiguities
 from ptychodus.api.reconstruct import (
@@ -39,6 +40,9 @@ OBJ_HEIGHT_PX = 32
 OBJ_WIDTH_PX = 40
 PROBE_HEIGHT_PX = 8
 PROBE_WIDTH_PX = 8
+# The ramp fit is linear least squares on noise-free phases, so it is exact to roundoff:
+# 1e-3 rad/m is 2e-10 of the smallest ramp applied here, 5e6 rad/m.
+RAMP_ATOL_RAD_PER_M = 1.0e-3
 
 
 def _metadata() -> ProductMetadata:
@@ -450,10 +454,14 @@ class TestEstimateSingleProduct:
             estimate.phase_offset_rad, applied.phase_offset_rad, atol=1.0e-12
         )
         numpy.testing.assert_allclose(
-            estimate.phase_ramp_x_rad_per_m, applied.phase_ramp_x_rad_per_m, atol=1.0e-3
+            estimate.phase_ramp_x_rad_per_m,
+            applied.phase_ramp_x_rad_per_m,
+            atol=RAMP_ATOL_RAD_PER_M,
         )
         numpy.testing.assert_allclose(
-            estimate.phase_ramp_y_rad_per_m, applied.phase_ramp_y_rad_per_m, atol=1.0e-3
+            estimate.phase_ramp_y_rad_per_m,
+            applied.phase_ramp_y_rad_per_m,
+            atol=RAMP_ATOL_RAD_PER_M,
         )
 
     def test_estimate_then_standardize_is_idempotent(self) -> None:
@@ -543,10 +551,14 @@ class TestEstimateSingleProduct:
             estimate.phase_offset_rad, applied.phase_offset_rad, atol=1.0e-10
         )
         numpy.testing.assert_allclose(
-            estimate.phase_ramp_x_rad_per_m, applied.phase_ramp_x_rad_per_m, atol=1.0e-3
+            estimate.phase_ramp_x_rad_per_m,
+            applied.phase_ramp_x_rad_per_m,
+            atol=RAMP_ATOL_RAD_PER_M,
         )
         numpy.testing.assert_allclose(
-            estimate.phase_ramp_y_rad_per_m, applied.phase_ramp_y_rad_per_m, atol=1.0e-3
+            estimate.phase_ramp_y_rad_per_m,
+            applied.phase_ramp_y_rad_per_m,
+            atol=RAMP_ATOL_RAD_PER_M,
         )
 
     def test_complex64_input_is_handled(self) -> None:
@@ -609,10 +621,14 @@ class TestEstimateRelative:
             estimate.phase_offset_rad, applied.phase_offset_rad, atol=1.0e-10
         )
         numpy.testing.assert_allclose(
-            estimate.phase_ramp_x_rad_per_m, applied.phase_ramp_x_rad_per_m, atol=1.0e-3
+            estimate.phase_ramp_x_rad_per_m,
+            applied.phase_ramp_x_rad_per_m,
+            atol=RAMP_ATOL_RAD_PER_M,
         )
         numpy.testing.assert_allclose(
-            estimate.phase_ramp_y_rad_per_m, applied.phase_ramp_y_rad_per_m, atol=1.0e-3
+            estimate.phase_ramp_y_rad_per_m,
+            applied.phase_ramp_y_rad_per_m,
+            atol=RAMP_ATOL_RAD_PER_M,
         )
 
     def test_standardize_target_with_estimate_recovers_reference(self) -> None:
@@ -720,7 +736,7 @@ class TestEstimateRelative:
         )
 
         estimate = estimate_reconstruction_ambiguities(target, reference=clean)
-        _assert_ambiguities_close(estimate, applied, ramp_atol=1.0e-3)
+        _assert_ambiguities_close(estimate, applied, ramp_atol=RAMP_ATOL_RAD_PER_M)
 
     def test_shape_mismatch_raises(self) -> None:
         product_a = _make_product()
@@ -896,6 +912,14 @@ class TestPrepareReconstructInputGuards:
         numpy.testing.assert_allclose(out[0][1], 2.0e-9)
         numpy.testing.assert_allclose(out[0][2], 3.0e-9)
         assert result.diffraction_patterns.shape[0] == 1
+
+    def test_carries_the_detector_pitch_of_the_patterns(self) -> None:
+        data = _make_assembled_data([3, 4, 5])
+        product = _product_with_position_specs([(i, 1.0e-9 * i, 0.0) for i in (3, 4, 5)])
+
+        result = prepare_reconstruct_input(data, product)
+
+        assert result.detector_pixel_geometry == data.get_pixel_geometry()
 
     def test_filter_eliminates_all_pattern_indexes_raises(self) -> None:
         # Patterns only at odd indexes; EVEN filter leaves nothing on the pattern axis.
@@ -1269,12 +1293,15 @@ _WARN_LOGGER = 'ptychodus.api.reconstruct'
 
 
 def _product_with_regime(
-    *, far_field: bool, pixel_m: float = PIXEL_M, focus_object_distance_m: float = 0.0
+    *,
+    exit_wave_propagation: ExitWavePropagation,
+    pixel_m: float = PIXEL_M,
+    focus_object_distance_m: float = 0.0,
 ) -> Product:
-    """A product whose probe pitch sets the object-plane Fresnel number.
+    """A product whose probe pitch sets the Fresnel number of its object window.
 
-    At the shared 1 nm pitch an 8 px probe at 1 m reads Fr ~ 5e-7, deeply far field;
-    at 10 um it reads Fr ~ 52, deeply near field.
+    At the shared 1 nm pitch an 8 px probe at 1 m reads Fr ~ 5e-7, where Fraunhofer
+    holds; at 10 um it reads Fr ~ 52, where it does not.
     """
     product = _make_product()
     probes = ProbeEnsemble(
@@ -1287,94 +1314,78 @@ def _product_with_regime(
         probes=probes,
         metadata=dataclasses.replace(
             product.metadata,
-            far_field=far_field,
+            exit_wave_propagation=exit_wave_propagation,
             focus_object_distance_m=focus_object_distance_m,
         ),
     )
 
 
-_NEAR_FIELD_PIXEL_M = 1.0e-5
+_TRANSITIONAL_PIXEL_M = 1.0e-5
 
 
 class TestWarnIfPropagationRegimeDisagrees:
-    """The regime is a declaration, so it can contradict the geometry it describes.
-    The consequence is a reconstruction on the wrong sample-plane sampling, which
-    shows up as a bad image rather than an error -- hence the warning.
+    """Fraunhofer drops the quadratic phase the Fresnel transform keeps, at the same
+    object pitch, so a Fraunhofer product whose window has a large Fresnel number is
+    reconstructed on a model missing that phase -- a bad image rather than an error.
     """
 
-    def test_far_field_declaration_on_a_near_field_geometry_warns(self, caplog) -> None:
-        product = _product_with_regime(far_field=True, pixel_m=_NEAR_FIELD_PIXEL_M)
+    def test_fraunhofer_on_a_transitional_geometry_warns_and_names_the_remedy(self, caplog) -> None:
+        product = _product_with_regime(
+            exit_wave_propagation=ExitWavePropagation.FRAUNHOFER, pixel_m=_TRANSITIONAL_PIXEL_M
+        )
 
         with caplog.at_level(logging.WARNING, logger=_WARN_LOGGER):
             warn_if_propagation_regime_disagrees(product)
 
         assert len(caplog.records) == 1
-        assert 'far-field' in caplog.records[0].getMessage()
+        assert 'Fresnel-transform' in caplog.records[0].getMessage()
 
-    def test_near_field_declaration_on_a_far_field_geometry_warns(self, caplog) -> None:
-        product = _product_with_regime(far_field=False)
+    @pytest.mark.parametrize(
+        'exit_wave_propagation',
+        [ExitWavePropagation.FRESNEL_TRANSFORM, ExitWavePropagation.ANGULAR_SPECTRUM],
+    )
+    @pytest.mark.parametrize('pixel_m', [PIXEL_M, _TRANSITIONAL_PIXEL_M])
+    def test_only_fraunhofer_is_judged(
+        self, exit_wave_propagation: ExitWavePropagation, pixel_m: float, caplog
+    ) -> None:
+        """The Fresnel transform holds at any Fresnel number, and the angular spectrum is
+        limited by its sampling number instead."""
+        product = _product_with_regime(exit_wave_propagation=exit_wave_propagation, pixel_m=pixel_m)
 
         with caplog.at_level(logging.WARNING, logger=_WARN_LOGGER):
             warn_if_propagation_regime_disagrees(product)
-
-        assert len(caplog.records) == 1
-        assert 'near-field' in caplog.records[0].getMessage()
-
-    def test_a_consistent_far_field_product_is_silent(self, caplog) -> None:
-        with caplog.at_level(logging.WARNING, logger=_WARN_LOGGER):
-            warn_if_propagation_regime_disagrees(_product_with_regime(far_field=True))
 
         assert caplog.records == []
 
-    def test_a_consistent_near_field_product_is_silent(self, caplog) -> None:
-        """Parallel-beam near field, the configuration the regime field exists for:
-        no focusing optic, magnification exactly one, and nothing to complain about.
-        """
-        product = _product_with_regime(far_field=False, pixel_m=_NEAR_FIELD_PIXEL_M)
+    def test_a_consistent_fraunhofer_product_is_silent(self, caplog) -> None:
+        product = _product_with_regime(exit_wave_propagation=ExitWavePropagation.FRAUNHOFER)
 
         with caplog.at_level(logging.WARNING, logger=_WARN_LOGGER):
             warn_if_propagation_regime_disagrees(product)
 
-        assert product.metadata.magnification == 1.0
         assert caplog.records == []
 
     def test_thresholds_widen_the_tolerated_band(self, caplog) -> None:
-        product = _product_with_regime(far_field=True, pixel_m=_NEAR_FIELD_PIXEL_M)
+        product = _product_with_regime(
+            exit_wave_propagation=ExitWavePropagation.FRAUNHOFER, pixel_m=_TRANSITIONAL_PIXEL_M
+        )
 
         with caplog.at_level(logging.WARNING, logger=_WARN_LOGGER):
             warn_if_propagation_regime_disagrees(product, far_field_fresnel_number=1.0e6)
 
         assert caplog.records == []
 
-    def test_a_focus_does_not_question_a_far_field_declaration(self, caplog) -> None:
-        """Far-field sampling ignores the magnification and the probe carries the focus's
-        curvature, so a far-field declaration is judged at the detector distance."""
-        product = _product_with_regime(far_field=True, focus_object_distance_m=-1.0e-7)
+    def test_a_focus_does_not_question_a_fraunhofer_declaration(self, caplog) -> None:
+        """The Fourier pitch ignores the magnification and the probe carries the focus's
+        curvature, so a Fraunhofer declaration is judged at the detector distance."""
+        product = _product_with_regime(
+            exit_wave_propagation=ExitWavePropagation.FRAUNHOFER, focus_object_distance_m=-1.0e-7
+        )
 
         with caplog.at_level(logging.WARNING, logger=_WARN_LOGGER):
             warn_if_propagation_regime_disagrees(product)
 
         assert product.metadata.magnification > 1.0e6
-        assert caplog.records == []
-
-    def test_a_near_field_declaration_is_judged_at_the_demagnified_distance(self, caplog) -> None:
-        """The same focus brings a near-field product's Fresnel number up by the
-        magnification, which is what makes this geometry near field after all."""
-        product = _product_with_regime(far_field=False, focus_object_distance_m=-1.0e-7)
-
-        with caplog.at_level(logging.WARNING, logger=_WARN_LOGGER):
-            warn_if_propagation_regime_disagrees(product)
-
-        assert caplog.records == []
-
-    def test_a_detector_at_the_focus_is_silent_rather_than_raising(self, caplog) -> None:
-        """Degenerate geometry is reported by nothing, so it warns about nothing."""
-        product = _product_with_regime(far_field=False, focus_object_distance_m=1.0)
-
-        with caplog.at_level(logging.WARNING, logger=_WARN_LOGGER):
-            warn_if_propagation_regime_disagrees(product)
-
-        assert product.metadata.magnification == 0.0
         assert caplog.records == []
 
 

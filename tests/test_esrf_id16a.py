@@ -14,7 +14,7 @@ import pytest
 
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.probe_positions import ProbePositionParseError
-from ptychodus.api.propagate import compute_magnification
+from ptychodus.api.propagate import ExitWavePropagation, compute_magnification
 from ptychodus.plugins.esrf_id16a import (
     ESRFID16ADarkBadPixelsFileReader,
     ESRFID16ADarkFileReader,
@@ -76,7 +76,7 @@ def test_object_pixel_matches_the_recorded_pixel_size(scan: Path) -> None:
 def test_scan_is_declared_near_field_with_an_upstream_focus(scan: Path) -> None:
     metadata = ESRFID16ANearFieldDiffractionFileReader().read(scan).get_metadata()
 
-    assert metadata.far_field is False
+    assert metadata.exit_wave_propagation is ExitWavePropagation.ANGULAR_SPECTRUM
     assert metadata.focus_object_distance_m is not None
     # Negative places the focus upstream of the sample, the diverging-cone case.
     assert metadata.focus_object_distance_m < 0.0
@@ -101,7 +101,7 @@ def test_master_and_frame_file_agree(scan: Path) -> None:
     for field in (
         'detector_distance_m',
         'focus_object_distance_m',
-        'far_field',
+        'exit_wave_propagation',
         'photon_energy_eV',
         'detector_pixel_geometry',
         'detector_extent',
@@ -124,7 +124,7 @@ def test_detector_group_is_found_under_another_name(tmp_path: Path) -> None:
     metadata = ESRFID16ANearFieldDiffractionFileReader().read(master).get_metadata()
 
     assert metadata.detector_extent.width_px == 8
-    assert metadata.far_field is False
+    assert metadata.exit_wave_propagation is ExitWavePropagation.ANGULAR_SPECTRUM
 
 
 def test_indexes_run_consecutively_across_a_series(tmp_path: Path) -> None:

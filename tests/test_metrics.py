@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import subprocess
+import sys
 import warnings
 
 import numpy
@@ -858,6 +860,28 @@ class TestComputeRFactor:
             compute_r_factor(a, b)
 
 
+_SKIMAGE_METRICS_PROBE = """
+import sys
+
+import ptychodus.api.analyze
+
+print(sorted(name for name in sys.modules if name.startswith('skimage.metrics.')))
+"""
+
+
+def test_importing_the_metrics_loads_no_skimage_metrics_submodule() -> None:
+    """skimage.metrics loads its submodules on first use, so importing the reports must not."""
+    completed = subprocess.run(
+        [sys.executable, '-c', _SKIMAGE_METRICS_PROBE],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == '[]'
+
+
 class TestComputePeakSignalToNoiseRatio:
     def test_identical_arrays_give_positive_infinity(self) -> None:
         rng = numpy.random.default_rng(0)
@@ -1191,14 +1215,13 @@ class TestObjectComparison:
 
         comparison = compute_object_comparison(reference=reference, test=test)
 
-        # Crop off a few pixels at every edge — the Fourier shift wraps content
-        # there and re-aligning back doesn't fully undo the wrap. The remaining
-        # residual is dominated by phase_cross_correlation's ~1/upsample_factor
-        # quantization, so demand only that the recovered pair agrees to ~1e-3.
+        # The shift is a whole number of the registration's 1/100 px steps, so it is
+        # recovered exactly and the two Fourier shifts cancel to roundoff away from the
+        # edge the comparison crops. A shift off that grid would leave ~1e-3.
         margin = 4
         ref_inner = comparison.reference_complex[margin:-margin, margin:-margin]
         test_inner = comparison.test_complex[margin:-margin, margin:-margin]
-        numpy.testing.assert_allclose(test_inner, ref_inner, atol=1e-3)
+        numpy.testing.assert_allclose(test_inner, ref_inner, atol=1e-12)
 
     def test_dtype_promotion_to_complex128(self) -> None:
         reference = _make_product(dtype=numpy.dtype(numpy.complex64), seed=0)

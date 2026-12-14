@@ -17,7 +17,7 @@ from .interpolate import resample_complex_at
 from .object import Object, ObjectGeometry, compute_object_geometry
 from .probe import Probe, ProbeEnsemble, ProbeGeometry
 from .probe_positions import ProbePosition, ProbePositionSequence
-from .propagate import compute_magnification
+from .propagate import ExitWavePropagation, compute_magnification
 from .scattering.geometry import ScatteringGeometry
 from .typing import ComplexArrayType, RealArrayType
 
@@ -56,12 +56,12 @@ class ProductMetadata:
     is ``scattering_geometry.incidence_angle_deg``.
     """
     polarization: Polarization | None = None
-    far_field: bool = True
-    """Whether the detector records the Fraunhofer diffraction pattern.
+    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER
+    """How the exit wave reaches the detector, which fixes the object-plane sampling.
 
     Independent of :attr:`magnification`: a focusing optic says where the beam waist
-    sits, not which propagation regime the detector samples. Far field with an optic
-    and near field without one are both expressible, and both occur.
+    sits, not which propagation the detector samples. Far field with an optic and near
+    field without one are both expressible, and both occur.
     """
     i0_photons_per_count: float = 0.0
     """Incident photons per unit of the I0 reading the probe positions carry.
@@ -116,7 +116,7 @@ class ProductMetadata:
         sz += getsizeof(self.focus_object_distance_m)
         sz += getsizeof(self.tilt_angle_deg)
         sz += getsizeof(self.polarization)
-        sz += getsizeof(self.far_field)
+        sz += getsizeof(self.exit_wave_propagation)
         sz += getsizeof(self.scattering_geometry)
         return sz
 
@@ -167,37 +167,38 @@ def _calibrate_detector_distance(
     detector_distance_m: float,
     scale: float,
     *,
-    far_field: bool = True,
+    exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
 ) -> float:
     """Return the detector distance implied by a fitted isotropic position scale.
 
-    In far-field geometry the object pixel is ``wavelength * distance / (width * detector pixel)``,
-    so it is proportional to the detector distance -- this inverts
-    :func:`ptychodus.api.propagate.compute_far_field_pixel_geometry` with respect to the distance.
-    A fit that had to spread the probe positions out by ``scale`` means the assumed object pixel
-    was too large by that same factor, and the distance that reproduces the correct pixel is
-    ``detector_distance_m / scale``. A focusing optic does not change that: by the Fresnel scaling
-    theorem the magnification scales pixel and distance alike, so it cancels from the far-field
-    pixel, which is why the lab-frame distance is the one calibrated.
+    Under Fraunhofer and Fresnel-transform propagation the object pixel is
+    ``wavelength * distance / (width * detector pixel)``, so it is proportional to the detector
+    distance -- this inverts :func:`ptychodus.api.propagate.compute_far_field_pixel_geometry`
+    with respect to the distance. A fit that had to spread the probe positions out by ``scale``
+    means the assumed object pixel was too large by that same factor, and the distance that
+    reproduces the correct pixel is ``detector_distance_m / scale``. A focusing optic does not
+    change that: by the Fresnel scaling theorem the magnification scales pixel and distance
+    alike, so it cancels from that pixel, which is why the lab-frame distance is the one
+    calibrated.
 
-    Near field breaks the proportionality and is refused.
+    The angular spectrum breaks the proportionality and is refused.
 
     Args:
         detector_distance_m: Sample-to-detector distance the positions were reconstructed with.
         scale: Isotropic scale from :meth:`AffineTransform.decompose`.
-        far_field: Declared propagation regime. Near field back-projects the detector pixel
-            onto the object, so the object pixel does not depend on the detector distance at
-            all and no position scale can report one.
+        exit_wave_propagation: Declared exit-wave propagation. The angular spectrum projects
+            the detector pixel back onto the object, so the object pixel does not depend on
+            the detector distance at all and no position scale can report one.
 
     Raises:
         ValueError: If ``scale`` is not positive and finite, if ``detector_distance_m`` is not
-            finite, or if the product declares near-field propagation.
+            finite, or if the product declares angular-spectrum propagation.
     """
-    if not far_field:
+    if exit_wave_propagation.is_near_field:
         raise ValueError(
-            'Detector-distance calibration from a position scale is defined for far-field '
-            'geometry only; this product declares near-field propagation, where the object '
-            'pixel is the detector pixel back-projected and carries no distance to recover.'
+            'Detector-distance calibration from a position scale is undefined for '
+            'angular-spectrum propagation, where the object pixel is the detector pixel '
+            'projected back and carries no distance to recover.'
         )
 
     if not math.isfinite(detector_distance_m):
@@ -317,8 +318,8 @@ def transform_product(
     freedom expressed two ways, so applying the whole transform to the positions *and* correcting
     the detector distance would count the scale twice. This decomposes the transform and folds
     only ``scale`` into ``detector_distance_m``, treating the scan stage as the trustworthy
-    measurement and the detector distance as the miscalibrated one. Because the far-field object
-    pixel is proportional to that distance, the same scale divides both pixel geometries exactly,
+    measurement and the detector distance as the miscalibrated one. Because the Fraunhofer or
+    Fresnel-transform object pixel is proportional to that distance, the same scale divides both pixel geometries exactly,
     with no interpolation. The remaining scale-free part -- asymmetry, rotation and shear -- moves
     the probe positions and warps the object array onto the grid they now imply.
 
@@ -346,15 +347,15 @@ def transform_product(
             object array. Raising it sharpens the resampled object at superlinear cost.
 
     Raises:
-        ValueError: If the linear part is singular or orientation-reversing, if the product is not
-            far-field, or if the correction shrinks the object canvas away entirely.
+        ValueError: If the linear part is singular or orientation-reversing, if the product declares
+            angular-spectrum propagation, or if the correction shrinks the object canvas away entirely.
     """
     metadata = product.metadata
     components = transform.decompose()
     detector_distance_m = _calibrate_detector_distance(
         metadata.detector_distance_m,
         components.scale,
-        far_field=metadata.far_field,
+        exit_wave_propagation=metadata.exit_wave_propagation,
     )
     scale_free = AffineTransform.from_components(replace(components, scale=1.0))
 

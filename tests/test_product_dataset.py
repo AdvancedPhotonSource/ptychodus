@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -83,8 +82,9 @@ def test_orphan_observer_clears_only_matching_products() -> None:
     unrelated = MagicMock()
     unrelated.get_dataset.return_value = other_dataset
 
-    product_repository: Sequence[MagicMock] = [matching, unrelated]
-    observer = _DatasetOrphanObserver(product_repository)  # type: ignore[arg-type]
+    product_repository = MagicMock(spec=ProductRepository)
+    product_repository.__iter__.return_value = iter([matching, unrelated])
+    observer = _DatasetOrphanObserver(product_repository)
 
     observer.handle_dataset_removed(0, dataset)
 

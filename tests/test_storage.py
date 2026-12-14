@@ -438,7 +438,8 @@ def test_an_interrupt_after_publication_keeps_the_resource(
     (manifest_path,) = layout.iter_manifest_paths()
     location = layout.parse_manifest_path(manifest_path)
     manifest = _load(layout, ResourceKind.CAMPAIGN, location.uuid)
-    assert manifest.label == 'kept'  # type: ignore[union-attr]
+    assert isinstance(manifest, CampaignManifest)
+    assert manifest.label == 'kept'
 
 
 def test_two_saves_never_share_a_folder(tmp_path: Path) -> None:
@@ -499,8 +500,8 @@ def _running(**changes: object) -> RunRecord:
     return record.revise(**changes) if changes else record
 
 
-def _load(layout: StorageLayout, kind: str, uuid: object) -> storage.Manifest:
-    location = layout.locate(uuid)  # type: ignore[arg-type]
+def _load(layout: StorageLayout, kind: str, uuid: UUID) -> storage.Manifest:
+    location = layout.locate(uuid)
     return load_manifest(location.manifest_path, expected_kind=kind, expected_uuid=location.uuid)
 
 
@@ -640,7 +641,9 @@ def test_a_product_names_an_options_document_only_when_given_one(tmp_path: Path)
     diffraction = save_diffraction_resource(layout, _data())
     bare = save_product_resource(layout, _product(), derived_from=[diffraction])
 
-    assert _load(layout, ResourceKind.PRODUCT, bare).files == {'product': 'product.h5'}  # type: ignore[union-attr]
+    manifest = _load(layout, ResourceKind.PRODUCT, bare)
+    assert isinstance(manifest, ProductManifest)
+    assert manifest.files == {'product': 'product.h5'}
     assert resolve_storage_inputs(layout, bare).options_file is None
 
 
@@ -743,7 +746,9 @@ def test_a_run_without_initial_data_waits_for_its_first_checkpoint(tmp_path: Pat
         run=_running(command='ptychodus-enhance-xrf', options='enhance_xrf_options.yaml'),
     )
 
-    assert 'fluorescence' not in _load(layout, ResourceKind.FLUORESCENCE, uuid).files  # type: ignore[union-attr]
+    manifest = _load(layout, ResourceKind.FLUORESCENCE, uuid)
+    assert isinstance(manifest, FluorescenceManifest)
+    assert 'fluorescence' not in manifest.files
 
     with pytest.raises(LayoutError, match='no fluorescence data yet'):
         resolve_resource_file(layout, uuid, ResourceKind.FLUORESCENCE)
@@ -766,14 +771,16 @@ def test_checkpoints_advance_a_run_until_it_finishes(tmp_path: Path) -> None:
         layout, uuid, data_file=checkpoint, run=_running(progress=5, progress_goal=10)
     )
     manifest = _load(layout, ResourceKind.PRODUCT, uuid)
-    assert manifest.files['product'] == 'product.000005.h5'  # type: ignore[union-attr]
+    assert isinstance(manifest, ProductManifest)
+    assert manifest.files['product'] == 'product.000005.h5'
     assert manifest.run is not None and manifest.run.progress == 5
 
     final = folder / 'product.h5'
     save_product(final, _product())
     finish_run(layout, uuid, data_file=final, run=_running().revise(state=RunState.SUCCEEDED))
     manifest = _load(layout, ResourceKind.PRODUCT, uuid)
-    assert manifest.files['product'] == 'product.h5'  # type: ignore[union-attr]
+    assert isinstance(manifest, ProductManifest)
+    assert manifest.files['product'] == 'product.h5'
     assert manifest.run is not None and manifest.run.state == RunState.SUCCEEDED
 
     with pytest.raises(LayoutError, match='not running'):
@@ -823,4 +830,5 @@ def test_a_run_can_finish_before_any_data(tmp_path: Path) -> None:
     )
     manifest = _load(layout, ResourceKind.FLUORESCENCE, uuid)
     assert manifest.run is not None and manifest.run.state == RunState.CANCELLED
-    assert 'fluorescence' not in manifest.files  # type: ignore[union-attr]
+    assert isinstance(manifest, FluorescenceManifest)
+    assert 'fluorescence' not in manifest.files

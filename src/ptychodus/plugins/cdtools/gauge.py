@@ -7,11 +7,9 @@ is still measured rather than assumed, which is what catches a probe that arrive
 some other gauge, such as a warm start from a product written before ptychodus adopted
 its own or one from another tool.
 
-**A deliberate copy.** This is pty-chi's measurement in
-:mod:`ptychodus.plugins.ptychi.task`, adapted rather than shared: it takes the forward
-propagator as a callable instead of building one, has no corner-ordered plane to roll,
-since cdtools' far field is centered in and out, and multiplies the prediction by a flat
-field, which FancyPtycho models and pty-chi does not. A fix to either belongs in both.
+It takes the forward propagator as a callable rather than building one, and multiplies
+the prediction by the flat field, which FancyPtycho models; cdtools' far field is centered
+in and out, so the predicted plane meets the mask without a roll.
 
 Pure numpy apart from the callable, so it is testable without cdtools installed.
 """

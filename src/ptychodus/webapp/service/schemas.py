@@ -18,6 +18,7 @@ from ptychodus.api.analyze import (
 )
 from ptychodus.api.diffraction import Polarization
 from ptychodus.api.processing import RunState
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.api.scattering.geometry import ScatteringRegime
 from ptychodus.webapp.db.base import IngestState
 
@@ -104,7 +105,7 @@ class ProductRead(_RowBase):
     comments: str | None
     detector_distance_m: float | None
     focus_object_distance_m: float | None
-    far_field: bool | None
+    exit_wave_propagation: ExitWavePropagation | None
     photon_energy_eV: float | None  # noqa: N815
     probe_photon_count: float | None
     exposure_time_s: float | None

@@ -1,9 +1,10 @@
-"""Unit tests for the APS 4-ID-B,G,H POLAR probe-position readers.
+"""Unit tests for the APS 4-ID-B,G,H POLAR probe-position reader.
 
 POLAR writes positions two ways -- a softGlueZynq stream for fly scans, the bluesky
 ``primary`` stream for step scans -- and the two carry different index conventions
-against the diffraction reader. The convention tests live in
-``tests/test_polar_diffraction_file.py``, where both readers are run against one scan.
+against the diffraction reader. The one reader takes a master of either kind or a
+position stream directly. The convention tests live in
+``tests/test_polar_diffraction_file.py``, where the readers are run against one scan.
 """
 
 from __future__ import annotations
@@ -16,7 +17,6 @@ import pytest
 from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.probe_positions import ProbePositionParseError
 from ptychodus.plugins.aps04id_polar_position_file import PolarPositionFileReader
-from ptychodus.plugins.aps04id_polar_sgz_position_file import PolarSoftGlueZynqPositionFileReader
 
 from polar_file_fixtures import write_eiger, write_master, write_pos_stream
 
@@ -90,7 +90,7 @@ def test_fly_scan_master_delegates_to_the_position_stream(
     assert positions[0].x_m == pytest.approx(-100.0 * NANOMETER_M)
     assert positions[4].y_m == pytest.approx(250.0 * NANOMETER_M)
 
-    direct = PolarSoftGlueZynqPositionFileReader().read(tmp_path / 'pos_stream' / 'scan_000001.h5')
+    direct = PolarPositionFileReader().read(tmp_path / 'pos_stream' / 'scan_000001.h5')
     assert [point.index for point in direct] == [point.index for point in positions]
     assert [point.x_m for point in direct] == [point.x_m for point in positions]
 
@@ -111,7 +111,7 @@ def test_fly_scan_positions_negate_the_stage_readback(tmp_path: Path) -> None:
         y_nm=raw_y_nm,
     )
 
-    positions = PolarSoftGlueZynqPositionFileReader().read(stream_path)
+    positions = PolarPositionFileReader().read(stream_path)
 
     assert [point.x_m for point in positions] == pytest.approx(
         [-value * NANOMETER_M for value in raw_x_nm]
@@ -195,7 +195,7 @@ def test_step_scan_naming_an_absent_motor_raises(
         reader.read(master_path)
 
 
-def test_unknown_layout_names_both_layouts_and_the_plan(
+def test_unknown_layout_names_every_layout_and_the_plan(
     reader: PolarPositionFileReader, tmp_path: Path
 ) -> None:
     """An alignment scan carries no positions; the message has to say which."""
@@ -212,18 +212,22 @@ def test_unknown_layout_names_both_layouts_and_the_plan(
     message = str(excinfo.value)
     assert 'pos_stream' in message
     assert 'primary' in message
+    assert '/entry/data/data' in message
     assert 'lup' in message
 
 
 def test_legacy_eiger_positions_are_refused(
     reader: PolarPositionFileReader, tmp_path: Path
 ) -> None:
-    """Xpos/Ypos are identically zero in every real file; reading them is the bug."""
+    """Xpos/Ypos are identically zero in every real file; reading them is the bug.
+
+    Its 3-D frames at /entry/data/data are not mistaken for a 2-D position stream.
+    """
     eiger_path = write_eiger(
         tmp_path / 'eiger' / 'scan_000004.h5', num_patterns=6, legacy_positions=True
     )
 
-    with pytest.raises(ProbePositionParseError):
+    with pytest.raises(ProbePositionParseError, match='eiger files hold no positions'):
         reader.read(eiger_path)
 
 
@@ -237,7 +241,7 @@ def test_non_monotonic_trigger_column_raises(tmp_path: Path) -> None:
     )
 
     with pytest.raises(ProbePositionParseError, match='non-decreasing'):
-        PolarSoftGlueZynqPositionFileReader().read(stream_path)
+        PolarPositionFileReader().read(stream_path)
 
 
 def test_trigger_column_not_starting_at_zero_warns_but_reads(
@@ -252,7 +256,7 @@ def test_trigger_column_not_starting_at_zero_warns_but_reads(
     )
 
     with caplog.at_level(logging.WARNING):
-        positions = PolarSoftGlueZynqPositionFileReader().read(stream_path)
+        positions = PolarPositionFileReader().read(stream_path)
 
     assert [point.index for point in positions] == [9000, 9001, 9002]
     assert 'starts at 9000' in caplog.text
@@ -268,7 +272,7 @@ def test_unexpected_column_count_warns(caplog: pytest.LogCaptureFixture, tmp_pat
     )
 
     with caplog.at_level(logging.WARNING):
-        PolarSoftGlueZynqPositionFileReader().read(stream_path)
+        PolarPositionFileReader().read(stream_path)
 
     assert 'expected 24 columns' in caplog.text
 
@@ -283,7 +287,7 @@ def test_trailing_plateau_rows_are_trimmed(tmp_path: Path) -> None:
         num_trailing_plateau_rows=5,
     )
 
-    positions = PolarSoftGlueZynqPositionFileReader().read(stream_path)
+    positions = PolarPositionFileReader().read(stream_path)
 
     assert [point.index for point in positions] == [0, 1, 2]
 
@@ -301,8 +305,8 @@ def test_aborted_scan_falls_back_to_sequential_indexes(
     assert 'aborted scan' in caplog.text
 
 
-def test_both_polar_position_readers_register() -> None:
+def test_the_polar_position_reader_registers() -> None:
     registry = PluginRegistry.load_plugins()
     names = {plugin.simple_name for plugin in registry.probe_position_file_readers}
 
-    assert {'APS_Polar', 'APS_Polar_SGZ'} <= names
+    assert 'APS_Polar' in names

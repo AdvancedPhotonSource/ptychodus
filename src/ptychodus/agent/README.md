@@ -22,7 +22,7 @@ Environment variables, or a `.env` file in the working directory:
 | `PTYCHODUS_AGENT_PORT` | int | `8001` | Bind port |
 | `PTYCHODUS_AGENT_LOG_LEVEL` | str | `INFO` | Log level |
 | `PTYCHODUS_AGENT_DATABASE_URL` | str | `sqlite+aiosqlite:///:memory:` | Conversations and the audit log; in memory, both vanish on a restart |
-| `PTYCHODUS_AGENT_PROVIDER` | str | `Argo` | The language-model provider: `Anthropic`, `Argo`, `Google`, `OpenAI` or `OpenAICompatible` |
+| `PTYCHODUS_AGENT_PROVIDER` | str | `Argo` | The language-model provider: `ALCFSophia`, `ALCFMetis`, `ALCFMinerva`, `ALCFTara`, `Anthropic`, `Argo`, `Google`, `OpenAI` or `OpenAICompatible` |
 | `PTYCHODUS_AGENT_MODEL_ID` | str | *(provider's default)* | The language model |
 | `PTYCHODUS_AGENT_PROVIDER_OPTIONS` | JSON | `{}` | The provider's options over its defaults, e.g. `{"base_url": "http://10.0.0.5:8000/v1"}` |
 | `PTYCHODUS_AGENT_INSTRUCTIONS` | str | *(a short domain prompt)* | The agent's instructions; the webapp's MCP instructions are added to them |
@@ -35,7 +35,9 @@ Environment variables, or a `.env` file in the working directory:
 | `PTYCHODUS_AGENT_TURN_TOTAL_TOKENS_LIMIT` | int | *(unset)* | The most tokens one turn may spend |
 | `PTYCHODUS_AGENT_USER_DAILY_TOKENS_LIMIT` | int | *(unset)* | The most tokens one user may spend in any 24 hours |
 
-Each provider reads its credential from its own environment variable — `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, and for Argo `ARGO_USER` — and sends it only to an https or loopback URL. The language model is resolved once at startup, without touching the network, so a missing credential stops the service from starting. With Argo, the service connects as one account, so Argo sees every request as that account's; the audit log records who each turn was for.
+Each provider reads its credential from its own environment variable — `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, for Argo `ARGO_USER` and for ALCF `ALCF_ACCESS_TOKEN` — and sends it only to an https or loopback URL. The language model is resolved once at startup, without touching the network, so a missing credential stops the service from starting. With Argo or ALCF, the service connects as one account, so the facility sees every request as that account's; the audit log records who each turn was for.
+
+Each ALCF provider is one cluster of the ALCF inference service. `ALCF_ACCESS_TOKEN` is a Globus access token, printed by `alcf-tokens get-token inference` after `alcf-tokens login inference`; it is valid for 48 hours and read once, so restart the service within that time. Each model is reached through its native protocol where the cluster serves it — Responses for `gpt` models, Chat Completions for the rest — and the `protocol` option (`auto`, `openai-chat-completions` or `openai-responses`) overrides it. The agent's plot and image tools return PNGs, so choose a model that takes image input; each cluster's default does.
 
 ## Start
 
@@ -44,6 +46,13 @@ export PTYCHODUS_AGENT_USER_HEADER=X-Forwarded-User
 export PTYCHODUS_AGENT_MCP_TOKEN=<the token mint-token printed>
 export ARGO_USER=<the service account>
 uv run ptychodus-agent serve
+```
+
+On the ALCF inference service, replace `ARGO_USER` with:
+
+```sh
+export PTYCHODUS_AGENT_PROVIDER=ALCFTara
+export ALCF_ACCESS_TOKEN=$(alcf-tokens get-token inference)
 ```
 
 Run it as one process: a conversation's running turn is tracked in memory, which keeps two turns from running in one conversation at once.

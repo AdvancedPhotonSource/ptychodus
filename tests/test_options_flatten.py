@@ -14,6 +14,7 @@ from ptychodus.model.processing.flatten import (
     BitField,
     BoolEnum,
     EnumSpelling,
+    FlatParameter,
     FlatteningPolicy,
     NamingConvention,
     Overlay,
@@ -245,7 +246,7 @@ class TestFlattening:
 class TestDeclaredMetadata:
     """Bounds, label and tool tip come from the declaration where it states them."""
 
-    def _step_size(self) -> object:
+    def _step_size(self) -> FlatParameter:
         return next(
             p
             for p in flatten_options(Options(), FlatteningPolicy(hidden=_ONLY_SCALARS))
@@ -254,15 +255,15 @@ class TestDeclaredMetadata:
 
     def test_inclusive_bounds_are_read_from_pydantic(self) -> None:
         step = self._step_size()
-        assert step.minimum == 0.0  # type: ignore[attr-defined]
-        assert step.maximum == 10.0  # type: ignore[attr-defined]
+        assert step.minimum == 0.0
+        assert step.maximum == 10.0
 
     def test_title_and_description_become_label_and_tool_tip(self) -> None:
         step = self._step_size()
-        assert step.label == 'Step Size:'  # type: ignore[attr-defined]
-        assert step.tool_tip == 'Learning rate.'  # type: ignore[attr-defined]
+        assert step.label == 'Step Size:'
+        assert step.tool_tip == 'Learning rate.'
 
-    def _exclusive(self, path: str) -> object:
+    def _exclusive(self, path: str) -> FlatParameter:
         return next(
             p for p in flatten_options(ExclusiveBounds(), FlatteningPolicy()) if p.path == path
         )
@@ -270,23 +271,23 @@ class TestDeclaredMetadata:
     def test_an_exclusive_lower_bound_becomes_the_closest_inclusive_one(self) -> None:
         """A field declared gt=0 must not admit exactly zero."""
         field = self._exclusive('above_zero')
-        assert field.minimum > 0.0  # type: ignore[attr-defined]
-        assert field.minimum == pytest.approx(0.0, abs=1.0e-11)  # type: ignore[attr-defined]
+        assert field.minimum > 0.0
+        assert field.minimum == pytest.approx(0.0, abs=1.0e-11)
 
     def test_an_exclusive_upper_bound_becomes_the_closest_inclusive_one(self) -> None:
         field = self._exclusive('below_one')
-        assert field.maximum < 1.0  # type: ignore[attr-defined]
-        assert field.maximum == pytest.approx(1.0, abs=1.0e-11)  # type: ignore[attr-defined]
+        assert field.maximum < 1.0
+        assert field.maximum == pytest.approx(1.0, abs=1.0e-11)
 
     def test_the_two_forms_of_a_bound_coexist_on_one_field(self) -> None:
         """pty-chi's RAAR beta is declared gt=0.5, le=1."""
         field = self._exclusive('beta')
-        assert field.minimum > 0.5  # type: ignore[attr-defined]
-        assert field.maximum == 1.0  # type: ignore[attr-defined]
+        assert field.minimum > 0.5
+        assert field.maximum == 1.0
 
     def test_a_field_with_no_constraint_is_left_unbounded(self) -> None:
         field = self._exclusive('unbounded')
-        assert field.minimum is None and field.maximum is None  # type: ignore[attr-defined]
+        assert field.minimum is None and field.maximum is None
 
     def test_an_unannotated_field_carries_no_metadata(self) -> None:
         period = next(

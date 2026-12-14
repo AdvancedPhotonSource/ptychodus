@@ -18,6 +18,7 @@ from ptychodus.api.accumulate import DiffractionMoments
 from ptychodus.api.assemble import AssembledDiffractionData
 from ptychodus.api.geometry import GeometryNotDefinedError, PixelGeometry
 from ptychodus.api.probe import ProbeGeometry, ProbeGeometryProvider, ProbeEnsemble
+from ptychodus.api.propagate import ExitWavePropagation
 from ptychodus.model.observer import Observable
 from ptychodus.model.settings import SettingsRegistry
 from ptychodus.model.product.probe.builder import FromMemoryProbeBuilder, ProbeEnsembleBuilder
@@ -186,8 +187,8 @@ class _ObservableProbeProvider(ProbeGeometryProvider, Observable):
         return 1.0
 
     @property
-    def far_field(self) -> bool:
-        return True
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        return ExitWavePropagation.FRAUNHOFER
 
     @property
     def focus_object_distance_m(self) -> float:

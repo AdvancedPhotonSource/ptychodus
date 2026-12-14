@@ -89,6 +89,7 @@ _PROBE_BRANCHES = (
     'orthogonalize_incoherent_modes',
     'orthogonalize_opr_modes',
     'support_constraint',
+    'smoothing_constraint',
     'center_constraint',
 )
 
@@ -283,6 +284,27 @@ _PROBE_OVERLAYS: Mapping[str, Overlay] = {
         'Method:',
         'Optional fixed support mask (ellipse or rectangle) applied before shrinkwrapping.',
     ),
+    'smoothing_constraint.enabled': Overlay(
+        'Smooth Probe Magnitude',
+        'Filter the magnitude of the primary OPR mode of every incoherent mode, leaving the '
+        'phase and the eigenmodes unchanged.',
+    ),
+    'smoothing_constraint.method': Overlay(
+        'Method:', 'Filter applied to the probe magnitude (MEDIAN or GAUSSIAN blur).'
+    ),
+    'smoothing_constraint.kernel_size': Overlay(
+        'Kernel Size [px]:', 'Side length of the square filter window; must be odd.'
+    ),
+    '/EnableSmoothProbeSigma': Overlay(
+        'Gaussian Sigma:',
+        "Set the Gaussian kernel's standard deviation; otherwise it follows from the kernel "
+        'size. Used only by GAUSSIAN.',
+    ),
+    '/SmoothProbeSigma': Overlay(
+        'Sigma [px]:',
+        'Standard deviation of the Gaussian kernel in pixels.',
+        minimum=_STRICTLY_POSITIVE,
+    ),
     'center_constraint.enabled': Overlay(
         'Constrain Center',
         'When enabled, the probe center of mass will be constrained to the center of the '
@@ -322,6 +344,7 @@ def _probe_policy(extras: set[str]) -> FlatteningPolicy:
             'orthogonalize_incoherent_modes': 'OrthogonalizeIncoherentModes',
             'orthogonalize_opr_modes': 'OrthogonalizeOPRModes',
             'support_constraint': 'ConstrainSupport',
+            'smoothing_constraint': 'SmoothProbe',
             'center_constraint': 'ConstrainCenter',
             **_plans(*_PROBE_BRANCHES),
         },
@@ -333,7 +356,12 @@ def _probe_policy(extras: set[str]) -> FlatteningPolicy:
             'center_constraint.center_modes_individually': 'ModesIndividually',
         },
         overlays=_PROBE_OVERLAYS,
-        structural=dict(_stops(*_PROBE_BRANCHES)),
+        structural={
+            'smoothing_constraint.sigma': OptionalGate(
+                '/EnableSmoothProbeSigma', '/SmoothProbeSigma', fallback=1.0
+            ),
+            **_stops(*_PROBE_BRANCHES),
+        },
     )
 
 
@@ -518,6 +546,11 @@ _OPR_OVERLAYS: Mapping[str, Overlay] = {
     ),
     'PrimaryModeWeightFloor': Overlay(
         'Floor:', 'Lower bound applied to the primary OPR mode weight.', minimum=0.0
+    ),
+    'normalize_intensity_variation': Overlay(
+        'Normalize Intensity Variation',
+        'After each epoch, divide the primary OPR mode weights by their mean and scale the '
+        'primary probe mode to match, removing the scale ambiguity between the two.',
     ),
     'smoothing.enabled': Overlay('Smooth OPR Mode Weights', 'Smooth the OPR mode weights'),
     'smoothing.method': Overlay(
@@ -715,6 +748,12 @@ def _algorithm_overlays() -> Mapping[str, Overlay]:
             'Solve Object/Probe Step Size Jointly (Multislice)',
             'When checked, object and probe step lengths are solved simultaneously in multislice mode',
         ),
+        'obj_prb_joint_step_size_method': Overlay(
+            'Joint Step Size Method:',
+            'How a joint object/probe step-size solve builds its 2x2 system: PTYCHOSHELVES '
+            'follows Odstrcil (2018) Eq. 22 as printed; REAL_LSQ is least squares over real '
+            'step sizes.',
+        ),
         'solve_step_sizes_only_using_first_probe_mode': Overlay(
             'Solve Step Sizes Only Using First Probe Mode',
             'When checked, the step sizes will be calculated using only the first probe mode',
@@ -797,6 +836,13 @@ def _reconstructor_policy(extras: set[str], *, ignores_batching: bool = False) -
                 'displayed_loss_function',
                 # Its own section, beside the other optimizable branches.
                 'forward_model_options.detector_response_options',
+            }
+            # The declared propagation names the propagator, filled from the product;
+            # and the GUI builds the probe on the detector's grid, which a binning
+            # factor above one would need to be that many times larger.
+            | {
+                'forward_model_options.near_field_propagator',
+                'forward_model_options.simulated_intensity_binning_factor',
             }
             | extras
         ),
@@ -1021,6 +1067,7 @@ def _algorithm_sections(algorithm: str, task: Any) -> Sequence[OptionsSection]:
 _RECONSTRUCTOR_EXTRA_NAMES: Mapping[str, str] = {
     'multislice_solve_obj_prb_step_size_jointly': 'MultisliceSolveObjectProbeStepSizeJointly',
     'single_slice_solve_obj_prb_step_size_jointly': 'SingleSliceSolveObjectProbeStepSizeJointly',
+    'obj_prb_joint_step_size_method': 'ObjectProbeJointStepSizeMethod',
 }
 
 # A name that means something different on each branch that declares it. The

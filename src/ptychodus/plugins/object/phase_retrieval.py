@@ -121,10 +121,12 @@ class STXMDPCObjectGenerator(ObjectGenerator):
     ) -> Object:
         dpc = expect_options(options, STXMDPCOptions)
 
-        if not geometry_provider.far_field:
-            # The centre-of-mass theorem relates a far-field centroid to the exit-wave
-            # phase gradient, so near field has nothing to estimate from.
-            logger.warning('STXM-DPC needs far-field data; generating a uniform object instead.')
+        if geometry_provider.exit_wave_propagation.is_near_field:
+            # The centre-of-mass theorem relates a Fourier-plane centroid to the exit-wave
+            # phase gradient, so a hologram has nothing to estimate from.
+            logger.warning(
+                'STXM-DPC needs Fourier-plane data; generating a uniform object instead.'
+            )
             return generate_uniform_object(geometry_provider.get_object_geometry())
 
         moments = geometry_provider.get_diffraction_moments()
@@ -211,7 +213,8 @@ class SpectralStart(StrEnum):
     """What the spectral refinement starts from."""
 
     STXM_DPC = 'stxm_dpc'
-    """The STXM-DPC estimate, in far field; uniform in near field, with a warning."""
+    """The STXM-DPC estimate on Fourier-plane data; uniform under the angular spectrum, with a
+    warning."""
     UNIFORM = 'uniform'
     """The illuminated region, uniformly."""
 
@@ -341,7 +344,7 @@ class SpectralObjectGenerator(ObjectGenerator):
         start: Object | None = None
 
         if spectral.start is SpectralStart.STXM_DPC:
-            if geometry_provider.far_field:
+            if not geometry_provider.exit_wave_propagation.is_near_field:
                 height_px, width_px = moments.mean_pattern.shape
                 start = generate_stxm_dpc_object(
                     geometry,
@@ -353,7 +356,8 @@ class SpectralObjectGenerator(ObjectGenerator):
                 )
             else:
                 logger.warning(
-                    'STXM-DPC needs far-field data; the spectral refinement iterates from a uniform object.'
+                    'STXM-DPC needs Fourier-plane data; the spectral refinement iterates from '
+                    'a uniform object.'
                 )
 
         return generate_spectral_object(
@@ -363,7 +367,7 @@ class SpectralObjectGenerator(ObjectGenerator):
             probe=probe,
             photon_wavelength_m=geometry_provider.photon_wavelength_m,
             propagation_distance_m=geometry_provider.exit_wave_propagation_distance_m,
-            far_field=geometry_provider.far_field,
+            exit_wave_propagation=geometry_provider.exit_wave_propagation,
             start=start,
             num_iterations=spectral.iterations,
             stop_when_residual_rises=spectral.stop_when_residual_rises,

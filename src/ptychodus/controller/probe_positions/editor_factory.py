@@ -142,6 +142,13 @@ class ProbePositionsEditorViewControllerFactory:
                 ProbePositionsTransformViewController(builder)
             )
 
+        dialog_builder.add_check_box(
+            item.discard_i0,
+            'Discard I0:',
+            tool_tip='Store the probe positions without the I0 the source records, when it is'
+            ' unreliable. Beam decay goes uncorrected; re-estimate the probe photon count after'
+            ' changing this.',
+        )
         dialog_builder.add_view_controller_to_bottom(ProbePositionsBoundingBoxViewController(item))
 
     def create_editor_dialog(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from dataclasses import asdict, replace
+from typing import TYPE_CHECKING
 import json
 
 import numpy
@@ -9,7 +10,6 @@ import numpy.testing
 import pytest
 
 from ptychodus.api.analyze import (
-    _center_crop_or_pad,
     compute_object_comparison_report,
     compute_object_metrics_report,
     compute_probe_comparison_report,
@@ -25,6 +25,9 @@ from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
 from ptychodus.api.scattering.geometry import ScatteringGeometry
 
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
+
 _PIXEL_M = 1.0e-8
 _OBJECT_PX = 96
 _PROBE_PX = 16
@@ -32,8 +35,10 @@ _STEP_PX = 4
 _GRID_SIZE = 7
 
 
-def _metadata(**kwargs: object) -> ProductMetadata:
-    metadata = ProductMetadata(
+def _metadata(
+    *, i0_photons_per_count: float, scattering_geometry: ScatteringGeometry
+) -> ProductMetadata:
+    return ProductMetadata(
         name='test',
         comments='',
         detector_distance_m=1.0,
@@ -42,8 +47,9 @@ def _metadata(**kwargs: object) -> ProductMetadata:
         exposure_time_s=1.0,
         mass_attenuation_m2_per_kg=0.0,
         tomography_angle_deg=0.0,
+        i0_photons_per_count=i0_photons_per_count,
+        scattering_geometry=scattering_geometry,
     )
-    return replace(metadata, **kwargs)  # type: ignore[arg-type]
 
 
 def _smooth_field(seed: int, shape: tuple[int, int] = (_OBJECT_PX, _OBJECT_PX)) -> numpy.ndarray:
@@ -106,7 +112,8 @@ def _make_product(
     probe_array: numpy.ndarray | None = None,
     positions: ProbePositionSequence | None = None,
     pixel_m: float = _PIXEL_M,
-    **metadata: object,
+    i0_photons_per_count: float = 0.0,
+    scattering_geometry: ScatteringGeometry = ScatteringGeometry(),
 ) -> Product:
     if object_array is None:
         object_array = _object_array(0)
@@ -115,7 +122,9 @@ def _make_product(
         probe_array = _probe_modes(2)
 
     return Product(
-        metadata=_metadata(**metadata),
+        metadata=_metadata(
+            i0_photons_per_count=i0_photons_per_count, scattering_geometry=scattering_geometry
+        ),
         probe_positions=_raster_positions() if positions is None else positions,
         probes=ProbeEnsemble(
             array=probe_array.astype(numpy.complex128),
@@ -127,8 +136,8 @@ def _make_product(
     )
 
 
-def _assert_json_ready(scalars: object) -> None:
-    json.dumps(asdict(scalars))  # type: ignore[call-overload]
+def _assert_json_ready(scalars: DataclassInstance) -> None:
+    json.dumps(asdict(scalars))
 
 
 # --------------------------------------------------------------------------- probe
@@ -146,6 +155,15 @@ class TestProbeMetricsReport:
         assert report.scalars.has_opr_weights is False
         numpy.testing.assert_allclose(report.profile.relative_power.sum(), 1.0)
         _assert_json_ready(report.scalars)
+
+    def test_the_overlap_reports_the_coverage_step(self) -> None:
+        overlap = compute_probe_metrics_report(_make_product()).scalars.overlap
+
+        assert overlap is not None
+        assert overlap.coverage_step_m == pytest.approx(_STEP_PX * _PIXEL_M)
+        assert overlap.coverage_overlap == pytest.approx(
+            1.0 - overlap.coverage_step_m / overlap.effective_probe_diameter_m
+        )
 
     def test_overlap_is_absent_without_positions(self) -> None:
         report = compute_probe_metrics_report(_make_product(positions=ProbePositionSequence()))
@@ -424,18 +442,3 @@ class TestProbePositionsComparisonReport:
 
         with pytest.raises(ValueError, match='share no scan index'):
             compute_probe_positions_comparison_report(reference, test)
-
-
-@pytest.mark.parametrize(
-    ('source_px', 'target_px'), [(8, 7), (7, 8), (8, 6), (7, 5), (6, 9), (9, 6), (8, 8)]
-)
-def test_center_crop_or_pad_keeps_beam_axis_on_beam_axis(source_px: int, target_px: int) -> None:
-    array = numpy.zeros((2, source_px, source_px), dtype=numpy.complex128)
-    array[:, source_px // 2, source_px // 2] = 1.0
-
-    result = _center_crop_or_pad(array, target_px, target_px)
-
-    assert result.shape == (2, target_px, target_px)
-    expected = numpy.zeros_like(result)
-    expected[:, target_px // 2, target_px // 2] = 1.0
-    numpy.testing.assert_array_equal(result, expected)

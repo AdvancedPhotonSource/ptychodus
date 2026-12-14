@@ -13,7 +13,7 @@ from ..diffraction import (
     FlatField,
     validate_pixel_map,
 )
-from ..geometry import ImageExtent, PixelGeometry
+from ..geometry import ImageExtent
 from ..interpolate import resample_complex_at
 from ..object import Object, compute_object_geometry
 from ..patch import iter_probe_patches
@@ -22,11 +22,9 @@ from ..probe_positions import ProbePositionSequence
 from ..product import Product
 from ..propagate import (
     AngularSpectrumPropagator,
-    FresnelTransformPropagator,
-    Propagator,
     PropagatorParameters,
-    choose_propagator,
-    compute_far_field_pixel_geometry,
+    build_exit_wave_propagator,
+    compute_detector_pixel_geometry,
 )
 from ..scattering.frame import compute_exit_frame_transform, transform_probe_to_exit_frame
 from ..scattering.geometry import ScatteringGeometry
@@ -43,14 +41,17 @@ def generate_diffraction_data(
 ) -> AssembledDiffractionData:
     """Simulate diffraction patterns for all probe positions in *product* using a multislice forward model.
 
-    The propagation follows the product's declared regime. Far field uses the Fresnel
-    transform onto the reciprocal grid ``lambda z / (N dx)``, ignoring any
-    magnification. Near field propagates in the equivalent parallel-beam geometry --
-    the Fresnel scaling theorem maps a cone of magnification ``M`` onto a parallel beam
-    over ``z_d / M`` with transverse coordinates scaled by ``1 / M`` -- so the reported
-    detector pitch is the equivalent-plane pitch scaled back up by ``M``.
+    The propagation follows the product's declared exit-wave propagation
+    (:func:`ptychodus.api.propagate.build_exit_wave_propagator`). Fraunhofer and the Fresnel
+    transform both propagate the lab-frame distance with the Fresnel transform onto the
+    reciprocal grid ``lambda z / (N dx)``, ignoring any magnification. The angular
+    spectrum propagates in the equivalent parallel-beam geometry -- the Fresnel scaling
+    theorem maps a cone of magnification ``M`` onto a parallel beam over ``z_d / M`` with
+    transverse coordinates scaled by ``1 / M`` -- so the reported detector pitch is the
+    object pitch scaled back up by ``M``. Either way the reported pitch is
+    :func:`ptychodus.api.propagate.compute_detector_pixel_geometry` of the probe's.
 
-    Two near-field caveats, both exact at ``M == 1``: the returned amplitudes are not
+    Two angular-spectrum caveats, both exact at ``M == 1``: the returned amplitudes are not
     ``1 / M**2``-normalized, so simulated counts scale with the magnified area, and
     ``layer_spacing_m`` is taken in the object frame unchanged rather than rescaled into
     the equivalent geometry.
@@ -63,27 +64,24 @@ def generate_diffraction_data(
     If *rng* is provided, Poisson noise is added to the intensity patterns.
 
     Raises:
-        ValueError: when a near-field product places the detector at the focus, where
-            the magnification and hence the equivalent geometry are undefined, or when
-            a map does not match the pattern grid.
+        ValueError: when an angular-spectrum product places the detector at the focus,
+            where the magnification and hence the equivalent geometry are undefined, or
+            when a map does not match the pattern grid.
     """
     object_ = product.object_
     probe_geometry = product.probes.get_geometry()
     metadata = product.metadata
+    exit_wave_propagation = metadata.exit_wave_propagation
+    magnification = metadata.magnification
 
-    if metadata.far_field:
-        magnification = 1.0
+    if not exit_wave_propagation.is_near_field:
         propagation_distance_m = metadata.detector_distance_m
+    elif magnification == 0.0:
+        raise ValueError(
+            'Angular-spectrum propagation requires a nonzero magnification; the detector '
+            'sits at the focus, where the equivalent parallel-beam geometry is undefined.'
+        )
     else:
-        magnification = metadata.magnification
-
-        if magnification == 0.0:
-            raise ValueError(
-                'Near-field propagation requires a nonzero magnification; the detector '
-                'sits at the focus, where the equivalent parallel-beam geometry is '
-                'undefined.'
-            )
-
         propagation_distance_m = metadata.detector_distance_m / magnification
 
     propagator_parameters = PropagatorParameters(
@@ -95,22 +93,7 @@ def generate_diffraction_data(
         propagation_distance_m=propagation_distance_m,
     )
 
-    if metadata.far_field:
-        # Pin the output grid rather than letting choose_propagator pick it: the
-        # Fresnel transform already lands on the reciprocal grid, and a propagator
-        # that preserved the source pitch instead would move the reported detector
-        # plane without changing the array shape.
-        propagator: Propagator = FresnelTransformPropagator(propagator_parameters)
-        equivalent_pixel_geometry = compute_far_field_pixel_geometry(
-            PixelGeometry(
-                width_m=probe_geometry.pixel_width_m, height_m=probe_geometry.pixel_height_m
-            ),
-            ImageExtent(width_px=probe_geometry.width_px, height_px=probe_geometry.height_px),
-            wavelength_m=metadata.photon_wavelength_m,
-            propagation_distance_m=propagation_distance_m,
-        )
-    else:
-        propagator, equivalent_pixel_geometry = choose_propagator(propagator_parameters)
+    propagator = build_exit_wave_propagator(exit_wave_propagation, propagator_parameters)
 
     # One angular-spectrum propagator per inter-layer gap
     interlayer_propagators = [
@@ -133,11 +116,13 @@ def generate_diffraction_data(
         (num_positions, probe_geometry.height_px, probe_geometry.width_px),
         dtype=float,
     )
-    # Scaling-theorem coordinate map back onto the true detector plane; the identity
-    # for far field and for a parallel-beam near-field geometry.
-    pixel_geometry = PixelGeometry(
-        width_m=equivalent_pixel_geometry.width_m * magnification,
-        height_m=equivalent_pixel_geometry.height_m * magnification,
+    pixel_geometry = compute_detector_pixel_geometry(
+        probe_geometry.get_pixel_geometry(),
+        ImageExtent(width_px=probe_geometry.width_px, height_px=probe_geometry.height_px),
+        exit_wave_propagation=exit_wave_propagation,
+        wavelength_m=metadata.photon_wavelength_m,
+        detector_distance_m=metadata.detector_distance_m,
+        magnification=magnification,
     )
     bad_pixels: BadPixels = numpy.full((probe_geometry.height_px, probe_geometry.width_px), False)
 
@@ -217,8 +202,8 @@ def generate_scattering_data(
     product's geometry declares. The returned truth carries *geometry* in its metadata.
 
     Args:
-        product: Surface object, incident probe and probe positions, with far-field
-            metadata.
+        product: Surface object, incident probe and probe positions, with Fraunhofer or
+            Fresnel-transform metadata.
         geometry: Exit-beam and surface directions.
         rng: Adds Poisson noise to the patterns when supplied.
         interpolation_order: Spline order of the object and probe resampling. Lowering it
@@ -230,10 +215,13 @@ def generate_scattering_data(
 
     Raises:
         ValueError: for a multislice object, which the thin-sample model excludes, for a
-            near-field product, or for a geometry in which a beam grazes the surface.
+            product declaring angular-spectrum propagation, or for a geometry in which a
+            beam grazes the surface.
     """
-    if not product.metadata.far_field:
-        raise ValueError('The scattering forward model is defined for far-field geometry only.')
+    if product.metadata.exit_wave_propagation.is_near_field:
+        raise ValueError(
+            'The scattering forward model is undefined for angular-spectrum propagation.'
+        )
 
     surface_object = product.object_
 
@@ -249,7 +237,7 @@ def generate_scattering_data(
     )
 
     exit_probes = transform_probe_to_exit_frame(
-        product.probes, geometry, far_field=True, interpolation_order=interpolation_order
+        product.probes, geometry, near_field=False, interpolation_order=interpolation_order
     )
     probe_geometry = exit_probes.get_geometry()
 

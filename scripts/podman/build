@@ -5,7 +5,7 @@
 # Tag format:
 #   ptychodus:<tag-safe-version>-<variant>
 #
-#   variant ∈ { cpu, cuda12.6, cuda13.0, cuda13.2, rocm7.2.4, xpu, dev }
+#   variant ∈ { cpu, cuda12.6, cuda13.0, cuda13.2, rocm7.0.2, xpu, dev }
 #
 # Every variant but `dev` is a release image: it installs ptychodus from PyPI,
 # the release named by PTYCHODUS_VERSION or else the latest one, which this
@@ -54,10 +54,10 @@ IFS=$'\n\t'
 
 # --- Configuration -----------------------------------------------------------
 
-# ROCm version tracks the OLCF Frontier line, pinned to a patch release that
-# rocm/pytorch actually publishes -- plain 7.2.0 has no tag on Docker Hub.
-# Keep in sync with containers/Dockerfile.rocm's ARG default.
-ROCM_VERSION=7.2.4
+# ROCm version matches OLCF Frontier's default ROCm module. rocm/pytorch
+# publishes it with PyTorch up to 2.9.1, containers/Dockerfile.rocm's
+# PYTORCH_VERSION default. Keep in sync with that file's ARG defaults.
+ROCM_VERSION=7.0.2
 
 # Pair each CUDA_VERSION with a PYTORCH_VERSION that is actually published
 # on Docker Hub as pytorch/pytorch:${PYTORCH_VERSION}-cuda${CUDA_VERSION}-cudnn9-devel.

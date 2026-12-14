@@ -5,7 +5,7 @@ from PyQt5.QtWidgets import QSpinBox
 
 from ptychodus.api.constants import LengthUnit, format_length
 from ptychodus.api.files import FileFormat
-from ptychodus.api.probe import ProbeSizeMetrics
+from ptychodus.api.probe_metrics import ProbeSizeMetrics
 from ptychodus.api.propagate import PropagatedWavefield, intensity
 from ptychodus.api.typing import NumberArrayType, RealArrayType
 

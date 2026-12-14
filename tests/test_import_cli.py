@@ -158,9 +158,12 @@ def test_a_prepared_directory_without_options_imports_only_its_data(
     _main(monkeypatch, 'prepared', prepared, '--storage-root', root, '--label', 'scan 7')
 
     diffraction_uuid, product_uuid = _printed_uuids(capsys)
-    assert _manifest(root, ResourceKind.DIFFRACTION, diffraction_uuid).label == 'scan 7'  # type: ignore[union-attr]
+    diffraction = _manifest(root, ResourceKind.DIFFRACTION, diffraction_uuid)
+    assert isinstance(diffraction, DiffractionManifest)
+    assert diffraction.label == 'scan 7'
     product = _manifest(root, ResourceKind.PRODUCT, product_uuid)
-    assert product.files == {'product': 'product.h5'}  # type: ignore[union-attr]
+    assert isinstance(product, ProductManifest)
+    assert product.files == {'product': 'product.h5'}
 
 
 def test_malformed_options_import_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -14,36 +14,39 @@ from __future__ import annotations
 
 import math
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy
 import yaml
 
-from ptychodus.api.affine import AffineFitResult, estimate_affine_transform
-from ptychodus.api.accumulate import AssemblyMomentAccumulator
-from ptychodus.api.assemble import AssembledDiffractionData, assemble_dataset
+from ptychodus.api.affine import AffineFitResult, estimate_refinement_affine
+from ptychodus.api.accumulate import AssemblyMomentAccumulator, DiffractionMoments
+from ptychodus.api.assemble import assemble_dataset
 from ptychodus.api.constants import energy_eV_to_wavelength_m
 from ptychodus.api.diffraction import BadPixels, CropRegion
 from ptychodus.api.geometry import PixelGeometry
 from ptychodus.api.io import StandardFileLayout, save_product
-from ptychodus.api.propagate import compute_magnification
+from ptychodus.api.propagate import ExitWavePropagation, compute_magnification
 from ptychodus.api.object import (
-    LayerFillMode,
     Object,
     ObjectGeometry,
     compute_object_geometry,
     compute_uniform_layer_spacing_m,
+    resample_object_layers,
     resample_object_to_pixel_size,
-    resize_object_layers,
 )
 from ptychodus.api.plugins import PluginRegistry
-from ptychodus.api.preprocess.diffraction import DiffractionPrepPipeline, FilterValuesStep
-from ptychodus.api.probe import ProbeGeometry, ProbeEnsemble, resample_probe_ensemble
+from ptychodus.api.preprocess.diffraction import (
+    BinningStep,
+    DiffractionPrepPipeline,
+    FilterValuesStep,
+)
+from ptychodus.api.probe import ProbeGeometry, ProbeEnsemble, fit_probe_ensemble
 from ptychodus.api.probe_positions import ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
 from ptychodus.api.reconstruct import prepare_reconstruct_input
-from ptychodus.api.simulate.object import generate_uniform_object
+from ptychodus.api.simulate.object import generate_layers, generate_uniform_object
 from ptychodus.api.simulate.probe import (
     generate_coherent_probe_modes,
     generate_fresnel_zone_plate_probe,
@@ -56,6 +59,7 @@ from ptychodus.cli import CancellationToken
 from ptychodus.cli._reconstruct_common import (
     estimate_incident_beam_from_assembled_data,
     generate_average_pattern_initial_probe,
+    get_simulated_intensity_binning_factor,
     invalid_count_threshold,
     resolve_flag,
     estimate_focus_object_distance_m,
@@ -120,7 +124,9 @@ def _estimate_and_write_affine_fit(
     measured: ProbePositionSequence,
     reconstructed: ProbePositionSequence,
     *,
+    object_pixel_size_m: float,
     seed: int,
+    min_refinement_px: float = 0.01,
 ) -> None:
     """Fit this scan's own affine transform, if its positions were refined at all.
 
@@ -130,29 +136,17 @@ def _estimate_and_write_affine_fit(
     scanner calibration on their own.
 
     A failure here must not cost a finished reconstruction, so every way the fit can
-    refuse -- too few matched points, collinear geometry, no consensus model -- is logged
-    and dropped. ``product.h5`` is already on disk by this point.
+    refuse is dropped, and ``product.h5`` is already on disk by this point. Displacements
+    up to `min_refinement_px` object pixels count as no refinement.
     """
-    displacement_m = numpy.hypot(
-        numpy.asarray(reconstructed.get_coordinates_x_m())
-        - numpy.asarray(measured.get_coordinates_x_m()),
-        numpy.asarray(reconstructed.get_coordinates_y_m())
-        - numpy.asarray(measured.get_coordinates_y_m()),
+    fit = estimate_refinement_affine(
+        measured,
+        reconstructed,
+        min_refinement_m=min_refinement_px * object_pixel_size_m,
+        rng=numpy.random.default_rng(seed),
     )
 
-    if not numpy.any(displacement_m > 0.0):
-        # Position correction was off, so the refined positions are the measured ones and
-        # the fit could only return the identity. Writing that would assert a calibration
-        # this scan never measured.
-        logger.debug('Positions were not refined; skipping the affine fit.')
-        return
-
-    try:
-        fit = estimate_affine_transform(
-            [(measured, reconstructed)], rng=numpy.random.default_rng(seed)
-        )
-    except (ValueError, RuntimeError) as exc:
-        logger.warning('No affine fit for this scan: %s', exc)
+    if fit is None:
         return
 
     affine_file = output_directory / 'affine_fit.yaml'
@@ -164,13 +158,14 @@ def _build_initial_probe(
     settings: BatchSettings,
     registry: PluginRegistry,
     probe_geometry: ProbeGeometry,
-    assembled_data: AssembledDiffractionData,
+    moments: DiffractionMoments,
     *,
+    detector_pixel_geometry: PixelGeometry,
     photon_wavelength_m: float,
     detector_distance_m: float,
     num_positions: int,
     rng: numpy.random.Generator,
-    far_field: bool,
+    exit_wave_propagation: ExitWavePropagation,
     focus_object_distance_m: float,
     probe_photon_count: float,
 ) -> ProbeEnsemble:
@@ -183,10 +178,11 @@ def _build_initial_probe(
             generate_average_pattern_initial_probe(
                 logger,
                 probe_geometry,
-                assembled_data,
+                moments,
+                detector_pixel_geometry=detector_pixel_geometry,
                 photon_wavelength_m=photon_wavelength_m,
                 detector_distance_m=detector_distance_m,
-                far_field=far_field,
+                exit_wave_propagation=exit_wave_propagation,
                 focus_object_distance_m=focus_object_distance_m,
                 probe_photon_count=probe_photon_count,
             )
@@ -204,7 +200,7 @@ def _build_initial_probe(
                     # The displacement the product states, in the probe's frame.
                     defocus_distance_m=-focus_object_distance_m,
                 ),
-                far_field=far_field,
+                exit_wave_propagation=exit_wave_propagation,
                 photon_wavelength_m=photon_wavelength_m,
                 defocus_distance_m=-focus_object_distance_m,
             ).get_array(),
@@ -217,11 +213,11 @@ def _build_initial_probe(
         logger.info('Reading the initial probe from %s', file_path)
         reader = registry.probe_file_readers.get_strategy_by_name(initial.probe_from_file.file_type)
 
-        # Resampled against *this* scan's geometry rather than once for the run: the
-        # probe pitch follows the wavelength and detector distance, and both are resolved
-        # per scan. A no-op whenever they agree, and it is what lets a warm start come
-        # from a reconstruction done at a different resolution.
-        probes = resample_probe_ensemble(reader.read(file_path), probe_geometry)
+        # Fitted to *this* scan's geometry rather than once for the run: the probe pitch
+        # follows the wavelength and detector distance, and both are resolved per scan.
+        # A no-op whenever they agree, and it is what lets a warm start come from a
+        # reconstruction done at a different resolution or on a different crop.
+        probes = fit_probe_ensemble(reader.read(file_path), probe_geometry)
 
     probe = probes.get_mean_probe()
 
@@ -244,26 +240,22 @@ def _build_initial_object(
     object_geometry: ObjectGeometry,
     mean_amplitude_transmission: float,
 ) -> Object:
-    """The starting object: uniformly absorbing, or one file shared by every scan."""
+    """The starting object: uniformly absorbing, or one file shared by every scan.
+
+    Either is resliced onto the requested layers with the layer product preserved, so the
+    whole stack transmits what the patterns imply, or what the warm start was
+    reconstructed with, however many layers it is split into.
+    """
     initial = settings.initial_object
-    num_slices = initial.num_slices
-    thickness_m = initial.object_thickness_m or 0.0
-    layer_spacing_m = compute_uniform_layer_spacing_m(thickness_m, num_slices)
+    layer_spacing_m = compute_uniform_layer_spacing_m(
+        initial.total_thickness_m or 0.0, initial.num_layers
+    )
 
     if initial.object_source == 'simulated':
         # Uniform and zero phase: a guess that asserts no structure, but carries the
         # mean transmission the patterns imply so the exit wave predicts their detector sums.
-        object_ = generate_uniform_object(object_geometry, amplitude=mean_amplitude_transmission)
-
-        if num_slices > 1:
-            object_ = resize_object_layers(
-                object_,
-                num_slices,
-                fill_mode=LayerFillMode.EDGE,
-                layer_spacing_m=layer_spacing_m,
-            )
-
-        return object_
+        uniform = generate_uniform_object(object_geometry, amplitude=mean_amplitude_transmission)
+        return generate_layers(uniform, layer_spacing_m)
 
     file_path = initial.object_from_file.file_path
     assert file_path is not None  # the settings model requires it for "file"
@@ -271,8 +263,9 @@ def _build_initial_object(
     reader = registry.object_file_readers.get_strategy_by_name(initial.object_from_file.file_type)
     source = reader.read(file_path)
 
-    # A file recording its own sampling and center keeps them, so the pixel size can be
-    # reconciled below; one recording neither is taken to be sampled the way this scan is.
+    # A file recording its own sampling, center and depths keeps them, so each can be
+    # reconciled below; one recording none is taken to be sampled the way this scan is,
+    # its layers spread over the depth this run asked for.
     try:
         source_pixel_geometry = source.get_pixel_geometry()
     except ValueError:
@@ -283,24 +276,24 @@ def _build_initial_object(
     except ValueError:
         source_center = object_geometry.get_center()
 
+    source_layer_spacing_m = (
+        list(source.layer_spacing_m)
+        if source.get_total_thickness_m() > 0.0
+        else compute_uniform_layer_spacing_m(initial.total_thickness_m or 0.0, source.num_layers)
+    )
+
     object_ = Object(
         array=source.get_array(),
         pixel_geometry=source_pixel_geometry,
         center=source_center,
-        # The file's own layer count, spread over the depth this run asked for.
-        layer_spacing_m=compute_uniform_layer_spacing_m(thickness_m, source.num_layers),
+        layer_spacing_m=source_layer_spacing_m,
     )
     object_ = resample_object_to_pixel_size(object_, object_geometry.get_pixel_geometry())
 
-    # VACUUM, not EDGE: it is the only fill leaving the layer product unchanged, so a
-    # warm start keeps the total transmission it was reconstructed with when that is
-    # spread across more slices than it arrived with.
-    return resize_object_layers(
-        object_,
-        num_slices,
-        fill_mode=LayerFillMode.VACUUM,
-        layer_spacing_m=layer_spacing_m,
-    )
+    # Unwrapped, since a reconstructed phase may wrap and dividing a wrapped phase among
+    # new layers would hand each a fraction of every 2 pi jump. A file already on the
+    # requested grid is returned as it is.
+    return resample_object_layers(object_, layer_spacing_m, unwrap_phase_rad=True)
 
 
 def reconstruct_one_scan(
@@ -346,17 +339,18 @@ def reconstruct_one_scan(
         level=logging.DEBUG,
     )
 
-    far_field = resolve_flag(
+    exit_wave_propagation = resolve_flag(
         logger,
-        'Far field',
-        overrides.far_field,
-        metadata.far_field,
-        True,
-        'metadata_overrides.far_field',
+        'Exit-wave propagation',
+        overrides.exit_wave_propagation,
+        metadata.exit_wave_propagation,
+        ExitWavePropagation.FRAUNHOFER,
+        'metadata_overrides.exit_wave_propagation',
         level=logging.DEBUG,
     )
     # The one statement of the defocus. Near field needs it now, for the probe geometry;
-    # far field estimates an unstated one per scan, so a drifting defocus is followed.
+    # Fraunhofer and the Fresnel transform estimate an unstated one per scan, so a
+    # drifting defocus is followed.
     focus_source = 'metadata_overrides.focus_object_distance_m'
     stated_focus_object_distance_m = resolve_stated_focus_object_distance_m(
         logger,
@@ -367,7 +361,7 @@ def reconstruct_one_scan(
     )
     focus_object_distance_m = 0.0
 
-    if not far_field:
+    if exit_wave_propagation.is_near_field:
         focus_object_distance_m = require_near_field_focus_object_distance_m(
             stated_focus_object_distance_m, source=focus_source
         )
@@ -396,8 +390,18 @@ def reconstruct_one_scan(
         )
     )
 
-    # Accumulated as the arrays land, so the beam estimate below costs no second pass.
-    assembly_moments = AssemblyMomentAccumulator()
+    # A probe read from a file uses no focus, so none is estimated for it. Deciding before
+    # assembly lets the patterns be binned for the parallax as they land.
+    estimates_defocus = (
+        not exit_wave_propagation.is_near_field
+        and stated_focus_object_distance_m is None
+        and settings.initial_probe.probe_source != 'file'
+    )
+    # Accumulated as the arrays land, so the beam and defocus estimates below cost no
+    # second pass.
+    assembly_moments = AssemblyMomentAccumulator(
+        binning=BinningStep(bin_size_x=4, bin_size_y=4) if estimates_defocus else None
+    )
     assembled_data = assemble_dataset(
         raw_dataset,
         pipeline,
@@ -437,41 +441,51 @@ def reconstruct_one_scan(
         )
 
     photon_wavelength_m = energy_eV_to_wavelength_m(photon_energy_eV)
-    if far_field:
-        probe_geometry = ProbeGeometry.from_far_field(
-            assembled_data.get_pixel_geometry(),
-            assembled_data.get_image_extent(),
-            wavelength_m=photon_wavelength_m,
-            distance_m=detector_distance_m,
-        )
-    else:
-        magnification = compute_magnification(detector_distance_m, focus_object_distance_m)
+    magnification = compute_magnification(detector_distance_m, focus_object_distance_m)
+
+    if exit_wave_propagation.is_near_field:
         logger.debug('Magnification: %g', magnification)
-        probe_geometry = ProbeGeometry.from_near_field(
+
+    # The pattern grid, which the defocus estimate bins against, and the wave grid the
+    # probe is built on, the binning factor times finer.
+    pattern_probe_geometry, probe_geometry = (
+        ProbeGeometry.from_detector(
             assembled_data.get_pixel_geometry(),
             assembled_data.get_image_extent(),
+            exit_wave_propagation=exit_wave_propagation,
+            wavelength_m=photon_wavelength_m,
+            detector_distance_m=detector_distance_m,
             magnification=magnification,
+            binning_factor=factor,
         )
+        for factor in (1, get_simulated_intensity_binning_factor(resolved))
+    )
 
     object_geometry = compute_object_geometry(
         positions, probe_geometry, padding_px=settings.initial_object.object_padding_px
     )
 
-    if far_field and stated_focus_object_distance_m is None:
-        focus_object_distance_m = estimate_focus_object_distance_m(
+    incident_beam = estimate_incident_beam_from_assembled_data(
+        assembled_data, positions, assembly_moments=assembly_moments
+    )
+
+    if estimates_defocus:
+        focus_object_distance_m, _ = estimate_focus_object_distance_m(
             logger,
             assembled_data,
             positions,
             object_geometry,
-            probe_geometry,
+            pattern_probe_geometry,
             photon_wavelength_m=photon_wavelength_m,
             detector_distance_m=detector_distance_m,
             source=focus_source,
+            moments=incident_beam.moments,
+            window_geometry=probe_geometry,
         )
-
-    incident_beam = estimate_incident_beam_from_assembled_data(
-        assembled_data, positions, assembly_moments=assembly_moments
-    )
+        # The binned patterns served only the estimate; they need not outlive it.
+        incident_beam = replace(
+            incident_beam, moments=incident_beam.moments.without_binned_patterns()
+        )
     probe_photon_count = (
         incident_beam.incident_photon_count
         if overrides.probe_photon_count is None
@@ -482,12 +496,13 @@ def reconstruct_one_scan(
         settings,
         registry,
         probe_geometry,
-        assembled_data,
+        incident_beam.moments,
+        detector_pixel_geometry=assembled_data.get_pixel_geometry(),
         photon_wavelength_m=photon_wavelength_m,
         detector_distance_m=detector_distance_m,
         num_positions=len(positions),
         rng=rng,
-        far_field=far_field,
+        exit_wave_propagation=exit_wave_propagation,
         focus_object_distance_m=focus_object_distance_m,
         probe_photon_count=probe_photon_count,
     )
@@ -511,7 +526,7 @@ def reconstruct_one_scan(
             comments=request.text,
             detector_distance_m=detector_distance_m,
             focus_object_distance_m=focus_object_distance_m,
-            far_field=far_field,
+            exit_wave_propagation=exit_wave_propagation,
             photon_energy_eV=photon_energy_eV,
             probe_photon_count=probe_photon_count,
             exposure_time_s=float(metadata.exposure_time_s or 0.0),
@@ -536,7 +551,12 @@ def reconstruct_one_scan(
     settings_file.write_text(settings_text)
 
     final_product = run_reconstruction(
-        logger, resolved, reconstruct_input, output_directory, cancellation=cancellation
+        logger,
+        resolved,
+        reconstruct_input,
+        output_directory,
+        cancellation=cancellation,
+        save_images=settings.misc.save_images,
     )
 
     if final_product is None:
@@ -548,6 +568,10 @@ def reconstruct_one_scan(
         # index-match the refined positions coming back out.
         reconstruct_input.product.probe_positions,
         final_product.probe_positions,
+        object_pixel_size_m=min(
+            final_product.object_.get_pixel_geometry().width_m,
+            final_product.object_.get_pixel_geometry().height_m,
+        ),
         seed=settings.misc.seed,
     )
     return True

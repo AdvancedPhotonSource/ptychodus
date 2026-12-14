@@ -36,6 +36,8 @@ class ProbePositionsSettings(Observable, Observer):
             'NumberOfPointsToDiscardAtEnd', 0, minimum=0
         )
 
+        self.discard_i0 = self._group.create_boolean_parameter('DiscardI0', False)
+
         self.expand_bbox = self._group.create_boolean_parameter('ExpandBoundingBox', False)
         self.expand_bbox_xmin_m = self._group.create_real_parameter(
             'ExpandedBoundingBoxMinimumXInMeters', -5e-7

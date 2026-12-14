@@ -12,12 +12,8 @@ import numpy.typing
 import scipy.fft
 from scipy.ndimage import binary_erosion, gaussian_filter
 from scipy.signal.windows import tukey
-from skimage.metrics import (
-    normalized_mutual_information,
-    peak_signal_noise_ratio,
-    structural_similarity,
-)
 from skimage.registration import phase_cross_correlation
+# skimage.metrics loads ~0.2 s of submodules, so the functions that use it import it.
 
 from .typing import (
     BooleanArrayType,
@@ -1384,6 +1380,8 @@ def compute_peak_signal_to_noise_ratio(
     if not effective_range > 0.0:
         return float('nan')
 
+    from skimage.metrics import peak_signal_noise_ratio
+
     with numpy.errstate(divide='ignore'):  # identical arrays divide by a zero error
         return float(peak_signal_noise_ratio(reference, test, data_range=effective_range))
 
@@ -1408,6 +1406,8 @@ def compute_structural_similarity(
 
     if not effective_range > 0.0:
         return float('nan')
+
+    from skimage.metrics import structural_similarity
 
     return float(structural_similarity(reference, test, data_range=effective_range))
 
@@ -1437,6 +1437,8 @@ def compute_normalized_mutual_information(
 
     if not numpy.ptp(reference) > relative_range_floor * numpy.max(numpy.abs(reference)):
         return float('nan')
+
+    from skimage.metrics import normalized_mutual_information
 
     return float(normalized_mutual_information(reference, test, bins=bins))
 
@@ -1505,6 +1507,8 @@ def compute_pixelwise_metrics(
     if min(reference.shape) < 7 or not effective_range > 0.0:
         similarity = float('nan')
     else:
+        from skimage.metrics import structural_similarity
+
         _, similarity_map = structural_similarity(
             reference, test, data_range=effective_range, full=True
         )

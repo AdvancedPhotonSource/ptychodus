@@ -36,7 +36,6 @@ from ptychodus.api.diffraction import (
     SimpleDiffractionDataset,
 )
 from ptychodus.api.geometry import ImageExtent, PixelGeometry
-from ptychodus.api.plugins import PluginRegistry
 from ptychodus.api.probe_positions import (
     ProbePosition,
     ProbePositionFileReader,
@@ -44,7 +43,7 @@ from ptychodus.api.probe_positions import (
     ProbePositionSequence,
 )
 
-from .h5_diffraction_file import H5DiffractionFileTreeBuilder, H5DiffractionPatternArray
+from ..h5_diffraction_file import H5DiffractionFileTreeBuilder, H5DiffractionPatternArray
 
 logger = logging.getLogger(__name__)
 
@@ -268,14 +267,3 @@ class APS12IDPositionFileReader(ProbePositionFileReader):
                 for index, (x_m, y_m) in enumerate(positions_m)
             ]
         )
-
-
-def register_plugins(registry: PluginRegistry) -> None:
-    registry.diffraction_file_readers.register_plugin(
-        APS12IDDiffractionFileReader(),
-        simple_name='APS_PtychoSAXS',
-    )
-    registry.probe_position_file_readers.register_plugin(
-        APS12IDPositionFileReader(),
-        simple_name='APS_PtychoSAXS',
-    )

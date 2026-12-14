@@ -7,7 +7,11 @@ from ptychodus.api.constants import energy_eV_to_wavelength_m
 from ptychodus.api.geometry import GeometryNotDefinedError, ImageExtent, PixelGeometry
 from ptychodus.api.object import ObjectGeometry, ObjectGeometryProvider, compute_object_geometry
 from ptychodus.api.probe import ProbeGeometry, ProbeGeometryProvider
-from ptychodus.api.propagate import ProductGeometry, compute_product_geometry
+from ptychodus.api.propagate import (
+    ExitWavePropagation,
+    ProductGeometry,
+    compute_product_geometry,
+)
 from ptychodus.api.probe_positions import ProbePosition
 from ptychodus.api.scattering.geometry import ScatteringGeometry
 
@@ -109,7 +113,7 @@ class ProductGeometryProvider(ProbeGeometryProvider, ObjectGeometryProvider, Obs
             exposure_time_s=self._metadata_item.exposure_time_s.get_value(),
             detector_distance_m=self._metadata_item.detector_distance_m.get_value(),
             focus_object_distance_m=self._metadata_item.focus_object_distance_m.get_value(),
-            far_field=self._metadata_item.far_field.get_value(),
+            exit_wave_propagation=self._metadata_item.get_exit_wave_propagation(),
             detector_extent=self._detector_extent,
             detector_pixel_geometry=self._detector_pixel_geometry,
         )
@@ -135,8 +139,8 @@ class ProductGeometryProvider(ProbeGeometryProvider, ObjectGeometryProvider, Obs
         return self._metadata_item.detector_distance_m.get_value()
 
     @property
-    def far_field(self) -> bool:
-        return self._metadata_item.far_field.get_value()
+    def exit_wave_propagation(self) -> ExitWavePropagation:
+        return self._metadata_item.get_exit_wave_propagation()
 
     @property
     def focus_object_distance_m(self) -> float:
@@ -164,13 +168,13 @@ class ProductGeometryProvider(ProbeGeometryProvider, ObjectGeometryProvider, Obs
 
     @property
     def exit_wave_propagation_distance_m(self) -> float:
-        if self.far_field:
+        if not self.exit_wave_propagation.is_near_field:
             return self.detector_distance_m
 
         return self.get_derived_values().object_plane_propagation_distance_m
 
     def get_object_plane_pixel_geometry(self) -> PixelGeometry:
-        """Sample-plane sampling implied by the detector and the declared regime.
+        """Sample-plane sampling implied by the detector and the declared propagation.
 
         See :attr:`ProductGeometry.object_plane_pixel_geometry`.
 

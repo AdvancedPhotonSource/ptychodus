@@ -4,7 +4,9 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import cast, overload, TypeVar
+from typing import cast, overload, Final, TypeVar
+import logging
+import math
 
 import numpy
 
@@ -12,6 +14,26 @@ from .files import FileReader, FileWriter
 from .interpolate import interpolate_at_indexes, match_at_indexes
 from .typing import BooleanArrayType, IntegerArrayType, RealArrayType
 
+
+logger = logging.getLogger(__name__)
+
+# Stride for line-major scan indexes: a point on scan line `line`, at column `column`
+# within that line, is numbered `line * RASTER_LINE_INDEX_STRIDE + column`.
+#
+# Flattening a raster by running count instead ties the numbering to how many points
+# each side of the pairing happens to hold. A fly scan drives the positioner over more
+# points per line than the detector records, so a running count numbers the same physical
+# point differently in the two files and the association slides by the surplus, one line's
+# worth at a time, without ever failing to find a match. Line-major numbering names the
+# point rather than counting arrivals, so the two agree by construction: surplus commanded
+# points simply go unclaimed, a short line claims fewer, and a detector line past the end
+# of the positioner record falls outside the position range.
+#
+# The stride bounds the points per line, and a scan line of a million points is not
+# reachable at any dwell time an instrument runs. Readers that adopt this numbering must
+# share this value and reject a line that reaches it, since a longer line would run into
+# the next line's numbers.
+RASTER_LINE_INDEX_STRIDE: Final = 1_000_000
 
 _ArrayT = TypeVar('_ArrayT', bound=numpy.ndarray)
 
@@ -85,7 +107,8 @@ class ProbePositionSequence(Sequence[ProbePosition]):
         self._coordinates_m = numpy.reshape(coordinates_m, (-1, 2))
         # All-or-nothing invariant: either every input point supplies i0
         # or none of them do. A mix indicates a reader bug; refuse the input so it surfaces
-        # immediately rather than silently degrading downstream weighting.
+        # immediately rather than silently degrading downstream weighting. Invalid readings
+        # are bad data rather than a bad reader, so they discard the I0 instead.
         num_points = len(indexes)
         if len(i0_values) == 0:
             self._i0: RealArrayType | None = None
@@ -94,11 +117,14 @@ class ProbePositionSequence(Sequence[ProbePosition]):
             bad = ~numpy.isfinite(counts_array) | (counts_array < 0.0)
             if bad.any():
                 first = int(numpy.argmax(bad))
-                raise ValueError(
-                    'ProbePositionSequence requires finite non-negative i0; '
-                    f'got {counts_array[first]!r} at point index {indexes[first]}.'
+                logger.warning(
+                    f'{numpy.count_nonzero(bad)} of {num_points} I0 readings are not finite and'
+                    f' non-negative, the first {counts_array[first]!r} at scan index'
+                    f' {indexes[first]}; I0 is discarded, so beam decay goes uncorrected.'
                 )
-            self._i0 = counts_array
+                self._i0 = None
+            else:
+                self._i0 = counts_array
         else:
             raise ValueError(
                 'ProbePositionSequence requires i0 on every point or none; '
@@ -110,6 +136,17 @@ class ProbePositionSequence(Sequence[ProbePosition]):
         seq._indexes = self._indexes.copy()
         seq._coordinates_m = self._coordinates_m.copy()
         seq._i0 = None if self._i0 is None else self._i0.copy()
+        return seq
+
+    def without_i0(self) -> ProbePositionSequence:
+        """Return these probe positions without their I0 readings.
+
+        The backing arrays are shared, which is safe because this class exposes no mutators.
+        """
+        seq = ProbePositionSequence()
+        seq._indexes = self._indexes
+        seq._coordinates_m = self._coordinates_m
+        seq._i0 = None
         return seq
 
     @overload
@@ -162,7 +199,7 @@ class ProbePositionSequence(Sequence[ProbePosition]):
         return _read_only(self._coordinates_m[:, -2])
 
     def get_i0(self) -> RealArrayType | None:
-        """Return the per-position I0 readings, or ``None`` when the reader recorded none.
+        """Return the per-position I0 readings, or ``None`` when none were recorded or valid.
 
         The all-or-nothing invariant guaranteed at construction means the returned array,
         when non-None, is fully populated and 1:1 aligned with the index / coordinate arrays.
@@ -247,6 +284,26 @@ class ProbePositionFileReader(FileReader[ProbePositionSequence]):
 
 class ProbePositionFileWriter(FileWriter[ProbePositionSequence]):
     """Plugin interface for writing probe position files."""
+
+
+def select_central_positions(
+    positions: ProbePositionSequence, max_positions: int
+) -> IntegerArrayType:
+    """The rows of *positions* inside a box centred on the scan holding about *max_positions*.
+
+    The box has the scan's aspect ratio and the fraction ``max_positions / len(positions)``
+    of its bounding area, so a uniformly sampled scan keeps its spacing; a strided subset
+    would widen it. Every row is kept when *max_positions* reaches the number of positions.
+    """
+    num_positions = len(positions)
+
+    if max_positions >= num_positions:
+        return numpy.arange(num_positions)
+
+    xy = numpy.column_stack((positions.get_coordinates_x_m(), positions.get_coordinates_y_m()))
+    centre = 0.5 * (xy.min(axis=0) + xy.max(axis=0))
+    half = 0.5 * (xy.max(axis=0) - xy.min(axis=0)) * math.sqrt(max_positions / num_positions)
+    return numpy.flatnonzero(numpy.all(numpy.abs(xy - centre) <= half, axis=1))
 
 
 def calculate_probe_positions_geometry(

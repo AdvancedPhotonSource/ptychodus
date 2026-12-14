@@ -289,3 +289,44 @@ class ByteUnit(Enum):
 def format_bytes(nbytes: int) -> str:
     """Render a byte count in the largest unit that keeps it at or above one, e.g. "4.10 GB"."""
     return ByteUnit.from_bytes(nbytes).format(nbytes)
+
+
+def format_exact(value: Decimal) -> str:
+    """Render *value* with every digit it holds and no trailing zeros.
+
+    Positional when ``1e-4 <= |value| < 1e16``, otherwise scientific with a lowercase
+    ``e`` and a signed exponent of at least two digits, as in ``1e-05`` and ``2.5e+20``:
+    the thresholds and exponent style of ``repr(float)``, without the ``.0`` that repr
+    gives an integral float. A zero of either sign is ``0``, and a non-finite value is
+    ``str(value)``. Built from the digits themselves rather than through the decimal
+    context, so no precision setting rounds them.
+    """
+    if not value.is_finite():
+        return str(value)
+
+    if value.is_zero():
+        return '0'
+
+    sign, digit_tuple, exponent = value.as_tuple()
+    assert isinstance(exponent, int)  # finite
+    digits = ''.join(map(str, digit_tuple))
+    stripped = digits.rstrip('0')
+    exponent += len(digits) - len(stripped)
+    digits = stripped
+    # The power of ten of the leading digit, as Decimal.adjusted() reports it.
+    adjusted = exponent + len(digits) - 1
+    prefix = '-' if sign else ''
+
+    if adjusted < -4 or adjusted >= 16:
+        mantissa = digits[0] if len(digits) == 1 else f'{digits[0]}.{digits[1:]}'
+        return f'{prefix}{mantissa}e{adjusted:+03d}'
+
+    if exponent >= 0:
+        return f'{prefix}{digits}{"0" * exponent}'
+
+    point = len(digits) + exponent
+
+    if point > 0:
+        return f'{prefix}{digits[:point]}.{digits[point:]}'
+
+    return f'{prefix}0.{"0" * -point}{digits}'

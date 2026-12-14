@@ -36,7 +36,6 @@ import logging
 import signal
 import sys
 
-import ptychodus
 from ptychodus.api.exit_codes import ExitCode
 from ptychodus.api.io import StandardFileLayout
 from ptychodus.api.plugins import Plugin, PluginCatalog, PluginRegistry
@@ -45,7 +44,13 @@ from ptychodus.api.reconstruct import (
     TrainableReconstructor,
     TrainOutput,
 )
-from ptychodus.cli import DirectoryType, add_log_level_argument, configure_logging, open_action_log
+from ptychodus.cli import (
+    DirectoryType,
+    add_log_level_argument,
+    add_version_argument,
+    configure_logging,
+    open_action_log,
+)
 from ptychodus.cli._launch import (
     environment_node_count,
     environment_rank,
@@ -167,12 +172,7 @@ def _build_parser(registry: PluginRegistry) -> argparse.ArgumentParser:
         help='Check the inputs, options and launch, and report them, without training.',
     )
     add_log_level_argument(parser)
-    parser.add_argument(
-        '-v',
-        '--version',
-        action='version',
-        version=ptychodus.VERSION_STRING,
-    )
+    add_version_argument(parser)
     return parser
 
 

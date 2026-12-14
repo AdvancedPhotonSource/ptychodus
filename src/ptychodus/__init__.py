@@ -13,7 +13,10 @@ __all__ = [
     'model',
     'view',
     'controller',
+    'PROGRAM_NAME',
     'VERSION_STRING',
+    '__version__',
 ]
 
-VERSION_STRING: Final[str] = f'Ptychodus ({__version__})'
+PROGRAM_NAME: Final[str] = 'ptychodus'
+VERSION_STRING: Final[str] = f'{PROGRAM_NAME} {__version__}'
