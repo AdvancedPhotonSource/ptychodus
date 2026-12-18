@@ -162,7 +162,7 @@ metadata_overrides:
 
 ## Reconstructing With pty-chi
 
-pty-chi is currently the only library with a Fresnel-transform and an angular-spectrum forward model, so it is the only one that acts on the declaration. cdtools refuses anything but Fraunhofer; the others reconstruct with a Fraunhofer forward model, which fails as a poor image rather than as an error.
+pty-chi has a Fresnel-transform and an angular-spectrum forward model, and ptychodus-torch's spectral refinement acts on the declaration as the `spectral` generator does; they are the libraries that do. cdtools refuses anything but Fraunhofer; the others reconstruct with a Fraunhofer forward model, which fails as a poor image rather than as an error.
 
 Nothing below is configured by hand. The product resolves it all on the way into the library, and a value you set that contradicts the product is reported rather than silently honoured.
 

@@ -141,6 +141,26 @@ Retune pty-chi's epochs without touching the scan:
 pvput ptychodus:control '{"command": "configure", "args": "{\"reconstruction\": {\"options\": {\"task\": {\"reconstructor_options\": {\"num_epochs\": 20}}}}}"}'
 ```
 
+(stream-refinement)=
+
+## Refinement
+
+Set `refinement`, in the same shape as `reconstruction`, to refine each finished scan's final estimate before it is published, stored and reconstructed from. The [GPU spectral refinement](initial_guesses.md#spectral-refinement-on-a-gpu) is the one it is meant for:
+
+```yaml
+refinement:
+  library: ptychodus-torch
+  algorithm: spectral
+  options:
+    compile: dynamic
+```
+
+- **Final estimates only.** Periodic estimates, which see the moments alone, are published as estimated.
+- **The estimate's probe as given**, whatever defocus estimate produced it: the defocus chain's fallbacks already make it the best available.
+- **In the stream's process**, on the worker thread, so the final estimate is published once, refined, and its publish waits for the refinement: under a second on a GPU, plus about 8 s of imports and the first compilation on the processor's first scan. `dynamic` compiles once for every canvas, which changes with every scan.
+- **A failure keeps the estimate**, logged and counted in `num_worker_errors`; a CUDA out-of-memory error while a reconstruction holds the same GPU is one.
+- **Changed through `configure`**, as `reconstruction` is, without discarding the scan in progress; `null` turns it off. An algorithm that needs a trained model cannot refine.
+
 ## Demonstration with fly001
 
 The fly001 example scan (an APS Velociprobe fly scan) is not shipped with ptychodus; the paths below are placeholders for a local copy.
@@ -184,7 +204,7 @@ output_directory: /path/to/storage
 campaign_label: fly001 demo
 ```
 
-The other keys keep their defaults: maps (`bad_pixels_file`, `background_file`, `flat_field_file`, each `{file_path, file_type}`), `pipeline` steps, detector-sum bounds (`total_counts_lower_bound`, `total_counts_upper_bound`), `index_offset`, `i0_name` and `i0_photons_per_count`, `focus_object_distance_m` (the negated probe defocus, which each scan's parallax measures while it is unset and an explicit value, 0 included, skips), `defocus_estimate` (`parallax`, the default, uses the parallax alone; `autofocus` refines each scan's final defocus from all its patterns, while periodic estimates, which see moments only, use the parallax), `reconstruction` and `trained_model_file` (see {ref}`stream-reconstruction`), parallax thresholds, `unpaired_retention_s`, `num_frames_per_block`, `consumer_queue_size` and `queue_warning_frames`.
+The other keys keep their defaults: maps (`bad_pixels_file`, `background_file`, `flat_field_file`, each `{file_path, file_type}`), `pipeline` steps, detector-sum bounds (`total_counts_lower_bound`, `total_counts_upper_bound`), `index_offset`, `i0_name` and `i0_photons_per_count`, `focus_object_distance_m` (the negated probe defocus, which each scan's parallax measures while it is unset and an explicit value, 0 included, skips), `defocus_estimate` (`parallax`, the default, uses the parallax alone; `autofocus` refines each scan's final defocus from all its patterns, while periodic estimates, which see moments only, use the parallax), `reconstruction` and `trained_model_file` (see {ref}`stream-reconstruction`), `refinement` (see {ref}`stream-refinement`), parallax thresholds, `unpaired_retention_s`, `num_frames_per_block`, `consumer_queue_size` and `queue_warning_frames`.
 
 ### Run
 

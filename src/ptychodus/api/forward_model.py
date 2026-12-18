@@ -427,8 +427,11 @@ def compute_probe_consistency(
     return _correlate(mean_pattern[good_pixels], predicted[good_pixels])
 
 
-def warn_if_probe_inconsistent(consistency: float, *, minimum: float) -> None:
-    """Log the probe's consistency with the mean pattern, and warn below *minimum*."""
+def warn_if_probe_inconsistent(
+    consistency: float, *, minimum: float, logger: logging.Logger = logger
+) -> None:
+    """Log the probe's consistency with the mean pattern, and warn below *minimum*, through
+    *logger*, by default this module's."""
     logger.debug(f'The probe predicts the mean pattern with correlation {consistency:.3f}.')
 
     if consistency < minimum:

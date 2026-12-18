@@ -194,6 +194,8 @@ class StreamConfiguration(BaseModel):
     # Reconstruction; unset, scans are estimated only.
     reconstruction: ReconstructionSelection | None = None
     trained_model_file: Path | None = None
+    # Refinement of each scan's final estimate, in the stream's process; unset, kept as is.
+    refinement: ReconstructionSelection | None = None
 
     # Parallax
     parallax_bin_size_px: int = Field(4, ge=0)
@@ -264,16 +266,17 @@ class StreamConfiguration(BaseModel):
 
     def differs_for_scans(self, other: StreamConfiguration) -> bool:
         """Whether `other` differs in a key a scan depends on, beyond its reconstruction."""
-        reconstruction_keys = {'reconstruction', 'trained_model_file'}
+        reconstruction_keys = {'reconstruction', 'trained_model_file', 'refinement'}
         return self.model_dump(exclude=reconstruction_keys) != other.model_dump(
             exclude=reconstruction_keys
         )
 
     def differs_for_reconstruction(self, other: StreamConfiguration) -> bool:
-        """Whether `other` names another reconstruction or trained model."""
-        return (self.reconstruction, self.trained_model_file) != (
+        """Whether `other` names another reconstruction, trained model or refinement."""
+        return (self.reconstruction, self.trained_model_file, self.refinement) != (
             other.reconstruction,
             other.trained_model_file,
+            other.refinement,
         )
 
     def get_read_region(self) -> CropRegion | None:
@@ -415,13 +418,7 @@ class StreamReconstruction:
 
             return None
 
-        plugin, reconstructor = resolve_reconstructor(
-            registry.reconstructor_libraries, selection.library, selection.algorithm
-        )
-        name = f'{plugin.display_name} {reconstructor.name}'
-        options = apply_options_document(
-            reconstructor.get_default_options(), selection.options, subject=name
-        )
+        name, reconstructor, options = cls._resolve(selection, registry)
 
         if isinstance(reconstructor, TrainableReconstructor):
             if model_file is None:
@@ -436,6 +433,41 @@ class StreamReconstruction:
             raise ValueError(f'{name} takes no trained model; unset trained_model_file.')
 
         return cls(name, reconstructor, options)
+
+    @classmethod
+    def refinement_from_configuration(
+        cls, configuration: StreamConfiguration, registry: PluginRegistry
+    ) -> StreamReconstruction | None:
+        """The refinement `configuration` names, or None when it names none.
+
+        Raises:
+            ValueError: if no installed library or algorithm answers to the names, an option
+                is undeclared or invalid, or the algorithm reconstructs with a trained model.
+        """
+        selection = configuration.refinement
+
+        if selection is None:
+            return None
+
+        name, reconstructor, options = cls._resolve(selection, registry)
+
+        if isinstance(reconstructor, TrainableReconstructor):
+            raise ValueError(f'{name} reconstructs with a trained model; it cannot refine.')
+
+        return cls(name, reconstructor, options)
+
+    @classmethod
+    def _resolve(
+        cls, selection: ReconstructionSelection, registry: PluginRegistry
+    ) -> tuple[str, Reconstructor, BaseModel]:
+        plugin, reconstructor = resolve_reconstructor(
+            registry.reconstructor_libraries, selection.library, selection.algorithm
+        )
+        name = f'{plugin.display_name} {reconstructor.name}'
+        options = apply_options_document(
+            reconstructor.get_default_options(), selection.options, subject=name
+        )
+        return name, reconstructor, options
 
 
 # ---------------------------------------------------------------------------
@@ -1464,6 +1496,7 @@ class ScanPipeline:
         publisher: ScanPublisher,
         *,
         reconstruction: StreamReconstruction | None = None,
+        refinement: StreamReconstruction | None = None,
         acknowledge_trigger: Callable[[], None] = lambda: None,
         read_scan_number: Callable[[], int | None] = lambda: None,
         read_tomography_angle_deg: Callable[[], float | None] = lambda: None,
@@ -1473,6 +1506,7 @@ class ScanPipeline:
         self._publisher = publisher
         self._publish_lock = threading.Lock()
         self._reconstruction = reconstruction
+        self._refinement = refinement
         self._acknowledge_trigger = acknowledge_trigger
         self._read_scan_number = read_scan_number
         self._read_tomography_angle_deg = read_tomography_angle_deg
@@ -1539,6 +1573,14 @@ class ScanPipeline:
         The scan in progress is kept.
         """
         self._reconstruction = reconstruction
+
+    def set_refinement(self, refinement: StreamReconstruction | None) -> None:
+        """Refine the final estimates of the scans finished from now on with `refinement`,
+        or not at all.
+
+        The scan in progress is kept.
+        """
+        self._refinement = refinement
 
     def stop(self, timeout_s: float | None = None) -> None:
         """Finish the scan in progress, store it, and stop the threads.
@@ -1841,6 +1883,34 @@ class ScanPipeline:
         self._num_estimates += 1
         return product
 
+    def _refine(
+        self,
+        label: str,
+        data: AssembledDiffractionData,
+        product: Product,
+        refinement: StreamReconstruction,
+    ) -> Product:
+        """The last product `refinement` yields from the final estimate, with its probe as
+        given; the estimate itself when the refinement fails."""
+        began_s = self._clock()
+
+        try:
+            refined = product
+
+            for output in refinement.reconstructor.reconstruct(
+                prepare_reconstruct_input(data, product), options=refinement.options
+            ):
+                refined = output.product
+        except Exception:
+            self._num_worker_errors += 1
+            logger.exception(
+                f'Refining "{label}" with {refinement.name} failed; keeping its estimate.'
+            )
+            return product
+
+        logger.info(f'Refined "{label}" with {refinement.name} in {self._clock() - began_s:.3g} s.')
+        return refined
+
     def _estimate_periodically(self, session: ScanSession) -> None:
         configuration = session.setup.configuration
 
@@ -1883,6 +1953,11 @@ class ScanPipeline:
         except Exception:
             self._num_worker_errors += 1
             logger.exception(f'The final estimate of "{label}" failed; storing its frames only.')
+
+        refinement = self._refinement
+
+        if product is not None and data is not None and refinement is not None:
+            product = self._refine(label, data, product, refinement)
 
         if product is not None:
             final = product

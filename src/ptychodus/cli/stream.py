@@ -4,9 +4,10 @@ Runs one pvapy area-detector consumer whose processor, :class:`StreamProcessor`,
 :class:`~ptychodus.cli._stream.ScanPipeline`: detector frames arrive on the input
 channel, probe positions on their own channel, and a trigger PV marks the end of each
 scan. Probe and object images are published for viewing, and each finished scan is
-saved into the storage root the web service browses. A configured reconstruction
-library's algorithm reconstructs each finished scan, and its images are published on
-channels of their own.
+saved into the storage root the web service browses. A configured refinement refines
+each finished scan's estimate in-process before it is published and stored, and a
+configured reconstruction library's algorithm reconstructs each finished scan, its
+images published on channels of their own.
 
 Needs the ``stream`` extra (pvapy). The PV contract it follows is documented in the
 streaming guide, and ``scripts/replay_scan.py`` replays a recorded scan to it.
@@ -268,6 +269,9 @@ class StreamProcessor(AdImageProcessor):
         self._reconstruction = StreamReconstruction.from_configuration(
             self._configuration, self._registry
         )
+        self._refinement = StreamReconstruction.refinement_from_configuration(
+            self._configuration, self._registry
+        )
         self._lock = threading.Lock()
         self._pipeline: ScanPipeline | None = None
         self._monitors: list[_Monitor] = []
@@ -289,6 +293,7 @@ class StreamProcessor(AdImageProcessor):
             self._setup,
             publisher,
             reconstruction=self._reconstruction,
+            refinement=self._refinement,
             acknowledge_trigger=self._acknowledge_trigger,
             read_scan_number=self._read_scan_number,
             read_tomography_angle_deg=self._read_tomography_angle_deg,
@@ -341,6 +346,7 @@ class StreamProcessor(AdImageProcessor):
             # progress; `{}` is the reset, so it restarts the scan.
             setup: ScanSetup | None = None
             reconstruction = self._reconstruction
+            refinement = self._refinement
 
             if not overrides or self._configuration.differs_for_scans(configuration):
                 setup = ScanSetup.from_configuration(configuration, self._registry)
@@ -353,9 +359,13 @@ class StreamProcessor(AdImageProcessor):
                 reconstruction = StreamReconstruction.from_configuration(
                     configuration, self._registry
                 )
+                refinement = StreamReconstruction.refinement_from_configuration(
+                    configuration, self._registry
+                )
 
             self._configuration = configuration
             self._reconstruction = reconstruction
+            self._refinement = refinement
 
         if self._pipeline is not None:
             if setup is not None:
@@ -363,6 +373,7 @@ class StreamProcessor(AdImageProcessor):
 
             if is_reconstruction_changed:
                 self._pipeline.set_reconstruction(reconstruction)
+                self._pipeline.set_refinement(refinement)
 
     def process(self, pv_object: Any) -> Any:
         image_id, image, nx, _, _, _, _ = self.reshapeNtNdArray(pv_object)
@@ -451,11 +462,12 @@ def main() -> ExitCode:
 
     try:
         configuration = StreamConfiguration.from_file(args.config)
-        # Loads the maps, prepares the storage root and resolves the reconstruction, so a
-        # bad configuration fails here rather than inside the consumer.
+        # Loads the maps, prepares the storage root and resolves the reconstruction and
+        # the refinement, so a bad configuration fails here rather than inside the consumer.
         registry = PluginRegistry.load_plugins()
         ScanSetup.from_configuration(configuration, registry)
         StreamReconstruction.from_configuration(configuration, registry)
+        StreamReconstruction.refinement_from_configuration(configuration, registry)
     except (OSError, ValueError, ValidationError, LookupError) as exc:
         logger.error(f'Invalid configuration {args.config}: {exc}')
         return ExitCode.USAGE

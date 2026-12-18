@@ -59,6 +59,7 @@ _BRANCHES_BY_LIBRARY: Mapping[str, Sequence[OptionsBranch]] = {
         OptionsBranch('PtychoPINNTraining', root_path='training'),
         OptionsBranch('PtychoPINNInference', root_path='inference'),
     ),
+    'ptychodus-torch': (OptionsBranch('PtychodusTorchSpectral'),),
     'cdtools': (
         OptionsBranch('CDToolsOptimizer', root_path='optimizer'),
         OptionsBranch('CDToolsSchedule', root_path='schedule.stage1', prefix='Stage1'),

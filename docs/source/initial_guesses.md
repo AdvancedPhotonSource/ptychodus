@@ -494,6 +494,22 @@ The layers are phase screens at depths `0` through the total thickness, so `n_sl
 
 A reconstructed product's probe and object are kept exactly as solved, so their editors offer no mode or layer controls at first. **Make Editable** in either editor lets its probe or object be conditioned like a generated one: the mode counts and the layer spacing start at what the product already has, so nothing changes until they are raised, and existing modes are kept when more are added. To keep the original, **Duplicate** the product first and make the copy editable. A product that is reconstructed into again reverts to its probe and object as solved.
 
+## Spectral Refinement On A GPU
+
+The **ptychodus-torch** reconstruction library offers **spectral**, the `spectral` object generator's refinement on PyTorch. It needs PyTorch alone, so it is available wherever a `ptychi` or `ptychi-cuda*` extra is installed, and runs on a CUDA device when PyTorch sees one, else on the CPU. On a GPU it takes a fraction of a second for ten thousand patterns where the CPU takes minutes.
+
+It is a reconstructor rather than a generator: in the GUI it sits on the processing panel and runs in a subprocess on the selected device, refining the product's object, whatever generated it, as the start with the product's probe as given, OPR weights included. Each power step yields a product with the refined object, the probe and positions unchanged, and the amplitude residual as the loss. Its options are the generator's, without the start, plus the batch size and how the kernels run. The result matches the CPU refinement after the same steps, scaled by its `FitToData` fit, so it can warm-start another library directly.
+
+`compile` chooses the kernels: `eager`, the default, starts at once and suits the GUI and one-off runs; `static` compiles for each shape on first use, seconds that later runs repay; `dynamic` compiles once for every shape, which suits the stream processor, whose canvas changes with every scan. The CPU always runs eager kernels. As with the generator, more `num_iterations` than the default three degrade the estimate.
+
+```yaml
+library: ptychodus-torch
+algorithm: spectral
+options:
+  num_iterations: 3
+  compile: eager
+```
+
 ## Initial Guesses for cdtools
 
 The **cdtools** reconstruction library (the `cdtools` extra) offers **FancyPtycho**, cdtools' far-field model. Unlike cdtools' own `from_dataset`, it generates no initial guess of its own: the probe, object and positions all come from the product, so any generator above applies. The `average_pattern` probe is the same estimate cdtools calls a SHARP-style probe, and the `stxm_dpc` object is a good initial object to pair with it.

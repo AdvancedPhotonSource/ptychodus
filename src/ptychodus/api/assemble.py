@@ -381,16 +381,33 @@ class DetectorCorrections:
 
         return widened
 
+    def get_background_subtrahend(self) -> RealArrayType | None:
+        """What :meth:`apply` subtracts: the background with non-finite entries zeroed, or
+        None when no background applies."""
+        if not self.applies_background or self.background is None:
+            return None
+
+        return numpy.nan_to_num(self.background, nan=0.0, posinf=0.0, neginf=0.0)
+
+    def get_flat_field_divisor(self) -> RealArrayType | None:
+        """What :meth:`apply` divides by: the flat field with non-finite entries and those at
+        or below the floor made one, or None when no flat field applies."""
+        if not self.applies_flat_field or self.flat_field is None:
+            return None
+
+        neutral_flat_field = numpy.nan_to_num(self.flat_field, nan=1.0, posinf=1.0, neginf=1.0)
+        return numpy.where(neutral_flat_field > self.flat_field_floor, neutral_flat_field, 1.0)
+
     def apply(self, patterns: DiffractionPatterns) -> DiffractionPatterns:
         """Subtract and divide as configured, clipping at zero; a no-op when nothing applies.
 
         The maps must be on the same grid as `patterns`. Values at pixels
         :meth:`apply_to_bad_pixels` flags are meaningless, as they are for any bad pixel.
         """
-        background = self.background if self.subtract_background else None
-        flat_field = self.flat_field if self.divide_flat_field else None
+        subtrahend = self.get_background_subtrahend()
+        divisor = self.get_flat_field_divisor()
 
-        if background is None and flat_field is None:
+        if subtrahend is None and divisor is None:
             return patterns
 
         # Past the early return at least one map applies, so apply_to_dtype has promoted to
@@ -398,15 +415,10 @@ class DetectorCorrections:
         # divide below is rejected on an integer array.
         corrected = cast(RealArrayType, patterns.astype(self.apply_to_dtype(patterns.dtype)))
 
-        if background is not None:
-            neutral_background = numpy.nan_to_num(background, nan=0.0, posinf=0.0, neginf=0.0)
-            corrected -= neutral_background.astype(corrected.dtype)
+        if subtrahend is not None:
+            corrected -= subtrahend.astype(corrected.dtype)
 
-        if flat_field is not None:
-            neutral_flat_field = numpy.nan_to_num(flat_field, nan=1.0, posinf=1.0, neginf=1.0)
-            divisor = numpy.where(
-                neutral_flat_field > self.flat_field_floor, neutral_flat_field, 1.0
-            )
+        if divisor is not None:
             corrected /= divisor.astype(corrected.dtype)
 
         numpy.clip(corrected, 0, None, out=corrected)

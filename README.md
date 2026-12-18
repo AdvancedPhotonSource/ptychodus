@@ -36,6 +36,8 @@ The `cdtools` extra adds [cdtools](https://github.com/cdtools-developers/cdtools
 $ uv sync --extra globus --extra gui --extra ptychi --extra cdtools
 ```
 
+Wherever a `ptychi` extra is installed, the `ptychodus-torch` library's spectral object refinement is available too, on the GPU when PyTorch sees one.
+
 Launch `ptychodus`:
 
 ```sh

@@ -1309,3 +1309,152 @@ def test_stop_abandons_a_reconstruction_at_its_next_output() -> None:
     assert recorder.reconstructions() == [('scan 1', 1), ('scan 1', 2)]
     assert pipeline.get_counters()['num_reconstructions'] == 0
     assert not pipeline.get_counters()['is_reconstruct_alive']
+
+
+# ---------------------------------------------------------------------------
+# Refinement
+# ---------------------------------------------------------------------------
+
+
+class _Marker(Reconstructor):
+    """Yields its input twice, the last marked as refined in the comments."""
+
+    @property
+    def name(self) -> str:
+        return 'Marker'
+
+    def get_default_options(self) -> BaseModel:
+        return _EmptyOptions()
+
+    def reconstruct(
+        self, input_: ReconstructInput, *, options: BaseModel
+    ) -> Iterator[ReconstructOutput]:
+        product = input_.product
+        yield ReconstructOutput(product, progress=1, progress_goal=2)
+        refined = replace(product, metadata=replace(product.metadata, comments='refined'))
+        yield ReconstructOutput(refined, progress=2, progress_goal=2)
+
+
+class _Failing(Reconstructor):
+    @property
+    def name(self) -> str:
+        return 'Failing'
+
+    def get_default_options(self) -> BaseModel:
+        return _EmptyOptions()
+
+    def reconstruct(
+        self, input_: ReconstructInput, *, options: BaseModel
+    ) -> Iterator[ReconstructOutput]:
+        raise RuntimeError('out of memory')
+        yield ReconstructOutput(input_.product)
+
+
+class _ProductRecorder(_Recorder):
+    """Records the comments of every estimate and reconstruction published."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.comments: list[tuple[str, str]] = []
+
+    def publish_estimate(self, product: Product) -> None:
+        super().publish_estimate(product)
+
+        with self.lock:
+            self.comments.append(('estimate', product.metadata.comments))
+
+    def publish_reconstruction(self, label: str, output: ReconstructOutput) -> None:
+        super().publish_reconstruction(label, output)
+
+        with self.lock:
+            self.comments.append(('reconstruction', output.product.metadata.comments))
+
+
+def test_a_refinement_resolves_and_refuses_a_trained_model() -> None:
+    configuration = _configuration(refinement={'library': 'Fake', 'algorithm': 'Marker'})
+
+    refinement = StreamReconstruction.refinement_from_configuration(
+        configuration, _fake_registry(_Marker())
+    )
+
+    assert refinement is not None and refinement.name == 'Fake Marker'
+    assert (
+        StreamReconstruction.refinement_from_configuration(_configuration(), _fake_registry())
+        is None
+    )
+
+    with pytest.raises(ValueError, match='cannot refine'):
+        StreamReconstruction.refinement_from_configuration(
+            _configuration(refinement={'library': 'Fake'}), _fake_registry(_Trained())
+        )
+
+
+def test_the_refinement_key_leaves_the_scan_alone() -> None:
+    configuration = _configuration()
+    refining = configuration.merged({'refinement': {'library': 'Fake'}})
+
+    assert not configuration.differs_for_scans(refining)
+    assert configuration.differs_for_reconstruction(refining)
+
+
+def _refined_scan(tmp_path: Path, refiner: Reconstructor) -> tuple[_ProductRecorder, ScanPipeline]:
+    recorder = _ProductRecorder()
+    pipeline = ScanPipeline(
+        _setup(output_directory=str(tmp_path), settle_s=0.1),
+        recorder,
+        reconstruction=_echo_reconstruction(_Echo()),
+        refinement=StreamReconstruction('Fake Refiner', refiner, _EmptyOptions()),
+        idle_s=0.01,
+    )
+    pipeline.start()
+    _submit_scan(pipeline, range(0, 361))
+    pipeline.trigger()
+    assert _wait_until(lambda: len(recorder.reconstructions()) == 2)
+    pipeline.stop(timeout_s=120.0)
+    return recorder, pipeline
+
+
+def _stored_comments(tmp_path: Path, report: ScanReport) -> str:
+    assert report.product_uuid is not None
+    inputs = resolve_storage_inputs(StorageLayout(tmp_path), report.product_uuid)
+    return load_product(inputs.product_file).metadata.comments
+
+
+def test_the_refined_estimate_is_published_stored_and_reconstructed(tmp_path: Path) -> None:
+    recorder, pipeline = _refined_scan(tmp_path, _Marker())
+
+    (report,) = recorder.reports()
+    assert recorder.comments == [
+        ('estimate', 'refined'),
+        ('reconstruction', 'refined'),
+        ('reconstruction', 'refined'),
+    ]
+    assert _stored_comments(tmp_path, report) == 'refined'
+    assert pipeline.get_counters()['num_worker_errors'] == 0
+
+
+def test_a_window_prior_estimate_is_refined_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The defocus chain's fallbacks make its probe the best available, so it is used."""
+    monkeypatch.setattr(
+        'ptychodus.api.defocus.estimate_defocus_from_parallax', lambda *args, **kwargs: None
+    )
+
+    recorder, _ = _refined_scan(tmp_path, _Marker())
+
+    assert recorder.comments[0] == ('estimate', 'refined')
+
+
+def test_a_failed_refinement_keeps_the_estimate(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.ERROR, logger='ptychodus.cli._stream'):
+        recorder, pipeline = _refined_scan(tmp_path, _Failing())
+
+    (report,) = recorder.reports()
+    assert 'keeping its estimate' in caplog.text
+    assert recorder.comments[0][1] != 'refined'
+    assert _stored_comments(tmp_path, report) == recorder.comments[0][1]
+    assert report.written
+    assert pipeline.get_counters()['num_worker_errors'] == 1

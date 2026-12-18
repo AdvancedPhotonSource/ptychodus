@@ -30,8 +30,10 @@ from .probe import PatchBounds
 from .typing import BooleanArrayType, ComplexArrayType, RealArrayType
 
 __all__ = [
+    'IntensityScale',
     'SpectralCovariance',
     'SpectralPreprocessing',
+    'measure_intensity_scale',
 ]
 
 
@@ -77,7 +79,7 @@ def _compute_spectral_weights(
 
 
 @dataclass(frozen=True)
-class _IntensityScale:
+class IntensityScale:
     """What one pass over the corrected intensities measures."""
 
     mean: float
@@ -88,12 +90,12 @@ class _IntensityScale:
     """The mean pattern, bad pixels included."""
 
 
-def _measure_intensity_scale(
+def measure_intensity_scale(
     intensity_chunks: Iterable[RealArrayType],
     good_pixels: BooleanArrayType,
     *,
     threshold_fraction: float | None,
-) -> _IntensityScale:
+) -> IntensityScale:
     """Measure the mean over the good pixels of every chunk, the mean pattern, and a threshold.
 
     With *threshold_fraction*, the threshold is the intensity, divided by the mean, that
@@ -129,7 +131,7 @@ def _measure_intensity_scale(
         if threshold_fraction is not None
         else 0.0
     )
-    return _IntensityScale(mean, threshold, pattern_sum / num_patterns)
+    return IntensityScale(mean, threshold, pattern_sum / num_patterns)
 
 
 class SpectralCovariance(LinearOperator):
@@ -169,7 +171,7 @@ class SpectralCovariance(LinearOperator):
         self._bad_pixels = numpy.logical_not(good_pixels)
         self._preprocessing = preprocessing
         self._lower_bound = lower_bound
-        scale = _measure_intensity_scale(
+        scale = measure_intensity_scale(
             (intensities(chunk) for chunk in chunks),
             good_pixels,
             threshold_fraction=(

@@ -861,9 +861,14 @@ def prepare_spectral_refinement(
     modulus: SpectralModulus,
     support_fraction: float,
     reference_floor: float,
+    illumination: RealArrayType | None = None,
 ) -> SpectralSetup:
     """What :func:`generate_spectral_object` computes before its first step, from patterns
     already paired row for row with *paired_positions*; its docstring defines each part.
+
+    *illumination* is the summed probe intensity on the canvas,
+    :func:`~ptychodus.api.patch.accumulate_probe_intensity_on` of the paired probe and
+    positions, for a caller that has it already; without it, it is computed here.
 
     Raises:
         ValueError: if a tunable is out of range, the start is not on the canvas, the
@@ -905,7 +910,13 @@ def prepare_spectral_refinement(
             f'The {start_array.shape} start is not on the {canvas_shape} object canvas!'
         )
 
-    illumination = accumulate_probe_intensity_on(paired_probes, paired_positions, geometry)
+    if illumination is None:
+        illumination = accumulate_probe_intensity_on(paired_probes, paired_positions, geometry)
+    elif illumination.shape != canvas_shape:
+        raise ValueError(
+            f'The {illumination.shape} illumination is not on the {canvas_shape} object canvas!'
+        )
+
     peak = float(illumination.max())
 
     if not peak > 0.0:

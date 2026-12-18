@@ -31,6 +31,8 @@ $ python -m pip install ptychodus[globus,gui,ptychi]
 
    A PyTorch build newer than the driver's ceiling is not rescued by minor version compatibility: `torch.cuda.is_available()` comes back false and reconstruction silently runs on the CPU. Run `ptychodus-system-check` to see the driver ceiling, the PyTorch build and whether the two agree, or `ptychodus-system-check --require-cuda` to make a mismatch a non-zero exit.
 
+   Any of these extras also makes the `ptychodus-torch` library's spectral object refinement available.
+
    The pinning lives in `[tool.uv.sources]`, which only uv reads. `pip install ptychodus[ptychi-cuda126]` installs whatever PyTorch PyPI serves — with pip, select the build yourself with `--index-url https://download.pytorch.org/whl/cu126`.
    ```
 
