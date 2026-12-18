@@ -13,7 +13,7 @@ from ptychodus.api.simulate.object import ObjectGenerator
 from ...declared import ParameterDescription, describe, restore
 from ...parameters import Parameter
 from .builder import ObjectBuilder
-from .settings import ObjectSettings
+from .settings import ObjectScale, ObjectSettings
 
 
 class PluginObjectBuilder(ObjectBuilder):
@@ -81,14 +81,19 @@ class PluginObjectBuilder(ObjectBuilder):
             description.key: self.parameters()[description.name] for description in self._described
         }
         options = restore(self._defaults, self._described, held)
-        # Resolved only for a generator that reads it, so a probe on other pixels is
-        # reported where it changes the object and nowhere else.
-        probe = (
+        # Resolved only for a generator that reads it, or a fit that needs it, so a probe
+        # on other pixels is reported where it changes the object and nowhere else.
+        probes = (
             self._get_probe_on_object_pixels(
                 geometry_provider, consequence=f'building "{self.get_name()}" without it'
             )
-            if self._generator.reads_probe
+            if self._generator.reads_probe or self._get_scale() is ObjectScale.FIT_TO_DATA
             else None
         )
-        object_ = self._generator.generate(options, geometry_provider, rng=self._rng, probe=probe)
-        return self._rescale_to_mean_transmission(self._pad_object(object_), geometry_provider)
+        object_ = self._generator.generate(
+            options,
+            geometry_provider,
+            rng=self._rng,
+            probes=probes if self._generator.reads_probe else None,
+        )
+        return self._scale_to_data(self._pad_object(object_), geometry_provider, probes)

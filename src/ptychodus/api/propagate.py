@@ -760,6 +760,15 @@ class AngularSpectrumPropagator(Propagator):
         # ifftshift matches the centered frequency grid to the unshifted spectrum in propagate
         self._transfer_function = ifftshift(numpy.where(ratio < 1, tf, 0))
 
+    def get_transfer_function(self) -> ComplexArrayType:
+        """The transfer function ``H`` in FFT order, zero on evanescent modes.
+
+        A multiplication by ``H`` between an FFT pair is circulant, so it commutes with the
+        centering shifts :meth:`propagate` wraps it in: the propagator is ``ifft2(H *
+        fft2(w))`` for any extent.
+        """
+        return self._transfer_function
+
     def propagate(self, wavefield: ComplexArrayType) -> ComplexArrayType:
         return fftshift(ifft2(self._transfer_function * fft2(ifftshift(wavefield))))
 

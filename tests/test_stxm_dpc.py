@@ -21,7 +21,7 @@ from ptychodus.api.assemble import AssembledDiffractionData
 from ptychodus.api.accumulate import DiffractionMoments, compute_diffraction_moments
 from ptychodus.api.geometry import GeometryNotDefinedError, ImageExtent, PixelGeometry
 from ptychodus.api.object import Object, ObjectCenter, ObjectGeometry, ObjectGeometryProvider
-from ptychodus.api.probe import Probe, ProbeEnsemble
+from ptychodus.api.probe import Probe, ProbeEnsemble, normalize_by_probe_power
 from ptychodus.api.probe_positions import ProbePosition, ProbePositionSequence
 from ptychodus.api.plugins import PluginCatalog, PluginRegistry
 from ptychodus.api.product import Product, ProductMetadata
@@ -34,15 +34,17 @@ from ptychodus.api.simulate.object import (
     generate_stxm_dpc_object,
     interpolate_position_values,
 )
+from ptychodus.api.forward_model import fit_object_scale
 from ptychodus.api.simulate.probe import propagate_probe
 from ptychodus.model.settings import SettingsRegistry
 from ptychodus.model.product.object import (
     ObjectBuilder,
     ObjectBuilderFactory,
     ObjectRepositoryItem,
+    ObjectScale,
     ObjectSettings,
 )
-from ptychodus.plugins.object.phase_retrieval import compute_decay_corrected_signals
+from ptychodus.plugins.object.phase_retrieval import compute_probe_corrected_signals
 
 _LOGGER_NAME = 'ptychodus.api.simulate.object'
 _PIXEL_SIZE_M = 50e-9
@@ -282,14 +284,30 @@ def test_amplitude_is_the_normalized_stxm_map(phase_scan: _Scan) -> None:
     numpy.testing.assert_allclose(numpy.abs(recovered.get_array()[0]), expected, rtol=1e-9)
 
 
-def test_i0_removes_a_beam_decay(absorbing_scan: _Scan) -> None:
+def _decaying_probe(scan: _Scan, decay: numpy.ndarray) -> ProbeEnsemble:
+    """The scan's probe with OPR weights carrying the beam decay of each pattern."""
+    decay_by_index = dict(zip(scan.data.get_indexes().tolist(), decay.tolist()))
+    weights = numpy.sqrt([decay_by_index[position.index] for position in scan.positions])
+    return ProbeEnsemble(
+        array=scan.probe.get_array()[numpy.newaxis],
+        opr_weights=weights[:, numpy.newaxis],
+        pixel_geometry=scan.probe.get_pixel_geometry(),
+    )
+
+
+def test_the_probe_power_removes_a_beam_decay(absorbing_scan: _Scan) -> None:
     data = absorbing_scan.data
     decay = numpy.linspace(1.0, 0.6, data.get_patterns().shape[0])
     decayed = _with(data, patterns=data.get_patterns() * decay[:, numpy.newaxis, numpy.newaxis])
-    i0_by_index = {
-        int(index): 1.0e6 * float(scale) for index, scale in zip(data.get_indexes(), decay)
-    }
-    signals = compute_stxm_dpc_signals(decayed, i0_by_index=i0_by_index)
+    moments = compute_diffraction_moments(
+        decayed.get_indexes(), decayed.get_patterns(), bad_pixels=decayed.get_bad_pixels()
+    )
+    assert moments is not None
+    signals = STXMDPCSignals.from_moments(
+        normalize_by_probe_power(
+            moments, _decaying_probe(absorbing_scan, decay), absorbing_scan.positions
+        )
+    )
 
     expected = numpy.abs(_recover(data, absorbing_scan.positions).get_array())
     actual = numpy.abs(_recover(decayed, absorbing_scan.positions, signals).get_array())
@@ -755,6 +773,65 @@ def test_item_binds_its_probe_supplier_to_every_builder(phase_scan: _Scan) -> No
     assert copied._probe_supplier is supplier
 
 
+class _AbsorbingProvider(_StubProvider):
+    """Reports a mean transmission, so scaling by it is visible."""
+
+    @property
+    def mean_amplitude_transmission(self) -> float:
+        return 0.8
+
+
+def test_the_builder_scales_by_the_measured_transmission_by_default(phase_scan: _Scan) -> None:
+    builder = _builder('stxm_dpc', _settings())
+    unscaled = builder.build(
+        _StubProvider(phase_scan.positions, assembled_data=phase_scan.data), []
+    )
+    scaled = builder.build(
+        _AbsorbingProvider(phase_scan.positions, assembled_data=phase_scan.data), []
+    )
+
+    numpy.testing.assert_allclose(scaled.get_array(), 0.8 * unscaled.get_array())
+
+
+def test_the_builder_fits_the_scale_to_the_data(
+    phase_scan: _Scan, caplog: pytest.LogCaptureFixture
+) -> None:
+    provider = _AbsorbingProvider(phase_scan.positions, assembled_data=phase_scan.data)
+    builder = _builder('stxm_dpc', _settings())
+    unbound = builder.build(provider, [])
+    builder.bind_probe_supplier(lambda: _ensemble(phase_scan.probe))
+    transmission_scaled = builder.build(provider, [])
+    builder.scale.set_value(ObjectScale.FIT_TO_DATA.value)
+
+    fitted = builder.build(provider, [])
+
+    # The padded canvas, as generated, before either scale.
+    raw = Object(
+        array=transmission_scaled.get_array() / 0.8,
+        pixel_geometry=transmission_scaled.get_pixel_geometry(),
+        center=transmission_scaled.get_center(),
+    )
+    fit = fit_object_scale(
+        raw,
+        phase_scan.data,
+        phase_scan.positions,
+        probes=_ensemble(phase_scan.probe),
+        photon_wavelength_m=provider.photon_wavelength_m,
+        propagation_distance_m=provider.exit_wave_propagation_distance_m,
+        exit_wave_propagation=provider.exit_wave_propagation,
+    )
+    numpy.testing.assert_allclose(fitted.get_array(), fit.scale * raw.get_array(), rtol=1e-9)
+    assert fit.scale != pytest.approx(0.8)
+
+    builder.bind_probe_supplier(None)
+
+    with caplog.at_level(logging.INFO):
+        fallback = builder.build(provider, [])
+
+    assert 'scaling by the mean transmission instead' in caplog.text
+    numpy.testing.assert_allclose(fallback.get_array(), unbound.get_array())
+
+
 # ---------------------------------------------------------------------------
 # Mapping, support, scale and I0
 # ---------------------------------------------------------------------------
@@ -827,18 +904,19 @@ def _with_position_i0(scan: _Scan, decay: numpy.ndarray) -> list[ProbePosition]:
     ]
 
 
-def test_the_positions_i0_corrects_the_builders_signals(absorbing_scan: _Scan) -> None:
+def test_the_probe_corrects_the_builders_signals_and_the_positions_i0_does_not(
+    absorbing_scan: _Scan,
+) -> None:
     data = absorbing_scan.data
     decay = numpy.linspace(1.0, 0.6, data.get_patterns().shape[0])
     decayed = _with(data, patterns=data.get_patterns() * decay[:, numpy.newaxis, numpy.newaxis])
     reference = compute_stxm_dpc_signals(data)
+    with_i0 = _StubProvider(
+        _with_position_i0(absorbing_scan, 1.0e6 * decay), assembled_data=decayed
+    )
 
-    uncorrected = compute_decay_corrected_signals(
-        _StubProvider(absorbing_scan.positions, assembled_data=decayed)
-    )
-    corrected = compute_decay_corrected_signals(
-        _StubProvider(_with_position_i0(absorbing_scan, 1.0e6 * decay), assembled_data=decayed)
-    )
+    uncorrected = compute_probe_corrected_signals(with_i0, _ensemble(absorbing_scan.probe))
+    corrected = compute_probe_corrected_signals(with_i0, _decaying_probe(absorbing_scan, decay))
 
     def spread(signals: STXMDPCSignals) -> float:
         ratio = signals.detector_sums / reference.detector_sums
@@ -868,26 +946,28 @@ def test_the_builders_need_only_the_moments(name: str, phase_scan: _Scan) -> Non
 
 def test_the_builders_wait_for_the_moments(absorbing_scan: _Scan) -> None:
     with pytest.raises(GeometryNotDefinedError):
-        compute_decay_corrected_signals(_StubProvider(absorbing_scan.positions))
+        compute_probe_corrected_signals(_StubProvider(absorbing_scan.positions), None)
 
 
-def test_paganin_builds_on_the_decay_corrected_detector_sums(absorbing_scan: _Scan) -> None:
+def test_paganin_builds_on_the_probe_corrected_detector_sums(absorbing_scan: _Scan) -> None:
     data = absorbing_scan.data
     decay = numpy.linspace(1.0, 0.6, data.get_patterns().shape[0])
     decayed = _with(data, patterns=data.get_patterns() * decay[:, numpy.newaxis, numpy.newaxis])
     builder = _builder('paganin', _settings())
-
+    builder.bind_probe_supplier(lambda: _ensemble(absorbing_scan.probe))
     clean = builder.build(
         _StubProvider(absorbing_scan.positions, assembled_data=data), []
     ).get_array()
+    builder.bind_probe_supplier(lambda: _decaying_probe(absorbing_scan, decay))
     corrected = builder.build(
-        _StubProvider(_with_position_i0(absorbing_scan, 1.0e6 * decay), assembled_data=decayed),
-        [],
+        _StubProvider(absorbing_scan.positions, assembled_data=decayed), []
     ).get_array()
 
-    # The decay enters only through the detector sums the I0 divides out, so the
-    # correction is exact to roundoff; a missed correction is the 40 % decay itself.
-    numpy.testing.assert_allclose(numpy.abs(corrected), numpy.abs(clean), rtol=1e-12)
+    # The decay enters only through the detector sums the probe's power divides out, up
+    # to a constant the normalization removes, so the correction is exact to roundoff; a
+    # missed correction is the 40 % decay itself. The mean probe, which sets the support,
+    # differs from the probe by a constant too.
+    numpy.testing.assert_allclose(numpy.abs(corrected), numpy.abs(clean), rtol=1e-9)
 
 
 def test_a_bound_probe_sets_the_builders_support(phase_scan: _Scan) -> None:

@@ -7,10 +7,12 @@ from ...model.product.object import (
     FromFileObjectBuilder,
     FromMemoryObjectBuilder,
     ObjectRepositoryItem,
+    ObjectScale,
     PluginObjectBuilder,
 )
 from ..make_editable import MakeEditableViewController
 from ..parameters import (
+    ComboBoxParameterViewController,
     ParameterViewBuilder,
     ParameterViewController,
     SpinBoxParameterViewController,
@@ -53,17 +55,27 @@ class MultisliceViewController(ParameterViewController, Observer):
 
 
 class DeclaredParametersViewController(ParameterViewController):
-    """The extra padding, then the rows a generator declares, in one group."""
+    """The extra padding and scale, then the rows a generator declares, in one group."""
 
     def __init__(self, title: str, builder: PluginObjectBuilder) -> None:
         super().__init__()
         self._view_controllers: list[ParameterViewController] = [
             SpinBoxParameterViewController(builder.extra_padding_x),
             SpinBoxParameterViewController(builder.extra_padding_y),
+            ComboBoxParameterViewController(
+                builder.scale,
+                [scale.value for scale in ObjectScale],
+                tool_tip=(
+                    'What the object is scaled by: the mean transmission the detector sums'
+                    ' imply, or the factor that best fits the measured amplitudes with the'
+                    " product's probe, which a warm start in another library needs."
+                ),
+            ),
         ]
         layout = QFormLayout()
         layout.addRow('Extra Padding X:', self._view_controllers[0].get_widget())
         layout.addRow('Extra Padding Y:', self._view_controllers[1].get_widget())
+        layout.addRow('Scale:', self._view_controllers[2].get_widget())
 
         for description in builder.describe_parameters():
             parameter = builder.parameters()[description.name]

@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from ptychodus.api.constants import PI, TWO_PI
 from ptychodus.api.object import Object, ObjectGeometryProvider
-from ptychodus.api.probe import Probe
+from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.simulate.object import (
     ObjectGenerator,
     generate_dead_leaves_object,
@@ -46,7 +46,7 @@ class RandomObjectGenerator(ObjectGenerator):
         geometry_provider: ObjectGeometryProvider,
         *,
         rng: numpy.random.Generator,
-        probe: Probe | None,
+        probes: ProbeEnsemble | None,
     ) -> Object:
         gaussian = expect_options(options, RandomOptions)
         return generate_random_object(
@@ -76,7 +76,7 @@ class GaussianRandomFieldObjectGenerator(ObjectGenerator):
         geometry_provider: ObjectGeometryProvider,
         *,
         rng: numpy.random.Generator,
-        probe: Probe | None,
+        probes: ProbeEnsemble | None,
     ) -> Object:
         field = expect_options(options, GaussianRandomFieldOptions)
         return generate_gaussian_random_field_object(
@@ -114,7 +114,7 @@ class FractalNoiseObjectGenerator(ObjectGenerator):
         geometry_provider: ObjectGeometryProvider,
         *,
         rng: numpy.random.Generator,
-        probe: Probe | None,
+        probes: ProbeEnsemble | None,
     ) -> Object:
         noise = expect_options(options, FractalNoiseOptions)
         return generate_fractal_noise_object(
@@ -162,7 +162,7 @@ class DeadLeavesObjectGenerator(ObjectGenerator):
         geometry_provider: ObjectGeometryProvider,
         *,
         rng: numpy.random.Generator,
-        probe: Probe | None,
+        probes: ProbeEnsemble | None,
     ) -> Object:
         leaves = expect_options(options, DeadLeavesOptions)
         return generate_dead_leaves_object(

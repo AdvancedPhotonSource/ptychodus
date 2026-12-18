@@ -123,11 +123,14 @@ def shift_probe_onto_patches(
     """Return the probe shifted onto every placement at once, ``(n, modes, height, width)``.
 
     Each placement's modes carry its sub-pixel residual, as :func:`iter_probe_patches_on`
-    shifts them one position at a time; *probe_modes* is ``(modes, height, width)``.
+    shifts them one position at a time. *probe_modes* is ``(modes, height, width)`` for
+    one probe at every placement, or ``(n, modes, height, width)`` for each placement's
+    own.
     """
     dx = numpy.array([placement.dx for placement in bounds])[:, None, None, None]
     dy = numpy.array([placement.dy for placement in bounds])[:, None, None, None]
-    return fourier_shift_2d(probe_modes[numpy.newaxis], dx, dy)
+    modes = probe_modes if probe_modes.ndim == 4 else probe_modes[numpy.newaxis]
+    return fourier_shift_2d(modes, dx, dy)
 
 
 def compute_patch_pixel_indexes(

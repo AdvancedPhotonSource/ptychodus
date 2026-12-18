@@ -1239,9 +1239,9 @@ def estimate_product(
        given the scan's *assembled_data* and the configuration's `defocus_estimate` of
        `autofocus`; otherwise the defocus at which the probe fills half its window.
     3. The probe from the mean pattern, scaled to the incident photon count.
-    4. The object by STXM-DPC, with that probe; uniform in near field, and uniform at the
-       mean transmission where the defocus is the window prior, whose probe phase STXM-DPC
-       cannot correct for.
+    4. The object by STXM-DPC, with that probe, scaled to the mean transmission; uniform at
+       the mean transmission in near field, which has no centroids to read, and where the
+       defocus is the window prior, whose probe phase STXM-DPC cannot correct for.
     """
     configuration = setup.configuration
     moments = snapshot.get_diffraction_moments()
@@ -1297,19 +1297,26 @@ def estimate_product(
     )
     object_: Object
 
-    if defocus_method is DefocusMethod.WINDOW:
-        # STXM-DPC corrects for the probe's own phase, which a window prior does not know.
+    if metadata.exit_wave_propagation.is_near_field or defocus_method is DefocusMethod.WINDOW:
+        # STXM-DPC reads Fourier-plane centroids, which a hologram lacks, and corrects for
+        # the probe's own phase, which a window prior does not know.
         object_ = generate_uniform_object(
             snapshot.get_object_geometry(), amplitude=beam.mean_amplitude_transmission
         )
     else:
         object_generator = STXMDPCObjectGenerator()
-        object_ = object_generator.generate(
+        contrast = object_generator.generate(
             object_generator.get_default_options(),
             snapshot,
             # STXM-DPC draws nothing at random.
             rng=numpy.random.default_rng(),
-            probe=probe,
+            probes=ProbeEnsemble.from_probe(probe),
+        )
+        # STXM-DPC's modulus is a contrast map of mean one over its support.
+        object_ = Object(
+            array=contrast.get_array() * beam.mean_amplitude_transmission,
+            pixel_geometry=contrast.get_pixel_geometry(),
+            center=contrast.get_center(),
         )
     return Product(
         metadata=metadata,

@@ -456,7 +456,7 @@ def _synthesize(
         options,
         _CanvasGeometryProvider(product.metadata, positions, canvas),
         rng=rng,
-        probe=product.probes.get_mean_probe() if generator.reads_probe else None,
+        probes=product.probes if generator.reads_probe else None,
     )
     truth = replace(product, object_=object_, probe_positions=positions, losses=[])
     data = generate_diffraction_data(truth, rng)

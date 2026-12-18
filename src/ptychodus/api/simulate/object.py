@@ -8,8 +8,8 @@ functions below are what it turns them with.
 
 from __future__ import annotations
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from enum import StrEnum
 from functools import partial
 from typing import Any, Final
@@ -22,8 +22,8 @@ from scipy.ndimage import gaussian_filter
 import numpy
 from pydantic import BaseModel
 
-from ..accumulate import DiffractionMoments, compute_diffraction_moments, compute_i0_scale
-from ..assemble import AssembledDiffractionData, DetectorCorrections
+from ..accumulate import DiffractionMoments, compute_diffraction_moments
+from ..assemble import AssembledDiffractionData
 from ..constants import PI, TWO_PI
 from ..fourier import fourier_gradient
 from ..geometry import ImageExtent, PixelGeometry
@@ -32,32 +32,35 @@ from ..object import Object, ObjectGeometry, ObjectGeometryProvider, resample_ob
 from ..patch import (
     accumulate_probe_intensity_on,
     iter_probe_patches_on,
-    resolve_probe_patch_bounds_on,
 )
-from ..probe import Probe, ProbeEnsemble
-from ..probe_positions import ProbePosition, ProbePositionSequence
+from ..probe import (
+    Probe,
+    ProbeEnsemble,
+)
+from ..probe_positions import ProbePosition, ProbePositionSequence, pair_positions_with_indexes
 from ..propagate import (
-    AngularSpectrumPropagator,
     ExitWavePropagation,
-    FresnelTransformPropagator,
-    Propagator,
-    PropagatorParameters,
-    build_exit_wave_propagator,
 )
-from ..spectral import (
-    FourierSandwich,
-    PropagatorSandwich,
+from ..forward_model import (
+    ForwardModel,
+    FoldedFresnelTransform,
+    PropagatorPair,
     ShiftedProbeStack,
-    SpectralCovariance,
-    SpectralPreprocessing,
+    compute_probe_consistency,
     measure_corrected_intensities,
+    pair_with_patterns,
+    prepare_forward_model,
+    split_into_chunks,
+    warn_if_probe_inconsistent,
 )
+from ..spectral import SpectralCovariance, SpectralPreprocessing
 from ..typing import BooleanArrayType, ComplexArrayType, IntegerArrayType, RealArrayType
 
 __all__ = [
     'ObjectGenerator',
     'STXMDPCSignals',
     'SpectralModulus',
+    'SpectralSetup',
     'compute_stxm_dpc_signals',
     'generate_dead_leaves_object',
     'generate_fractal_noise_object',
@@ -72,6 +75,7 @@ __all__ = [
     'generate_uniform_object',
     'interpolate_position_values',
     'pad_object',
+    'prepare_spectral_refinement',
 ]
 
 logger = logging.getLogger(__name__)
@@ -91,9 +95,14 @@ class ObjectGenerator(ABC):
     other inputs: the random draws and the probe are handed to it.
 
     What it returns is raw: a single layer on the provider's object grid, unpadded, at
-    whatever modulus the model produces. Padding the canvas and scaling to the sample's
-    measured transmission are separate concerns from describing a sample, and a
-    generator that applied either would be applying it twice.
+    whatever modulus the model produces. Padding the canvas and scaling it to the data are
+    separate concerns from describing a sample, and a generator that applied either would
+    be applying it twice.
+
+    A change in the incident intensity between probe positions is a property of the
+    probe, not of the sample. A generator that reads the data takes it from the probe
+    ensemble it is handed, which carries it as OPR weights, and never from the I0 the
+    probe positions record.
     """
 
     @abstractmethod
@@ -117,13 +126,14 @@ class ObjectGenerator(ABC):
         geometry_provider: ObjectGeometryProvider,
         *,
         rng: numpy.random.Generator,
-        probe: Probe | None,
+        probes: ProbeEnsemble | None,
     ) -> Object:
         """Return the object *options* describe, sampled on the provider's object grid.
 
         *rng* is the source of every random draw; a generator that draws none ignores
-        it. *probe* is the illumination on the object's pixels, or None where there is
-        none; it is supplied only to a generator that :attr:`reads_probe`.
+        it. *probes* is the probe ensemble on the object's pixels, one OPR weight row per
+        probe position when it has weights, or None where there is none; it is supplied
+        only to a generator that :attr:`reads_probe`.
 
         Raises:
             GeometryNotDefinedError: while something the object depends on is not yet
@@ -260,7 +270,6 @@ def compute_stxm_dpc_signals(
     assembled_data: AssembledDiffractionData,
     *,
     max_patterns_per_chunk: int = 256,
-    i0_by_index: Mapping[int, float] | None = None,
 ) -> STXMDPCSignals:
     """Measure each pattern's transmitted total and its intensity centroid.
 
@@ -277,12 +286,9 @@ def compute_stxm_dpc_signals(
 
     The total sums the whole inpainted frame; it is the absorption signal. Summing only
     the good pixels instead would let a beam that walks across a dead region with the
-    sample's phase gradient read as absorption. *i0_by_index* holds the I0
-    readings keyed by scan index, as
-    :meth:`ptychodus.api.probe_positions.ProbePositionSequence.get_i0_by_index`
-    gives them; each total is then scaled by ``mean(I0) / I0_j`` so beam decay does not
-    read as absorption, and a reading at or below zero cannot correct anything and leaves
-    its total unscaled.
+    sample's phase gradient read as absorption. The totals are the data as measured: a
+    change in the incident beam between positions is a property of the probe, which
+    :func:`ptychodus.api.probe.normalize_by_probe_power` divides out of the moments when the probe carries it.
 
     The centroid is also taken over the whole inpainted frame. The centre-of-mass
     theorem then holds up to whatever scatters off the detector, so the crop sets both
@@ -321,39 +327,7 @@ def compute_stxm_dpc_signals(
             center_of_mass_y_px=empty.copy(),
         )
 
-    if i0_by_index:
-        moments = moments.normalize_by_i0(
-            numpy.fromiter(i0_by_index.keys(), dtype=numpy.intp),
-            numpy.fromiter(i0_by_index.values(), dtype=numpy.float64),
-        )
-
     return STXMDPCSignals.from_moments(moments)
-
-
-def _pair_indexes_with_positions(
-    indexes: IntegerArrayType, probe_positions: Iterable[ProbePosition], *, what: str
-) -> tuple[BooleanArrayType, ProbePositionSequence]:
-    """The *indexes* a position pairs with, and those positions, in index order.
-
-    Rows pair with positions by index: duplicate positions average, a row between
-    positions takes an interpolated one, and a row outside the range of position
-    indexes is left out. *what* names the rows in messages.
-
-    Raises:
-        ValueError: when no position pairs with any index.
-    """
-    paired, paired_positions = ProbePositionSequence(list(probe_positions)).interpolate_at_indexes(
-        indexes
-    )
-    num_skipped = int(numpy.count_nonzero(~paired))
-
-    if num_skipped > 0:
-        logger.debug(f'Skipping {num_skipped} {what}s outside the position indexes.')
-
-    if not paired.any():
-        raise ValueError(f'No probe position pairs with any {what} index!')
-
-    return paired, paired_positions
 
 
 def _compute_probe_shadow_gradient(
@@ -544,7 +518,7 @@ def generate_stxm_dpc_object(
             f'The incident photon count must be positive, not {incident_photon_count}!'
         )
 
-    paired, positions = _pair_indexes_with_positions(
+    paired, positions = pair_positions_with_indexes(
         signals.indexes, probe_positions, what='STXM-DPC signal'
     )
     probes = None if probe is None else ProbeEnsemble.from_probe(probe)
@@ -657,7 +631,7 @@ def generate_paganin_object(
     if delta_over_beta <= 0.0:
         raise ValueError('delta/beta ratio must be strictly positive!')
 
-    paired, positions = _pair_indexes_with_positions(
+    paired, positions = pair_positions_with_indexes(
         signals.indexes, probe_positions, what='STXM-DPC signal'
     )
     grids, scanned = interpolate_position_values(
@@ -717,42 +691,11 @@ class SpectralModulus(StrEnum):
     J. Dong and S. Gigan, Opt. Lett. 46, 1357 (2021), Appendix E."""
 
 
-def _build_propagator_pair(
-    parameters: PropagatorParameters, *, exit_wave_propagation: ExitWavePropagation
-) -> tuple[Propagator, Propagator]:
-    """The detector propagator of the multislice forward model, and its adjoint.
-
-    The forward propagator is the one the declaration names
-    (:func:`ptychodus.api.propagate.build_exit_wave_propagator`): the Fresnel transform onto
-    the reciprocal grid, or the angular spectrum on the object grid. The adjoint is the
-    same propagator over the negated distance: the exact inverse of a single-FFT
-    propagator, which is unitary, and the conjugate transfer function of the angular
-    spectrum, which is its adjoint with or without the evanescent cutoff.
-    """
-    backward_parameters = replace(
-        parameters, propagation_distance_m=-parameters.propagation_distance_m
-    )
-    forward = build_exit_wave_propagator(exit_wave_propagation, parameters)
-
-    if isinstance(forward, AngularSpectrumPropagator):
-        return forward, AngularSpectrumPropagator(backward_parameters)
-
-    return forward, FresnelTransformPropagator(backward_parameters)
-
-
-def _correlate(a: RealArrayType, b: RealArrayType) -> float:
-    """Pearson's correlation of *a* and *b*; zero when either is constant."""
-    a = a - numpy.mean(a)
-    b = b - numpy.mean(b)
-    denominator = float(numpy.linalg.norm(a) * numpy.linalg.norm(b))
-    return float(numpy.sum(a * b)) / denominator if denominator > 0.0 else 0.0
-
-
 def _predict_empty_intensities(
-    chunk: slice, *, probes: ShiftedProbeStack, sandwich: PropagatorSandwich | FourierSandwich
+    chunk: slice, *, probes: ShiftedProbeStack, propagation: PropagatorPair | FoldedFresnelTransform
 ) -> RealArrayType:
     """``sum_k |D P_jk|^2`` for the placements in *chunk*: the patterns of an empty object."""
-    return sandwich.predict_intensities(probes.get(chunk))
+    return propagation.predict_intensities(probes.get(chunk))
 
 
 class _SpectralRefinement:
@@ -845,7 +788,7 @@ class _SpectralRefinement:
                 best, best_iteration = estimate, iteration
                 continue
 
-            residual = self._covariance.measure_amplitude_residual(estimate)
+            residual = self._covariance.measure_amplitude_fit(estimate).residual
             residuals.append(residual)
 
             if best is None or residual < best_residual:
@@ -881,12 +824,128 @@ def _compute_rms_radius_px(probe_modes: ComplexArrayType) -> float:
     return math.sqrt(float(moments.covariance_xx_px2 + moments.covariance_yy_px2))
 
 
+@dataclass(frozen=True)
+class SpectralSetup:
+    """Everything the spectral refinement needs besides the patterns themselves."""
+
+    forward_model: ForwardModel
+    support: BooleanArrayType
+    """Where the summed illumination reaches the support fraction of its peak."""
+    shift: float
+    """The shift ``sigma`` that makes ``Z + sigma I`` positive semidefinite."""
+    start: ComplexArrayType
+    """The vector the steps start from, flattened: the start, or the support uniformly."""
+    start_modulus: RealArrayType | None
+    """The modulus the estimate takes with :attr:`SpectralModulus.START`, else None."""
+    predicted_probe_intensity: RealArrayType
+    """``sum_k |D P_k|^2`` of the mean probe: the pattern it predicts alone."""
+
+
+def prepare_spectral_refinement(
+    geometry: ObjectGeometry,
+    paired_positions: Sequence[ProbePosition],
+    paired_probes: ProbeEnsemble,
+    *,
+    bad_pixels: BooleanArrayType,
+    background: RealArrayType | None,
+    flat_field: RealArrayType | None,
+    pattern_extent: ImageExtent,
+    photon_wavelength_m: float,
+    propagation_distance_m: float,
+    exit_wave_propagation: ExitWavePropagation,
+    start: Object | None,
+    num_iterations: int,
+    preprocessing: SpectralPreprocessing,
+    lower_bound: float,
+    threshold_fraction: float,
+    modulus: SpectralModulus,
+    support_fraction: float,
+    reference_floor: float,
+) -> SpectralSetup:
+    """What :func:`generate_spectral_object` computes before its first step, from patterns
+    already paired row for row with *paired_positions*; its docstring defines each part.
+
+    Raises:
+        ValueError: if a tunable is out of range, the start is not on the canvas, the
+            probe illuminates nothing on it, or :func:`prepare_forward_model`
+            refuses the geometry.
+    """
+    if num_iterations < 1:
+        raise ValueError('The refinement needs at least one iteration!')
+
+    if not 0.0 <= lower_bound <= 1.0:
+        raise ValueError('The lower bound must lie in [0, 1]!')
+
+    if not 0.0 < threshold_fraction <= 1.0:
+        raise ValueError('The threshold fraction must lie in (0, 1]!')
+
+    if not 0.0 < support_fraction <= 1.0:
+        raise ValueError('Support fraction must lie in (0, 1]!')
+
+    if not 0.0 < reference_floor < 1.0:
+        raise ValueError('The reference floor must lie in (0, 1)!')
+
+    forward_model = prepare_forward_model(
+        geometry,
+        paired_positions,
+        paired_probes,
+        bad_pixels=bad_pixels,
+        background=background,
+        flat_field=flat_field,
+        pattern_extent=pattern_extent,
+        photon_wavelength_m=photon_wavelength_m,
+        propagation_distance_m=propagation_distance_m,
+        exit_wave_propagation=exit_wave_propagation,
+    )
+    canvas_shape = (geometry.height_px, geometry.width_px)
+    start_array = None if start is None else start.get_layers_flattened()
+
+    if start_array is not None and start_array.shape != canvas_shape:
+        raise ValueError(
+            f'The {start_array.shape} start is not on the {canvas_shape} object canvas!'
+        )
+
+    illumination = accumulate_probe_intensity_on(paired_probes, paired_positions, geometry)
+    peak = float(illumination.max())
+
+    if not peak > 0.0:
+        raise ValueError('The probe illuminates nothing on the object canvas!')
+
+    support = illumination >= support_fraction * peak
+    mean_modes = paired_probes.get_mean_probe().get_array()
+    start_modulus: RealArrayType | None = None
+
+    if modulus is SpectralModulus.START:
+        start_modulus = (
+            numpy.ones(canvas_shape)
+            if start_array is None
+            else gaussian_filter(numpy.abs(start_array), _compute_rms_radius_px(mean_modes))
+        )
+
+    return SpectralSetup(
+        forward_model=forward_model,
+        support=support,
+        # The optimal weights are no lower than -lower_bound and D^H D is at most the
+        # identity, so Z is no lower than -lower_bound times the peak illumination.
+        shift=lower_bound * peak if preprocessing == SpectralPreprocessing.OPTIMAL else 0.0,
+        start=(
+            support.astype(numpy.complex128)
+            if start_array is None
+            else start_array.astype(numpy.complex128)
+        ).ravel(),
+        start_modulus=start_modulus,
+        predicted_probe_intensity=numpy.sum(
+            numpy.square(numpy.abs(forward_model.forward.propagate(mean_modes))), axis=0
+        ),
+    )
+
+
 def generate_spectral_object(
     geometry: ObjectGeometry,
     assembled_data: AssembledDiffractionData,
     probe_positions: Iterable[ProbePosition],
     *,
-    probe: Probe,
+    probes: ProbeEnsemble,
     photon_wavelength_m: float,
     propagation_distance_m: float,
     exit_wave_propagation: ExitWavePropagation,
@@ -897,7 +956,6 @@ def generate_spectral_object(
     lower_bound: float = 0.25,
     threshold_fraction: float = 0.2,
     modulus: SpectralModulus = SpectralModulus.START,
-    i0_by_index: Mapping[int, float] | None = None,
     support_fraction: float = 0.05,
     reference_floor: float = 1e-6,
     max_patterns_per_chunk: int = 64,
@@ -911,15 +969,18 @@ def generate_spectral_object(
 
         Z = sum_j sum_k S_jk^H diag(T(y_j)) S_jk,    S_jk psi = D(P_jk * psi[patch_j]),
 
-    ``P_jk`` is incoherent mode ``k`` of the `probe`, placed at position ``j`` as the
+    ``P_jk`` is incoherent mode ``k`` of the probe at position ``j``, placed as the
     multislice forward model places it, ``D`` the detector propagator and ``T`` the
-    `preprocessing` of the normalized intensities ``y_j``. The shift ``sigma`` is
-    ``lower_bound`` times the peak summed illumination for
-    :attr:`SpectralPreprocessing.OPTIMAL`, whose weights are no lower than
-    ``-lower_bound``, and zero otherwise: it makes ``Z + sigma I`` positive semidefinite
-    without changing its eigenvectors, so the steps follow the largest eigenvalues rather
-    than the most negative. ``Z`` is the operator of L. Valzania, J. Dong and S. Gigan,
-    Opt. Lett. 46, 1357 (2021), Appendix C (reference code
+    `preprocessing` of the normalized intensities ``y_j``. Without OPR weights `probes`
+    holds one probe for every position; with them, the dominant incoherent mode at each
+    position mixes the coherent modes by that position's weight row, as
+    :meth:`~ptychodus.api.probe.ProbeEnsemble.get_probe` mixes it, the rows pairing with
+    the patterns as the positions do. The shift ``sigma`` is ``lower_bound`` times the peak
+    summed illumination for :attr:`SpectralPreprocessing.OPTIMAL`, whose weights are no
+    lower than ``-lower_bound``, and zero otherwise: it makes ``Z + sigma I`` positive
+    semidefinite without changing its eigenvectors, so the steps follow the largest
+    eigenvalues rather than the most negative. ``Z`` is the operator of L. Valzania, J.
+    Dong and S. Gigan, Opt. Lett. 46, 1357 (2021), Appendix C (reference code
     https://github.com/comediaLKB/ptychography-spectral), applied matrix-free: a forward
     pass, a weight and an adjoint pass per pattern, batched over `max_patterns_per_chunk`
     patterns at once. A Fresnel-transform ``D`` needs one FFT pair per pattern and mode,
@@ -927,8 +988,8 @@ def generate_spectral_object(
 
     With `stop_when_residual_rises`, as the paper stops, each step's estimate -- finalized
     as it would be returned -- is scored by its amplitude residual
-    (:meth:`~ptychodus.api.spectral.SpectralCovariance.measure_amplitude_residual`), and
-    the steps stop at the first that does not lower it, or after `num_iterations`; the
+    (:meth:`~ptychodus.api.spectral.SpectralCovariance.measure_amplitude_fit`), and the
+    steps stop at the first that does not lower it, or after `num_iterations`; the
     estimate with the lowest residual is returned, never before the first step. Without
     it, exactly `num_iterations` steps are taken.
 
@@ -946,7 +1007,7 @@ def generate_spectral_object(
     uniformly.
 
     The estimate's phase is the refinement's. Its modulus is the start's smoothed over
-    the probe's RMS radius with :attr:`SpectralModulus.START`, which keeps the
+    the mean probe's RMS radius with :attr:`SpectralModulus.START`, which keeps the
     low-resolution transmission the start measured and drops detail finer than the
     probe that a noisy start carries, and uniform without a start; with
     :attr:`SpectralModulus.ESTIMATE` it is the refinement's own, which carries an
@@ -961,13 +1022,13 @@ def generate_spectral_object(
     The intensities are corrected for any detector background or flat field the data
     still carries, as ``(pattern - background) / flat_field`` clipped at zero, and their
     bad pixels widened by the pixels those maps make unusable take zero weight, so a gap
-    or masked beamstop leaves ``Z`` exactly. With `i0_by_index`, keyed by scan
-    index, each pattern is scaled by ``mean(I0) / I0_j`` as
-    :func:`ptychodus.api.accumulate.compute_i0_scale` gives it. The stack is then divided
-    by its mean over every good pixel of every pattern, the normalization under which
-    W. Luo, W. Alghamdi and Y. M. Lu, IEEE Trans. Signal Process. 67, 2347 (2019), find
-    ``1 - 1/y`` uniformly optimal; the absorption contrast between positions survives,
-    which dividing each pattern by its own mean would discard.
+    or masked beamstop leaves ``Z`` exactly. They are otherwise used as measured: a change
+    in the incident beam between positions is a property of the probe, which a probe
+    whose OPR weights carry it models exactly. The stack is then divided by its mean over
+    every good pixel of every pattern, the normalization under which W. Luo, W. Alghamdi
+    and Y. M. Lu, IEEE Trans. Signal Process. 67, 2347 (2019), find ``1 - 1/y`` uniformly
+    optimal; the absorption contrast between positions survives, which dividing each
+    pattern by its own mean would discard.
 
     :attr:`SpectralPreprocessing.IDENTITY` weights every pixel by its intensity, so the
     dark field, where the detail finer than the probe is recorded, takes part.
@@ -979,12 +1040,14 @@ def generate_spectral_object(
     the size of the data. Patterns pair with positions by index; one outside the range
     of position indexes is left out. The estimate is only as good as the probe it
     assumes, its defocus above all; a warning is logged when the correlation over the
-    good pixels between the mean corrected pattern and the far-field intensity the probe
-    alone predicts, ``sum_k |D P_k|^2``, falls below `min_probe_consistency`.
+    good pixels between the mean corrected pattern and the far-field intensity the mean
+    probe alone predicts, ``sum_k |D P_k|^2``, falls below `min_probe_consistency`.
 
     The phase is fixed so the sum over the support -- where the summed illumination
     reaches `support_fraction` of its peak -- is real and positive, and the modulus is
-    scaled to a mean of one there; pixels beyond the support are one.
+    scaled to a mean of one there; pixels beyond the support are one. The object is raw,
+    as an object generator returns it: :func:`ptychodus.api.forward_model.fit_object_scale` gives the factor that
+    makes it consistent with the probe's photon count.
 
     Up to `max_cached_bytes`, what every product reuses is computed once and kept: the
     weights first, at four bytes a detector pixel, then the empty object's weights for
@@ -997,120 +1060,46 @@ def generate_spectral_object(
     Raises:
         ValueError: if a tunable is out of range, the probe's pixels differ from the
             object's or its extent from the patterns', the start is not on the canvas,
-            no position pairs with any pattern, or the good pixels hold no signal.
+            no position pairs with any pattern, the OPR weights do not have one row per
+            position, or the good pixels hold no signal.
     """
-    if num_iterations < 1:
-        raise ValueError('The refinement needs at least one iteration!')
-
-    if not 0.0 <= lower_bound <= 1.0:
-        raise ValueError('The lower bound must lie in [0, 1]!')
-
-    if not 0.0 < threshold_fraction <= 1.0:
-        raise ValueError('The threshold fraction must lie in (0, 1]!')
-
-    if not 0.0 < support_fraction <= 1.0:
-        raise ValueError('Support fraction must lie in (0, 1]!')
-
-    if not 0.0 < reference_floor < 1.0:
-        raise ValueError('The reference floor must lie in (0, 1)!')
-
     if max_patterns_per_chunk < 1:
         raise ValueError('Chunks must hold at least one pattern!')
 
     if max_cached_bytes < 0:
         raise ValueError('The cache budget must be non-negative!')
 
-    if not exit_wave_propagation.is_near_field and propagation_distance_m == 0.0:
-        raise ValueError('Fresnel-transform propagation requires a nonzero distance!')
-
-    pixel_geometry = geometry.get_pixel_geometry()
-    probe_pixel_geometry = probe.get_pixel_geometry()
-
-    if not (
-        math.isclose(probe_pixel_geometry.width_m, pixel_geometry.width_m, rel_tol=1e-6)
-        and math.isclose(probe_pixel_geometry.height_m, pixel_geometry.height_m, rel_tol=1e-6)
-    ):
-        raise ValueError(
-            f'Probe pixels ({probe_pixel_geometry}) differ from object pixels'
-            f' ({pixel_geometry}); resample the probe onto the object grid first.'
-        )
-
-    canvas_shape = (geometry.height_px, geometry.width_px)
-    start_array = None if start is None else start.get_layers_flattened()
-
-    if start_array is not None and start_array.shape != canvas_shape:
-        raise ValueError(
-            f'The {start_array.shape} start is not on the {canvas_shape} object canvas!'
-        )
-
     patterns = assembled_data.get_patterns()
-    modes = probe.get_array()
-    probe_extent_px = modes.shape[-2:]
-
-    if patterns.shape[-2:] != probe_extent_px:
-        raise ValueError(
-            f'Patterns of shape {patterns.shape[-2:]} do not match the {probe_extent_px} probe!'
-        )
-
-    indexes = numpy.asarray(assembled_data.get_indexes())
-    paired, positions = _pair_indexes_with_positions(
-        indexes, probe_positions, what='diffraction pattern'
-    )
-    pattern_rows = numpy.flatnonzero(paired)
-    chunks = [
-        slice(begin, min(begin + max_patterns_per_chunk, pattern_rows.size))
-        for begin in range(0, pattern_rows.size, max_patterns_per_chunk)
-    ]
-
-    probe_ensemble = ProbeEnsemble.from_probe(probe)
-    patch_bounds = resolve_probe_patch_bounds_on(probe_ensemble.get_geometry(), positions, geometry)
-    illumination = accumulate_probe_intensity_on(probe_ensemble, positions, geometry)
-    peak = float(illumination.max())
-
-    if not peak > 0.0:
-        raise ValueError('The probe illuminates nothing on the object canvas!')
-
-    support = illumination >= support_fraction * peak
-
-    corrections = DetectorCorrections(
+    scan = pair_with_patterns(numpy.asarray(assembled_data.get_indexes()), probe_positions, probes)
+    pattern_rows, positions, paired_probes = scan.pattern_rows, scan.positions, scan.probes
+    height_px, width_px = patterns.shape[-2:]
+    setup = prepare_spectral_refinement(
+        geometry,
+        positions,
+        paired_probes,
+        bad_pixels=assembled_data.get_bad_pixels(),
         background=assembled_data.get_background(),
         flat_field=assembled_data.get_flat_field(),
-        subtract_background=True,
-        divide_flat_field=True,
-    )
-    good_pixels = numpy.logical_not(
-        corrections.apply_to_bad_pixels(assembled_data.get_bad_pixels())
-    )
-    i0_scale = (
-        compute_i0_scale(
-            indexes[pattern_rows],
-            numpy.fromiter(i0_by_index.keys(), dtype=numpy.intp),
-            numpy.fromiter(i0_by_index.values(), dtype=numpy.float64),
-        )
-        if i0_by_index
-        else numpy.ones(pattern_rows.size)
-    )
-    forward, backward = _build_propagator_pair(
-        PropagatorParameters(
-            wavelength_m=photon_wavelength_m,
-            width_px=probe_extent_px[1],
-            height_px=probe_extent_px[0],
-            pixel_width_m=probe_pixel_geometry.width_m,
-            pixel_height_m=probe_pixel_geometry.height_m,
-            propagation_distance_m=propagation_distance_m,
-        ),
+        pattern_extent=ImageExtent(width_px=width_px, height_px=height_px),
+        photon_wavelength_m=photon_wavelength_m,
+        propagation_distance_m=propagation_distance_m,
         exit_wave_propagation=exit_wave_propagation,
+        start=start,
+        num_iterations=num_iterations,
+        preprocessing=preprocessing,
+        lower_bound=lower_bound,
+        threshold_fraction=threshold_fraction,
+        modulus=modulus,
+        support_fraction=support_fraction,
+        reference_floor=reference_floor,
     )
-    sandwich = (
-        FourierSandwich(forward)
-        if isinstance(forward, FresnelTransformPropagator)
-        else PropagatorSandwich(forward, backward)
-    )
+    forward_model = setup.forward_model
+    propagation = forward_model.build_propagation()
+    chunks = split_into_chunks(pattern_rows.size, max_patterns_per_chunk)
+    num_modes_px = paired_probes.get_array()[0].size
 
     # The cache holds the weights first, then the empty object's, then the shifted probes.
-    weight_bytes = (
-        pattern_rows.size * math.prod(probe_extent_px) * numpy.dtype(numpy.float32).itemsize
-    )
+    weight_bytes = pattern_rows.size * height_px * width_px * numpy.dtype(numpy.float32).itemsize
     budget = max_cached_bytes
     caches_weights = weight_bytes <= budget
     budget -= weight_bytes if caches_weights else 0
@@ -1118,39 +1107,41 @@ def generate_spectral_object(
     budget -= weight_bytes if caches_reference_weights else 0
     covariance_options: dict[str, Any] = dict(
         chunks=chunks,
-        bounds=patch_bounds,
+        bounds=forward_model.bounds,
         geometry=geometry,
-        sandwich=sandwich,
-        good_pixels=good_pixels,
+        propagation=propagation,
+        good_pixels=forward_model.good_pixels,
         preprocessing=preprocessing,
         lower_bound=lower_bound,
         threshold_fraction=threshold_fraction,
     )
 
     with set_workers(workers):
-        probes = ShiftedProbeStack(
-            modes,
-            patch_bounds,
+        probes_stack = ShiftedProbeStack(
+            paired_probes,
+            forward_model.bounds,
             chunks,
-            prepare=sandwich.prepare_probes,
-            cached=pattern_rows.size * modes.size * numpy.dtype(numpy.complex64).itemsize <= budget,
+            prepare=propagation.prepare_probes,
+            cached=pattern_rows.size * num_modes_px * numpy.dtype(numpy.complex64).itemsize
+            <= budget,
         )
         covariance = SpectralCovariance(
             intensities=partial(
                 measure_corrected_intensities,
                 patterns=patterns,
                 pattern_rows=pattern_rows,
-                corrections=corrections,
-                i0_scale=i0_scale,
+                corrections=forward_model.corrections,
             ),
-            probes=probes,
+            probes=probes_stack,
             cache_weights=caches_weights,
             **covariance_options,
         )
         reference = (
             SpectralCovariance(
-                intensities=partial(_predict_empty_intensities, probes=probes, sandwich=sandwich),
-                probes=probes,
+                intensities=partial(
+                    _predict_empty_intensities, probes=probes_stack, propagation=propagation
+                ),
+                probes=probes_stack,
                 cache_weights=caches_reference_weights,
                 **covariance_options,
             )
@@ -1160,45 +1151,27 @@ def generate_spectral_object(
         refinement = _SpectralRefinement(
             covariance,
             reference=reference,
-            # The optimal weights are no lower than -lower_bound and D^H D is at most the
-            # identity, so Z is no lower than -lower_bound times the peak illumination.
-            shift=lower_bound * peak if preprocessing == SpectralPreprocessing.OPTIMAL else 0.0,
-            support=support,
-            start_modulus=(
-                (
-                    numpy.ones(canvas_shape)
-                    if start_array is None
-                    else gaussian_filter(numpy.abs(start_array), _compute_rms_radius_px(modes))
-                )
-                if modulus is SpectralModulus.START
-                else None
-            ),
+            shift=setup.shift,
+            support=setup.support,
+            start_modulus=setup.start_modulus,
             reference_floor=reference_floor,
         )
         array = refinement.run(
-            (
-                support.astype(numpy.complex128)
-                if start_array is None
-                else start_array.astype(numpy.complex128)
-            ).ravel(),
+            setup.start,
             num_iterations=num_iterations,
             stop_when_residual_rises=stop_when_residual_rises,
         )
-        predicted = numpy.sum(numpy.square(numpy.abs(forward.propagate(modes))), axis=0)
 
-    consistency = _correlate(covariance.mean_pattern[good_pixels], predicted[good_pixels])
-    logger.debug(f'The probe predicts the mean pattern with correlation {consistency:.3f}.')
-
-    if consistency < min_probe_consistency:
-        logger.warning(
-            f'The probe predicts the mean diffraction pattern poorly (correlation'
-            f' {consistency:.2f}), so the spectral refinement follows its errors; an'
-            ' average-pattern probe at the measured defocus reproduces it.'
-        )
+    warn_if_probe_inconsistent(
+        compute_probe_consistency(
+            covariance.mean_pattern, setup.predicted_probe_intensity, forward_model.good_pixels
+        ),
+        minimum=min_probe_consistency,
+    )
 
     return Object(
         array=array[numpy.newaxis, :, :].astype(complex),
-        pixel_geometry=pixel_geometry,
+        pixel_geometry=geometry.get_pixel_geometry(),
         center=geometry.get_center(),
     )
 

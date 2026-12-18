@@ -18,7 +18,7 @@ from .constants import format_length
 from .files import FileReader, FileWriter
 from .fourier import fourier_shift_2d
 from .geometry import ImageExtent, PixelGeometry
-from .interpolate import resample_complex_on_grid, split_whole_pixel
+from .interpolate import interpolate_at_indexes, resample_complex_on_grid, split_whole_pixel
 from .probe_positions import ProbePosition
 from .propagate import (
     ExitWavePropagation,
@@ -26,7 +26,7 @@ from .propagate import (
     intensity,
 )
 from .scattering.geometry import ScatteringGeometry
-from .typing import ComplexArrayType, RealArrayType
+from .typing import BooleanArrayType, ComplexArrayType, IntegerArrayType, RealArrayType
 
 logger = logging.getLogger(__name__)
 
@@ -1263,6 +1263,121 @@ def conform_opr_weights(
                 opr_weights=None,
                 pixel_geometry=pixel_geometry,
             )
+
+
+def pair_opr_weights(
+    probes: ProbeEnsemble,
+    position_indexes: IntegerArrayType,
+    target_indexes: IntegerArrayType,
+    *,
+    keep: BooleanArrayType | None = None,
+) -> ProbeEnsemble:
+    """Re-express ``probes`` so its OPR weight rows pair with ``target_indexes``.
+
+    OPR weights carry one row per probe position, keyed by ``position_indexes``. The rows
+    are paired as positions are: rows sharing an index average into one anchor, a target
+    between anchors takes the linearly interpolated row, and a target outside the range
+    of the anchors is left out. The result holds one row per target in range, in target
+    order. With ``keep``, only the positions it marks take part, as when an index filter
+    has removed the rest. A probe with no OPR weights is returned unchanged.
+
+    Raises:
+        ValueError: If the OPR weights do not have one row per probe position.
+    """
+    weights = probes.get_opr_weights_or_none()
+
+    if weights is None:
+        return probes
+
+    if weights.shape[0] != position_indexes.size:
+        raise ValueError(
+            f'OPR weights have {weights.shape[0]} rows but the product has'
+            f' {position_indexes.size} probe positions; each row belongs to one probe position.'
+            ' Choose an OPR weight policy (Average or Reinitialize) to conform them.'
+        )
+
+    if keep is not None:
+        position_indexes = position_indexes[keep]
+        weights = weights[keep]
+
+    _, paired = interpolate_at_indexes(position_indexes, weights, target_indexes)
+    return ProbeEnsemble(
+        array=probes.get_array(),
+        opr_weights=paired.astype(weights.dtype),
+        pixel_geometry=_pixel_geometry_or_none(probes),
+    )
+
+
+def compute_probe_power_by_index(
+    probes: ProbeEnsemble, positions: Sequence[ProbePosition]
+) -> dict[int, float]:
+    """The power ``sum_k ||P_jk||^2`` of each position's probe, keyed by scan index.
+
+    The power is what the probe carries onto the sample at each position, so dividing a
+    detector sum by it corrects for the incident intensity the probe models. Without OPR
+    weights one probe describes every position and the power is the same everywhere, so
+    the mapping is empty. Positions sharing a scan index average into one value, as
+    :meth:`~ptychodus.api.probe_positions.ProbePositionSequence.get_i0_by_index` averages
+    I0.
+
+    Raises:
+        ValueError: If the OPR weights do not have one row per position.
+    """
+    weights = probes.get_opr_weights_or_none()
+
+    if weights is None:
+        return {}
+
+    if weights.shape[0] != len(positions):
+        raise ValueError(
+            f'OPR weights have {weights.shape[0]} rows but there are {len(positions)}'
+            ' probe positions; each row belongs to one probe position.'
+        )
+
+    array = probes.get_array()
+    basis = array[:, 0, :, :].reshape(array.shape[0], -1)
+    # The weights are real, so the mixed mode's power is the quadratic form w^T Re(U^H U) w.
+    gram = numpy.real(basis.conj() @ basis.T)
+    mixed_power = numpy.einsum('jr,rs,js->j', weights, gram, weights)
+    stable_power = float(numpy.sum(numpy.square(numpy.abs(array[0, 1:, :, :]))))
+    indexes = numpy.fromiter((position.index for position in positions), dtype=numpy.intp)
+    unique_indexes = numpy.unique(indexes)
+    _, power = interpolate_at_indexes(indexes, mixed_power + stable_power, unique_indexes)
+    return {int(index): float(value) for index, value in zip(unique_indexes, power, strict=True)}
+
+
+def normalize_by_probe_power(
+    moments: DiffractionMoments, probes: ProbeEnsemble, positions: Sequence[ProbePosition]
+) -> DiffractionMoments:
+    """Divide each detector sum by the power the probe carries at its position.
+
+    The detector sum is the sample's transmission times the incident intensity, and the
+    incident intensity is the probe's: with OPR weights it varies from position to
+    position, and each sum is scaled by ``mean(p) / p_j`` over the power ``p_j`` of
+    :func:`compute_probe_power_by_index`, paired with the patterns
+    by index as positions are. A pattern outside the range of the position indexes keeps
+    unit scale. Without OPR weights the probe is the same everywhere and the moments are
+    returned unchanged.
+    """
+    power_by_index = compute_probe_power_by_index(probes, positions)
+
+    if not power_by_index:
+        return moments
+
+    in_range, power = interpolate_at_indexes(
+        numpy.fromiter(power_by_index.keys(), dtype=numpy.intp),
+        numpy.fromiter(power_by_index.values(), dtype=numpy.float64),
+        moments.indexes,
+    )
+    usable = numpy.isfinite(power) & (power > 0.0)
+    scale = numpy.ones(moments.indexes.shape)
+
+    if usable.any():
+        rows = numpy.flatnonzero(in_range)[usable]
+        scale[rows] = numpy.mean(power[usable]) / power[usable]
+        logger.info('Scaling the detector sums by the probe power at each position.')
+
+    return moments.scale_detector_sums(scale)
 
 
 class ProbeFileReader(FileReader[ProbeEnsemble]):

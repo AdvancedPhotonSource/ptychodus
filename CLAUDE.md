@@ -48,6 +48,10 @@ Probe arrays and detector frames share the FFT bin origin, pixel `N // 2` per ax
 
 A product is in the exit frame of its `ProductMetadata.scattering_geometry`. Lab-frame data enters a product exactly once, through `api/scattering/frame.py::resolve_exit_frame_transform`, which falls back to the identity with a warning where the exit frame is undefined. Guide: [docs/source/bragg_laue.md](docs/source/bragg_laue.md).
 
+### Incident intensity
+
+I0 is a property of the probe: it sets the probe photon count (`estimate_incident_beam`) and corrects the moments the defocus chain reads. An object estimate never reads the positions' I0; it divides out the per-position power the probe ensemble carries as OPR weights (`normalize_by_probe_power`, and each placement's own probe in the spectral refinement), and without OPR weights uses the data as measured, as a reconstructor library fits them. A generated object is raw; scaling it — measured transmission or `fit_object_scale` — is the caller's.
+
 ### Plugin system
 
 `PluginRegistry.load_plugins()` calls each `ptychodus.plugins.*` module's `register_plugins(registry)`, logging and skipping a module that fails to load. **Never make plugin loading fatal.** Loading freezes registrations into read-only `PluginCatalog`s; a late `register_plugin` warns and is skipped. `ModelCore` wraps each catalog a core selects from in a `model/plugins.py::PluginChooser` **once** and shares it, since a second wrap holds an independent selection; lookup-only categories pass the catalog. Finish a self-made `PluginList` before wrapping it.

@@ -280,7 +280,7 @@ class TestAngularSpectrumPropagator:
         F2 = numpy.square(FX) + numpy.square(ar * FY)  # noqa: N806
         evanescent = F2 / numpy.square(params.dx) >= 1
         assert evanescent.any(), 'Test precondition: no evanescent modes found; adjust parameters'
-        numpy.testing.assert_array_equal(prop._transfer_function[ifftshift(evanescent)], 0.0)
+        numpy.testing.assert_array_equal(prop.get_transfer_function()[ifftshift(evanescent)], 0.0)
 
     def test_transfer_function_unit_magnitude_for_propagating_modes(self) -> None:
         """TF has |TF|=1 for all propagating spatial frequencies."""
@@ -290,8 +290,20 @@ class TestAngularSpectrumPropagator:
         ar = params.pixel_aspect_ratio
         F2 = numpy.square(FX) + numpy.square(ar * FY)  # noqa: N806
         propagating = F2 / numpy.square(params.dx) < 1
-        tf_mag = numpy.abs(prop._transfer_function[ifftshift(propagating)])
+        tf_mag = numpy.abs(prop.get_transfer_function()[ifftshift(propagating)])
         numpy.testing.assert_allclose(tf_mag, 1.0, atol=1e-12)
+
+    @pytest.mark.parametrize('shape', [(16, 16), (15, 17)])
+    def test_the_propagator_is_the_transfer_function_between_an_fft_pair(
+        self, shape: tuple[int, int]
+    ) -> None:
+        """The centering shifts commute with the circulant multiply, at odd extents too."""
+        params = _make_params(0.01, width_px=shape[1], height_px=shape[0])
+        prop = AngularSpectrumPropagator(params)
+        rng = numpy.random.default_rng(0)
+        wavefield = rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+        expected = numpy.fft.ifft2(prop.get_transfer_function() * numpy.fft.fft2(wavefield))
+        numpy.testing.assert_allclose(prop.propagate(wavefield), expected, atol=1e-12)
 
 
 # ---------------------------------------------------------------------------

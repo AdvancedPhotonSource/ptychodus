@@ -34,18 +34,22 @@ from ptychodus.api.propagate import (
     PropagatorParameters,
 )
 from ptychodus.api.simulate.diffraction import generate_diffraction_data
-from ptychodus.api.spectral import (
-    FourierSandwich,
-    PropagatorSandwich,
+from ptychodus.api.forward_model import (
+    AmplitudeFit,
+    FoldedFresnelTransform,
+    PropagatorPair,
     ShiftedProbeStack,
+    _build_propagator_pair,
+    fit_object_scale,
+    measure_corrected_intensities,
+)
+from ptychodus.api.spectral import (
     SpectralCovariance,
     SpectralPreprocessing,
     _compute_spectral_weights,
-    measure_corrected_intensities,
 )
 from ptychodus.api.simulate.object import (
     SpectralModulus,
-    _build_propagator_pair,
     compute_stxm_dpc_signals,
     generate_spectral_object,
     generate_stxm_dpc_object,
@@ -190,10 +194,14 @@ def _far_field_case() -> tuple[Probe, list[ProbePosition], AssembledDiffractionD
     return probe, positions, _simulate(probe, positions)
 
 
+def _ensemble(probe: Probe | ProbeEnsemble) -> ProbeEnsemble:
+    return probe if isinstance(probe, ProbeEnsemble) else ProbeEnsemble.from_probe(probe)
+
+
 def _estimate(
     data: AssembledDiffractionData,
     positions: Sequence[ProbePosition],
-    probe: Probe,
+    probe: Probe | ProbeEnsemble,
     *,
     exit_wave_propagation: ExitWavePropagation = ExitWavePropagation.FRAUNHOFER,
     geometry: ObjectGeometry | None = None,
@@ -203,7 +211,7 @@ def _estimate(
         _geometry() if geometry is None else geometry,
         data,
         positions,
-        probe=probe,
+        probes=_ensemble(probe),
         photon_wavelength_m=_WAVELENGTH_M,
         propagation_distance_m=_NEAR_FIELD_DISTANCE_M
         if exit_wave_propagation.is_near_field
@@ -317,14 +325,27 @@ def test_the_adjoint_is_the_adjoint(
         ),  # angular spectrum, through the propagators
     ],
 )
+@pytest.mark.parametrize('with_opr', [False, True])
+@pytest.mark.parametrize('probe_shape', [(8, 8), (7, 7), (8, 7)])
 def test_the_refinement_is_repeated_products_of_the_dense_covariance(
-    exit_wave_propagation: ExitWavePropagation, distance_m: float
+    exit_wave_propagation: ExitWavePropagation,
+    distance_m: float,
+    probe_shape: tuple[int, int],
+    with_opr: bool,
 ) -> None:
     """On a canvas small enough to write ``Z`` down, the estimate is ``(Z + sigma I)^n`` of
-    the start, ``sigma`` the floor of the optimal weights times the peak illumination."""
-    extent_px, probe_px, num_iterations = 16, 8, 3
+    the start, ``sigma`` the floor of the optimal weights times the peak illumination;
+    for odd and mixed extents too, and with OPR weights placing each position's own probe."""
+    extent_px, num_iterations = 16, 3
+    probe_height_px, probe_width_px = probe_shape
     geometry = _geometry(extent_px)
-    probe = _defocused_disk_probe(extent_px=probe_px)
+    yy, xx = numpy.indices(probe_shape) - (numpy.array(probe_shape)[:, None, None] - 1) / 2
+    disk = (numpy.hypot(xx, yy) < min(probe_shape) / 4) * 30.0
+    mode = propagate_probe(
+        Probe(array=disk.astype(complex), pixel_geometry=_PIXEL_GEOMETRY),
+        photon_wavelength_m=_WAVELENGTH_M,
+        propagation_distance_m=20e-6,
+    ).get_array()[0]
     positions = [
         ProbePosition(index=index, x_m=x_px * _PIXEL_SIZE_M, y_m=y_px * _PIXEL_SIZE_M)
         for index, (x_px, y_px) in enumerate(
@@ -332,12 +353,23 @@ def test_the_refinement_is_repeated_products_of_the_dense_covariance(
         )
     ]
     rng = numpy.random.default_rng(4)
-    patterns = rng.poisson(50.0 * rng.uniform(size=(len(positions), probe_px, probe_px)))
+    probe = (
+        ProbeEnsemble(
+            array=numpy.stack([mode, numpy.roll(mode, 1, axis=-1)])[:, numpy.newaxis],
+            opr_weights=numpy.column_stack(
+                [rng.uniform(0.6, 1.4, len(positions)), rng.uniform(-0.5, 0.5, len(positions))]
+            ),
+            pixel_geometry=_PIXEL_GEOMETRY,
+        )
+        if with_opr
+        else ProbeEnsemble.from_probe(Probe(array=mode, pixel_geometry=_PIXEL_GEOMETRY))
+    )
+    patterns = rng.poisson(50.0 * rng.uniform(size=(len(positions), *probe_shape)))
     data = AssembledDiffractionData(
         numpy.arange(len(positions)),
         patterns.astype(float),
         _PIXEL_GEOMETRY,
-        numpy.zeros((probe_px, probe_px), dtype=bool),
+        numpy.zeros(probe_shape, dtype=bool),
     )
     lower_bound = 0.25
     normalized = patterns / patterns.mean()
@@ -347,8 +379,8 @@ def test_the_refinement_is_repeated_products_of_the_dense_covariance(
     forward, _ = _build_propagator_pair(
         PropagatorParameters(
             wavelength_m=_WAVELENGTH_M,
-            width_px=probe_px,
-            height_px=probe_px,
+            width_px=probe_width_px,
+            height_px=probe_height_px,
             pixel_width_m=_PIXEL_SIZE_M,
             pixel_height_m=_PIXEL_SIZE_M,
             propagation_distance_m=distance_m,
@@ -356,10 +388,10 @@ def test_the_refinement_is_repeated_products_of_the_dense_covariance(
         exit_wave_propagation=exit_wave_propagation,
     )
     covariance = numpy.zeros((extent_px**2, extent_px**2), dtype=complex)
-    patches = iter_probe_patches_on(ProbeEnsemble.from_probe(probe), positions, geometry)
+    patches = iter_probe_patches_on(probe, positions, geometry)
 
     for patch, weight in zip(patches, weights):
-        sensing = numpy.zeros((probe_px**2, extent_px**2), dtype=complex)
+        sensing = numpy.zeros((probe_height_px * probe_width_px, extent_px**2), dtype=complex)
 
         for pixel in range(extent_px**2):
             canvas = numpy.zeros(extent_px**2, dtype=complex)
@@ -371,9 +403,7 @@ def test_the_refinement_is_repeated_products_of_the_dense_covariance(
 
         covariance += sensing.conj().T @ (weight.ravel()[:, None] * sensing)
 
-    illumination = accumulate_probe_intensity_on(
-        ProbeEnsemble.from_probe(probe), positions, geometry
-    )
+    illumination = accumulate_probe_intensity_on(probe, positions, geometry)
     support = illumination >= 0.05 * illumination.max()
     shifted = covariance + lower_bound * illumination.max() * numpy.eye(extent_px**2)
     # The shift bounds the spectrum below by zero.
@@ -422,7 +452,7 @@ def test_chunking_and_the_probe_cache_change_nothing() -> None:
         ),  # angular spectrum, through the propagators
     ],
 )
-def test_the_amplitude_residual_is_the_scaled_misfit_of_the_predicted_amplitudes(
+def test_the_amplitude_fit_is_the_least_squares_scale_of_the_predicted_amplitudes(
     exit_wave_propagation: ExitWavePropagation, distance_m: float
 ) -> None:
     extent_px, probe_px = 16, 8
@@ -457,10 +487,10 @@ def test_the_amplitude_residual_is_the_scaled_misfit_of_the_predicted_amplitudes
     ensemble = ProbeEnsemble.from_probe(probe)
     bounds = resolve_probe_patch_bounds_on(ensemble.get_geometry(), positions, geometry)
     chunks = [slice(0, 4), slice(4, len(positions))]
-    sandwich = (
-        FourierSandwich(forward)
+    propagation = (
+        FoldedFresnelTransform(forward)
         if isinstance(forward, FresnelTransformPropagator)
-        else PropagatorSandwich(forward, backward)
+        else PropagatorPair(forward, backward)
     )
     covariance = SpectralCovariance(
         intensities=partial(
@@ -468,15 +498,14 @@ def test_the_amplitude_residual_is_the_scaled_misfit_of_the_predicted_amplitudes
             patterns=patterns,
             pattern_rows=numpy.arange(len(positions)),
             corrections=DetectorCorrections(),
-            i0_scale=numpy.ones(len(positions)),
         ),
         chunks=chunks,
         bounds=bounds,
         geometry=geometry,
         probes=ShiftedProbeStack(
-            probe.get_array(), bounds, chunks, prepare=sandwich.prepare_probes, cached=False
+            ensemble, bounds, chunks, prepare=propagation.prepare_probes, cached=False
         ),
-        sandwich=sandwich,
+        propagation=propagation,
         good_pixels=~bad_pixels,
         preprocessing=SpectralPreprocessing.IDENTITY,
         lower_bound=0.0,
@@ -498,8 +527,32 @@ def test_the_amplitude_residual_is_the_scaled_misfit_of_the_predicted_amplitudes
     scale = numpy.sum(predicted * measured) / numpy.sum(predicted**2)
     expected = numpy.sum((measured - scale * predicted) ** 2) / numpy.sum(measured**2)
 
-    # Single-precision waves.
-    assert covariance.measure_amplitude_residual(canvas) == pytest.approx(expected, rel=1e-5)
+    fit = covariance.measure_amplitude_fit(canvas)
+
+    # Single-precision waves; the propagator is unitary, so the scale is in probe units.
+    assert fit.residual == pytest.approx(expected, rel=1e-5)
+    assert fit.scale == pytest.approx(scale, rel=1e-5)
+
+    data = AssembledDiffractionData(
+        numpy.arange(len(positions)), patterns, _PIXEL_GEOMETRY, bad_pixels
+    )
+    object_ = Object(
+        array=canvas[numpy.newaxis], pixel_geometry=_PIXEL_GEOMETRY, center=geometry.get_center()
+    )
+
+    for max_patterns_per_chunk in (1, 4, 64):
+        fitted = fit_object_scale(
+            object_,
+            data,
+            positions,
+            probes=ensemble,
+            photon_wavelength_m=_WAVELENGTH_M,
+            propagation_distance_m=distance_m,
+            exit_wave_propagation=exit_wave_propagation,
+            max_patterns_per_chunk=max_patterns_per_chunk,
+        )
+        assert fitted.residual == pytest.approx(expected, rel=1e-5)
+        assert fitted.scale == pytest.approx(scale, rel=1e-5)
 
 
 # -- recovery --------------------------------------------------------------------------
@@ -781,16 +834,76 @@ def test_bad_pixels_carry_no_weight() -> None:
     )
 
 
-def test_i0_removes_a_beam_decay() -> None:
-    probe, positions, data = _far_field_case()
-    reference = _estimate(data, positions, probe)
+def _fit_truth(
+    data: AssembledDiffractionData, positions: Sequence[ProbePosition], probes: ProbeEnsemble
+) -> AmplitudeFit:
+    return fit_object_scale(
+        Object(
+            array=_truth()[numpy.newaxis],
+            pixel_geometry=_PIXEL_GEOMETRY,
+            center=ObjectCenter(x_m=0.0, y_m=0.0),
+        ),
+        data,
+        positions,
+        probes=probes,
+        photon_wavelength_m=_WAVELENGTH_M,
+        propagation_distance_m=_FAR_FIELD_DISTANCE_M,
+        exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
+    )
+
+
+def test_opr_weights_carry_a_beam_decay() -> None:
+    """A beam that decays between positions is a probe that does: with OPR weights of
+    ``sqrt(r_j)`` the forward model predicts the decayed data exactly, so the truth fits
+    them as it fits the undecayed data, at unit scale."""
+    probe = _defocused_disk_probe()
+    positions = _grid_positions(14, 4)
+    data = _simulate(probe, positions, with_noise=False)
     decay = numpy.linspace(1.0, 0.6, len(positions))
     decayed = _with(data, patterns=numpy.array(data.get_patterns()) * decay[:, None, None])
-    i0_by_index = {int(index): 500.0 * float(d) for index, d in zip(data.get_indexes(), decay)}
+    decaying_probe = ProbeEnsemble(
+        array=probe.get_array()[numpy.newaxis],
+        opr_weights=numpy.sqrt(decay)[:, numpy.newaxis],
+        pixel_geometry=_PIXEL_GEOMETRY,
+    )
 
-    estimate = _estimate(decayed, positions, probe, i0_by_index=i0_by_index)
+    for fit in (
+        _fit_truth(data, positions, ProbeEnsemble.from_probe(probe)),
+        _fit_truth(decayed, positions, decaying_probe),
+    ):
+        assert fit.residual < 1e-6
+        assert fit.scale == pytest.approx(1.0, rel=1e-4)
 
-    numpy.testing.assert_allclose(estimate, reference, atol=1e-6)
+    # Z weights each position by its decay, so the refinements differ, but only slightly.
+    reference = _estimate(data, positions, probe)
+    estimate = _estimate(decayed, positions, decaying_probe)
+    assert _correlation(estimate, reference) > 0.99
+
+
+def test_unit_opr_weights_are_the_probe_itself() -> None:
+    probe, positions, data = _far_field_case()
+    reference = _estimate(data, positions, probe)
+    mode = probe.get_array()[0]
+    basis = numpy.stack([mode, numpy.roll(mode, 3, axis=-1)])[:, numpy.newaxis]
+    weights = numpy.zeros((len(positions), 2))
+    weights[:, 0] = 1.0
+    ensemble = ProbeEnsemble(array=basis, opr_weights=weights, pixel_geometry=_PIXEL_GEOMETRY)
+
+    numpy.testing.assert_allclose(_estimate(data, positions, ensemble), reference, atol=1e-6)
+
+
+def test_the_probe_scale_moves_into_the_fitted_object_scale() -> None:
+    """``Z`` scales by ``c^2`` with the probe, which the power steps absorb, so the raw
+    estimate stays put while the fitted scale takes ``1 / c``."""
+    probe, positions, data = _far_field_case()
+    brighter = Probe(array=3.0 * probe.get_array(), pixel_geometry=_PIXEL_GEOMETRY)
+
+    numpy.testing.assert_allclose(
+        _estimate(data, positions, brighter), _estimate(data, positions, probe), atol=1e-6
+    )
+    assert _fit_truth(data, positions, ProbeEnsemble.from_probe(brighter)).scale == pytest.approx(
+        _fit_truth(data, positions, ProbeEnsemble.from_probe(probe)).scale / 3.0, rel=1e-6
+    )
 
 
 def test_carried_detector_maps_are_applied_as_the_moments_apply_them() -> None:
@@ -904,7 +1017,7 @@ def test_far_field_needs_a_distance() -> None:
             _geometry(),
             data,
             positions,
-            probe=probe,
+            probes=ProbeEnsemble.from_probe(probe),
             photon_wavelength_m=_WAVELENGTH_M,
             propagation_distance_m=0.0,
             exit_wave_propagation=ExitWavePropagation.FRAUNHOFER,
@@ -970,7 +1083,7 @@ def test_the_generator_matches_the_function(start: SpectralStart, shadow_correct
         SpectralOptions(start=start, shadow_correction=shadow_correction),
         _Provider(data, positions),
         rng=numpy.random.default_rng(0),
-        probe=probe,
+        probes=ProbeEnsemble.from_probe(probe),
     )
 
     expected = _estimate(
@@ -1001,7 +1114,7 @@ def test_the_generator_waits_for_the_moments() -> None:
             SpectralOptions(),
             _Provider(data, positions, with_moments=False),
             rng=numpy.random.default_rng(0),
-            probe=probe,
+            probes=ProbeEnsemble.from_probe(probe),
         )
 
 
@@ -1013,5 +1126,5 @@ def test_the_generator_needs_a_probe() -> None:
             SpectralOptions(),
             _Provider(data, positions),
             rng=numpy.random.default_rng(0),
-            probe=None,
+            probes=None,
         )

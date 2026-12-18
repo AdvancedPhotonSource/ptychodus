@@ -3,7 +3,7 @@ from .builder_factory import ObjectBuilderFactory
 from .item import ObjectRepositoryItem
 from .item_factory import ObjectRepositoryItemFactory
 from .plugin import PluginObjectBuilder
-from .settings import ObjectSettings
+from .settings import ObjectScale, ObjectSettings
 
 __all__ = [
     'FromFileObjectBuilder',
@@ -12,6 +12,7 @@ __all__ = [
     'ObjectBuilderFactory',
     'ObjectRepositoryItem',
     'ObjectRepositoryItemFactory',
+    'ObjectScale',
     'ObjectSettings',
     'PluginObjectBuilder',
 ]

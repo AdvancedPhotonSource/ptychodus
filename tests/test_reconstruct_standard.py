@@ -370,7 +370,7 @@ def _phase_scan() -> tuple[
         moments=moments,
         incident_photon_count=float(moments.detector_sums.max()),
         mean_amplitude_transmission=_TRANSMISSION,
-        decay_corrected=False,
+        uncorrected_moments=moments,
     )
     return object_geometry, incident_beam, positions, probe, data.get_image_extent()
 
@@ -389,7 +389,7 @@ def _generate(
         object_geometry,
         beam if incident_beam is None else incident_beam,
         positions,
-        probe,
+        ProbeEnsemble.from_probe(probe),
         detector_extent=extent,
         exit_wave_propagation=exit_wave_propagation,
         scattering_geometry=(
@@ -430,7 +430,10 @@ def test_a_failed_stxm_dpc_falls_back_to_uniform(caplog: pytest.LogCaptureFixtur
     # No signal anywhere: STXM-DPC refuses a mean intensity of zero.
     empty = replace(
         beam,
-        moments=replace(beam.moments, detector_sums=numpy.zeros_like(beam.moments.detector_sums)),
+        uncorrected_moments=replace(
+            beam.uncorrected_moments,
+            detector_sums=numpy.zeros_like(beam.uncorrected_moments.detector_sums),
+        ),
     )
 
     with caplog.at_level(logging.WARNING):

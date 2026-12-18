@@ -66,7 +66,7 @@ from ptychodus.api.preprocess.diffraction import (
     FilterValuesStep,
 )
 from ptychodus.api.preprocess.noise import compute_robust_statistics
-from ptychodus.api.probe import Probe, ProbeGeometry, ProbeEnsemble
+from ptychodus.api.probe import Probe, ProbeGeometry, ProbeEnsemble, normalize_by_probe_power
 from ptychodus.api.probe_positions import RASTER_LINE_INDEX_STRIDE, ProbePositionSequence
 from ptychodus.api.product import Product, ProductMetadata
 from ptychodus.api.propagate import ExitWavePropagation
@@ -989,7 +989,7 @@ def _generate_initial_object(
     object_geometry: ObjectGeometry,
     incident_beam: IncidentBeamEstimate,
     positions: ProbePositionSequence,
-    probe: Probe,
+    probes: ProbeEnsemble,
     *,
     detector_extent: ImageExtent,
     exit_wave_propagation: ExitWavePropagation,
@@ -997,8 +997,10 @@ def _generate_initial_object(
 ) -> Object:
     """The object the reconstruction starts from, scaled to the measured transmission.
 
-    STXM-DPC reads the incident-beam estimate's moments, already corrected for beam decay
-    by I0, and the probe sets the region it is supported on. It needs Fraunhofer or
+    STXM-DPC reads the incident-beam estimate's uncorrected moments, each detector sum
+    divided by the power the probe ensemble carries at its position, and the mean probe
+    sets the region it is supported on; a change in the incident beam belongs to the
+    probe, not the object, so the I0 the positions record is not applied. It needs Fraunhofer or
     Fresnel-transform propagation, and a forward geometry: off axis the positions are in the exit frame while the centroids
     are not. Where it cannot serve, or fails, the object is uniform. Either way it is not
     transparent but scaled to the mean transmission the patterns imply, so the exit wave
@@ -1017,10 +1019,14 @@ def _generate_initial_object(
             try:
                 object_ = generate_stxm_dpc_object(
                     object_geometry,
-                    STXMDPCSignals.from_moments(incident_beam.moments),
+                    STXMDPCSignals.from_moments(
+                        normalize_by_probe_power(
+                            incident_beam.uncorrected_moments, probes, list(positions)
+                        )
+                    ),
                     positions,
                     detector_extent=detector_extent,
-                    probe=probe,
+                    probe=probes.get_mean_probe(),
                 )
             except ValueError as exc:
                 logger.warning('STXM-DPC failed (%s); generating a uniform initial object.', exc)
@@ -1571,7 +1577,7 @@ def run_standard_reconstruction(profile: InstrumentProfile) -> ExitCode:
         object_geometry,
         incident_beam,
         positions,
-        probe,
+        probe_ensemble,
         detector_extent=assembled_data.get_image_extent(),
         exit_wave_propagation=exit_wave_propagation,
         scattering_geometry=scattering_geometry,

@@ -24,7 +24,7 @@ from .diffraction import (
 from .geometry import ImageExtent, PixelGeometry
 from .interpolate import interpolate_at_indexes
 from .object import Object
-from .probe import ProbeEnsemble
+from .probe import ProbeEnsemble, pair_opr_weights
 from .probe_positions import ProbePositionSequence, ProbePosition
 from .product import LossValue, Product
 from .propagate import ExitWavePropagation, compute_full_aperture_fresnel_number
@@ -384,14 +384,6 @@ def prepare_reconstruct_input(
     pos_y_all = product.probe_positions.get_coordinates_y_m()
 
     pos_i0_all = product.probe_positions.get_i0()
-    opr_weights_all = product.probes.get_opr_weights_or_none()
-
-    if opr_weights_all is not None and opr_weights_all.shape[0] != n_positions:
-        raise ValueError(
-            f'OPR weights have {opr_weights_all.shape[0]} rows but the product has'
-            f' {n_positions} probe positions; each row belongs to one probe position.'
-            ' Choose an OPR weight policy (Average or Reinitialize) to conform them.'
-        )
 
     pos_keep = numpy.fromiter(
         (index_filter(int(i)) for i in pos_indexes_all),
@@ -442,17 +434,9 @@ def prepare_reconstruct_input(
     if pos_i0 is not None:
         _, i0 = interpolate_at_indexes(pos_indexes, pos_i0, filtered_pattern_indexes)
 
-    probes = product.probes
-    if opr_weights_all is not None:
-        opr_weights = opr_weights_all[pos_keep]
-        _, mean_weights = interpolate_at_indexes(pos_indexes, opr_weights, filtered_pattern_indexes)
-        opr_weights_out = mean_weights.astype(opr_weights.dtype)
-
-        probes = ProbeEnsemble(
-            array=probes.get_array(),
-            opr_weights=opr_weights_out,
-            pixel_geometry=probes.get_pixel_geometry(),
-        )
+    probes = pair_opr_weights(
+        product.probes, pos_indexes_all, filtered_pattern_indexes, keep=pos_keep
+    )
 
     n_averaged = pos_indexes.size - unique_pos_indexes.size
     n_interpolated = int((~exact_match).sum())

@@ -131,9 +131,9 @@ Nothing else is wired. `ModelCore` takes whatever registered, and `ControllerCor
 
 ### 7. Say where the options are persisted
 
-Add `src/ptychodus/model/processing/_<library>_sections.py` exporting `sections()`, one `OptionsSection` per settings group, and list it in `_SECTIONS_BY_LIBRARY` in [src/ptychodus/model/processing/core.py](../../../src/ptychodus/model/processing/core.py) keyed by the name the library registers under. Entries are asked per reconstructor — `(name, declared_options) -> sections` — so wrap a table that is the same for every reconstructor a library offers in `_regardless`; answer the arguments only when the groups differ per reconstructor, as pty-chi's do. A library absent from that table registers no groups and runs on its declared defaults. The table is **transitional**, retiring with the flat INI layout.
+A declaration ptychodus owns — the models of step 2 — is listed in `_BRANCHES_BY_LIBRARY` in [src/ptychodus/model/processing/core.py](../../../src/ptychodus/model/processing/core.py), keyed by the library's display name: one `OptionsBranch(group_name, root_path=..., prefix=...)` per settings group, each pointing at a flat model, since `describe()` does not recurse. The fields carry their own bounds and text, and the field name is the key, so nothing else is written. A declaration ptychodus does not own goes in `_SECTIONS_BY_LIBRARY` with a per-library `flatten.py` table instead, as pty-chi's does. A library absent from both registers no groups and runs on its declared defaults.
 
-Two guard tests cover the table: every name in it must match a registered library, because a rename would otherwise silently drop the library's settings, and every name must also appear in the golden fixture's group-prefix table, which is what lets that fixture keep checking the rest of the tree when the library is not installed.
+`tests/test_settings_tables.py` checks that every name in either table matches a registered library, because a rename would otherwise silently drop the library's settings.
 
 ### 8. Optional-dependency plumbing
 

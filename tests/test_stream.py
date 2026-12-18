@@ -22,7 +22,11 @@ import pytest
 import yaml
 from pydantic import BaseModel, Field, ValidationError
 
-from ptychodus.api.accumulate import DiffractionMoments, compute_diffraction_moments
+from ptychodus.api.accumulate import (
+    DiffractionMoments,
+    compute_diffraction_moments,
+    estimate_incident_beam,
+)
 from ptychodus.api.assemble import AssembledDiffractionData, assemble_dataset
 from ptychodus.api.diffraction import (
     DiffractionDatasetLayoutNode,
@@ -77,6 +81,8 @@ from ptychodus.api.storage import (
     load_manifest,
     resolve_storage_inputs,
 )
+
+from ptychodus.plugins.object.phase_retrieval import STXMDPCObjectGenerator
 
 from parallax_scan_fixtures import METADATA, make_positions, simulate_scan
 
@@ -1068,6 +1074,18 @@ def test_invalid_samples_are_counted_and_a_final_estimate_without_i0_is_warned_a
     assert len(without_i0) == 1
 
 
+def _mean_amplitude_transmission(snapshot: ScanSnapshot) -> float:
+    return estimate_incident_beam(
+        snapshot.get_diffraction_moments(), snapshot.get_probe_positions().get_i0_by_index()
+    ).mean_amplitude_transmission
+
+
+def _assert_uniform(product: Product, amplitude: float) -> None:
+    array = product.object_.get_array()
+    numpy.testing.assert_allclose(numpy.abs(array), amplitude)
+    assert not numpy.any(numpy.angle(array))
+
+
 def test_the_parallax_is_not_measured_in_near_field(monkeypatch: pytest.MonkeyPatch) -> None:
     setup = _setup()
     session = _streamed_session(setup)
@@ -1085,6 +1103,8 @@ def test_the_parallax_is_not_measured_in_near_field(monkeypatch: pytest.MonkeyPa
     product = estimate_product(snapshot, setup)
 
     assert product.metadata.focus_object_distance_m == 0.0
+    # A hologram has no centroids, so the object is uniform at the mean transmission.
+    _assert_uniform(product, _mean_amplitude_transmission(snapshot))
 
 
 def test_an_explicit_zero_focus_skips_the_parallax(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1104,6 +1124,19 @@ def test_an_explicit_zero_focus_skips_the_parallax(monkeypatch: pytest.MonkeyPat
     product = estimate_product(snapshot, setup)
 
     assert product.metadata.focus_object_distance_m == 0.0
+    # STXM-DPC's contrast map of mean one, scaled to the mean transmission.
+    generator = STXMDPCObjectGenerator()
+    contrast = generator.generate(
+        generator.get_default_options(),
+        snapshot,
+        rng=numpy.random.default_rng(),
+        probes=product.probes,
+    )
+    transmission = _mean_amplitude_transmission(snapshot)
+    assert transmission < 1.0
+    numpy.testing.assert_allclose(
+        product.object_.get_array(), transmission * contrast.get_array(), rtol=1e-12
+    )
 
 
 def test_an_unresolved_focus_takes_the_window_prior(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1124,8 +1157,7 @@ def test_an_unresolved_focus_takes_the_window_prior(monkeypatch: pytest.MonkeyPa
 
     assert product.metadata.focus_object_distance_m < 0.0
     # STXM-DPC would correct for a probe phase the window prior does not know.
-    array = product.object_.get_array()
-    assert numpy.ptp(numpy.abs(array)) == 0.0 and not numpy.any(numpy.angle(array))
+    _assert_uniform(product, _mean_amplitude_transmission(snapshot))
 
 
 _RESOLVED_PARALLAX = ParallaxEstimate(

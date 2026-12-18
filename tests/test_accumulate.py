@@ -899,7 +899,6 @@ def test_an_unattenuated_scan_is_transparent() -> None:
 
     assert estimate.incident_photon_count == pytest.approx(64.0)
     assert estimate.mean_amplitude_transmission == pytest.approx(1.0)
-    assert not estimate.decay_corrected
 
 
 def test_without_i0_the_brightest_patterns_stand_in_for_the_empty_beam() -> None:
@@ -928,7 +927,6 @@ def test_uncalibrated_i0_corrects_the_decay_before_the_quantile() -> None:
     """The beam halves for the second pattern, so its half-height total is no absorption."""
     estimate = estimate_incident_beam(_with_detector_sums([64.0, 32.0]), {0: 2.0, 1: 1.0})
 
-    assert estimate.decay_corrected
     numpy.testing.assert_allclose(estimate.moments.detector_sums, [48.0, 48.0])
     assert estimate.incident_photon_count == pytest.approx(48.0)
     assert estimate.mean_amplitude_transmission == pytest.approx(1.0)
@@ -939,7 +937,6 @@ def test_calibrated_i0_gives_the_incident_photons_and_a_per_position_transmissio
         _with_detector_sums([64.0, 32.0]), {0: 32.0, 1: 32.0}, i0_photons_per_count=2.0
     )
 
-    assert estimate.decay_corrected
     assert estimate.incident_photon_count == pytest.approx(64.0)
     # Per-position intensity transmissions are 1.0 and 0.5; their mean is 0.75.
     assert estimate.mean_amplitude_transmission == pytest.approx(numpy.sqrt(0.75))
@@ -953,7 +950,6 @@ def test_a_calibration_without_i0_is_unused() -> None:
     assert calibrated.mean_amplitude_transmission == pytest.approx(
         plain.mean_amplitude_transmission
     )
-    assert not calibrated.decay_corrected
 
 
 def test_a_non_positive_calibration_leaves_i0_uncalibrated() -> None:

@@ -36,13 +36,8 @@ from .probe_positions import ProbePosition, ProbePositionSequence, select_centra
 from .propagate import FresnelTransformPropagator, PropagatorParameters
 from .simulate.object import compute_stxm_dpc_signals, generate_stxm_dpc_object
 from .simulate.probe import generate_average_pattern_probe
-from .spectral import (
-    FourierSandwich,
-    ShiftedProbeStack,
-    SpectralCovariance,
-    SpectralPreprocessing,
-    measure_corrected_intensities,
-)
+from .forward_model import FoldedFresnelTransform, ShiftedProbeStack, measure_corrected_intensities
+from .spectral import SpectralCovariance, SpectralPreprocessing
 from .typing import RealArrayType
 
 __all__ = [
@@ -328,7 +323,7 @@ class _AutofocusResidual:
         ]
         height_px, width_px = assembled_data.get_patterns().shape[-2:]
         pixel_geometry = start_probe.get_pixel_geometry()
-        self._sandwich = FourierSandwich(
+        self._propagation = FoldedFresnelTransform(
             FresnelTransformPropagator(
                 PropagatorParameters(
                     wavelength_m=photon_wavelength_m,
@@ -369,7 +364,6 @@ class _AutofocusResidual:
             patterns=assembled_data.get_patterns(),
             pattern_rows=self._pattern_rows,
             corrections=corrections,
-            i0_scale=numpy.ones(self._pattern_rows.size),
         )
 
     @property
@@ -379,20 +373,19 @@ class _AutofocusResidual:
     def measure(self, probe: Probe) -> float:
         """``sum ||sqrt(y) - s |D(P O)|||^2 / sum y`` over the good pixels, ``s`` fitted, where
         ``O`` keeps the start's modulus and takes its phase from one product with *probe*."""
-        modes = probe.get_array()
         covariance = SpectralCovariance(
             intensities=self._intensities,
             chunks=self._chunks,
             bounds=self._bounds,
             geometry=self._geometry,
             probes=ShiftedProbeStack(
-                modes,
+                ProbeEnsemble.from_probe(probe),
                 self._bounds,
                 self._chunks,
-                prepare=self._sandwich.prepare_probes,
+                prepare=self._propagation.prepare_probes,
                 cached=True,
             ),
-            sandwich=self._sandwich,
+            propagation=self._propagation,
             good_pixels=self._good_pixels,
             preprocessing=SpectralPreprocessing.IDENTITY,
             lower_bound=0.0,
@@ -403,7 +396,7 @@ class _AutofocusResidual:
         estimate = numpy.where(
             self._region, self._start_modulus * numpy.exp(1j * numpy.angle(refined)), 1.0
         )
-        return covariance.measure_amplitude_residual(estimate)
+        return covariance.measure_amplitude_fit(estimate).residual
 
 
 def estimate_defocus_by_autofocus(

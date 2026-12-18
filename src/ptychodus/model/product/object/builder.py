@@ -10,11 +10,12 @@ from ptychodus.api.object import (
     ObjectGeometryProvider,
     resample_object_to_pixel_size,
 )
+from ptychodus.api.forward_model import fit_object_scale
 from ptychodus.api.simulate.object import generate_layers, pad_object
-from ptychodus.api.probe import Probe, ProbeEnsemble
+from ptychodus.api.probe import ProbeEnsemble
 
 from ...parameters import ParameterGroup
-from .settings import ObjectSettings
+from .settings import ObjectScale, ObjectSettings
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,8 @@ class ObjectBuilder(ParameterGroup):
         self._add_parameter('extra_padding_x', self.extra_padding_x)
         self.extra_padding_y = settings.extra_padding_y.copy()
         self._add_parameter('extra_padding_y', self.extra_padding_y)
+        self.scale = settings.scale.copy()
+        self._add_parameter('scale', self.scale)
 
         self._probe_supplier: Callable[[], ProbeEnsemble] | None = None
 
@@ -65,8 +68,8 @@ class ObjectBuilder(ParameterGroup):
 
     def _get_probe_on_object_pixels(
         self, geometry_provider: ObjectGeometryProvider, *, consequence: str
-    ) -> Probe | None:
-        """The bound probe, if there is one on the object's pixels, or None.
+    ) -> ProbeEnsemble | None:
+        """The bound probe ensemble, if there is one on the object's pixels, or None.
 
         A geometry edit can rebuild the object before the probe catches up, so a probe
         on other pixels degrades the object rather than failing it: the warning names
@@ -76,7 +79,7 @@ class ObjectBuilder(ParameterGroup):
         if self._probe_supplier is None:
             return None
 
-        probe = self._probe_supplier().get_mean_probe()
+        probe = self._probe_supplier()
 
         if probe.get_array().size == 0:
             return None
@@ -104,9 +107,9 @@ class ObjectBuilder(ParameterGroup):
 
         Implementations must NOT generate layers; `build` owns the conditioning
         pipeline. `PluginObjectBuilder`, the one builder that generates, pads what its
-        generator returns with `_pad_object` and scales it with
-        `_rescale_to_mean_transmission`, so the padding lands on the canvas the
-        generator just sized against the probe-positions geometry.
+        generator returns with `_pad_object` and scales it with `_scale_to_data`, so the
+        padding lands on the canvas the generator just sized against the probe-positions
+        geometry.
         """
         pass
 
@@ -176,38 +179,97 @@ class ObjectBuilder(ParameterGroup):
             self.extra_padding_y.get_value(),
         )
 
-    def _rescale_to_mean_transmission(
-        self, object_: Object, geometry_provider: ObjectGeometryProvider
+    def _get_scale(self) -> ObjectScale:
+        """Resolve the scale setting, tolerating a value no policy names."""
+        text = self.scale.get_value()
+
+        try:
+            return ObjectScale(text)
+        except ValueError:
+            logger.debug(f'Unknown object scale "{text}"')
+            return ObjectScale.MEASURED_TRANSMISSION
+
+    def _scale_to_data(
+        self,
+        object_: Object,
+        geometry_provider: ObjectGeometryProvider,
+        probes: ProbeEnsemble | None,
     ) -> Object:
-        """Scale a freshly generated object to the sample's measured mean opacity.
+        """Scale a freshly generated, padded object to the sample's measured opacity.
 
         A unit-modulus guess asserts a transparent sample, so the exit wave carries the
         unobstructed beam and predicts more signal than the detector recorded. Scaling
-        to the measured transmission puts the difference in the object, where absorption
-        belongs, instead of leaving it to be absorbed into the probe -- which would make
-        the probe stop meaning the incident illumination that `probe_photon_count`,
-        and the dose derived from it, are stated in.
+        puts the difference in the object, where absorption belongs, instead of leaving
+        it to be absorbed into the probe -- which would make the probe stop meaning the
+        incident illumination that `probe_photon_count`, and the dose derived from it,
+        are stated in. The scale setting chooses the factor: the mean amplitude
+        transmission the detector sums imply, or the factor that best fits the measured
+        amplitudes with *probes* as given, which needs the data and the probe and falls
+        back to the transmission without either. The whole canvas is scaled, padding
+        included, since a raw object is one beyond what it describes.
 
         Only `PluginObjectBuilder` calls this. A file- or memory-supplied object already
         carries the transmission it was reconstructed at, and scaling it would decouple
         it from a matching probe, because the data constrains the product of the two and
         not either alone.
         """
-        transmission = geometry_provider.mean_amplitude_transmission
+        scale = self._fit_object_scale(object_, geometry_provider, probes)
 
-        if not 0.0 < transmission <= 1.0:
-            logger.warning(
-                'Ignoring out-of-range mean amplitude transmission %r; using a transparent object.',
-                transmission,
-            )
-            return object_
+        if scale is None:
+            transmission = geometry_provider.mean_amplitude_transmission
+
+            if not 0.0 < transmission <= 1.0:
+                logger.warning(
+                    'Ignoring out-of-range mean amplitude transmission %r;'
+                    ' using a transparent object.',
+                    transmission,
+                )
+                return object_
+
+            scale = transmission
 
         return Object(
-            array=object_.get_array() * transmission,
+            array=object_.get_array() * scale,
             layer_spacing_m=object_.layer_spacing_m,
             pixel_geometry=object_.get_pixel_geometry(),
             center=object_.get_center(),
         )
+
+    def _fit_object_scale(
+        self,
+        object_: Object,
+        geometry_provider: ObjectGeometryProvider,
+        probes: ProbeEnsemble | None,
+    ) -> float | None:
+        """The fitted scale when the setting asks for it and it can be measured, else None."""
+        if self._get_scale() is not ObjectScale.FIT_TO_DATA:
+            return None
+
+        assembled_data = geometry_provider.get_assembled_data()
+
+        if assembled_data is None or probes is None:
+            logger.info(
+                'Fitting the object scale needs the diffraction data and the probe;'
+                ' scaling by the mean transmission instead.'
+            )
+            return None
+
+        try:
+            fit = fit_object_scale(
+                object_,
+                assembled_data,
+                geometry_provider.get_probe_positions(),
+                probes=probes,
+                photon_wavelength_m=geometry_provider.photon_wavelength_m,
+                propagation_distance_m=geometry_provider.exit_wave_propagation_distance_m,
+                exit_wave_propagation=geometry_provider.exit_wave_propagation,
+            )
+        except ValueError as exc:
+            logger.warning(f'Fitting the object scale failed ({exc}); using the transmission.')
+            return None
+
+        logger.info(f'Object scale {fit.scale:.4g} fits the data (residual {fit.residual:.4g}).')
+        return fit.scale
 
 
 class FromMemoryObjectBuilder(ObjectBuilder):

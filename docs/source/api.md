@@ -117,6 +117,15 @@
    :show-inheritance:
 ```
 
+## Forward Model
+
+```{eval-rst}
+.. automodule:: ptychodus.api.forward_model
+   :members:
+   :undoc-members:
+   :show-inheritance:
+```
+
 ## Fourier
 
 ```{eval-rst}

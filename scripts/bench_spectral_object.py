@@ -344,7 +344,10 @@ def build_spectral(case: Case, probe: Probe, overrides: Mapping[str, Any]) -> Ob
     generator = SpectralObjectGenerator()
     options = generator.get_default_options().model_validate(overrides)
     return generator.generate(
-        options, CaseGeometryProvider(case), rng=numpy.random.default_rng(0), probe=probe
+        options,
+        CaseGeometryProvider(case),
+        rng=numpy.random.default_rng(0),
+        probes=ProbeEnsemble.from_probe(probe),
     )
 
 

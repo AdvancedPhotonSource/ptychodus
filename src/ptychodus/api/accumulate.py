@@ -129,7 +129,13 @@ class DiffractionMoments:
         that is not a positive finite number cannot correct anything and leaves its detector sum
         unscaled, with a warning, as does a pattern whose index has no reading.
         """
-        scale = compute_i0_scale(self.indexes, i0_indexes, i0_counts)
+        return self.scale_detector_sums(compute_i0_scale(self.indexes, i0_indexes, i0_counts))
+
+    def scale_detector_sums(self, scale: RealArrayType) -> DiffractionMoments:
+        """Scale each pattern's detector sum, and its binned pattern when kept, by *scale*.
+
+        *scale* holds one factor per pattern, in the order of :attr:`indexes`.
+        """
         binned_patterns = self.binned_patterns
 
         if binned_patterns is not None:
@@ -662,13 +668,15 @@ class IncidentBeamEstimate:
     `incident_photon_count` is the photons per exposure the probe is scaled to, and
     `mean_amplitude_transmission` the modulus a uniform object of the sample's mean
     opacity carries. `moments` are those given, with the detector sums corrected for beam decay
-    by I0 when `decay_corrected` says I0 was recorded.
+    by I0 where any was recorded; `uncorrected_moments` are those given
+    as they are, without binned patterns, for an object estimate, which takes a change in
+    the incident beam from the probe instead.
     """
 
     moments: DiffractionMoments
     incident_photon_count: float
     mean_amplitude_transmission: float
-    decay_corrected: bool
+    uncorrected_moments: DiffractionMoments
 
 
 def estimate_incident_beam(
@@ -761,7 +769,7 @@ def estimate_incident_beam(
         moments=corrected,
         incident_photon_count=incident_photon_count,
         mean_amplitude_transmission=float(numpy.sqrt(numpy.clip(intensity_transmission, 0, 1))),
-        decay_corrected=decay_corrected,
+        uncorrected_moments=moments.without_binned_patterns(),
     )
 
 

@@ -119,11 +119,11 @@ def test_every_generator_returns_one_raw_layer_on_the_grid(registry: PluginRegis
 
         if generator.reads_diffraction_data:
             with pytest.raises(GeometryNotDefinedError):
-                generator.generate(options, provider, rng=rng, probe=None)
+                generator.generate(options, provider, rng=rng, probes=None)
 
             continue
 
-        object_ = generator.generate(options, provider, rng=rng, probe=None)
+        object_ = generator.generate(options, provider, rng=rng, probes=None)
 
         assert object_.num_layers == 1, plugin.simple_name
         assert (object_.height_px, object_.width_px) == (_EXTENT_PX, _EXTENT_PX), plugin.simple_name
@@ -143,7 +143,7 @@ def test_the_builder_pads_and_rescales_exactly_once(registry: PluginRegistry) ->
         update={'amplitude_deviation': 0.1, 'phase_deviation_rad': 0.6}
     )
 
-    raw = generator.generate(options, provider, rng=numpy.random.default_rng(42), probe=None)
+    raw = generator.generate(options, provider, rng=numpy.random.default_rng(42), probes=None)
     built = builder.build(provider, [])
 
     expected = pad_object(raw, 3, 2).get_array() * transmission
@@ -160,8 +160,8 @@ def test_same_draws_give_the_same_texture(registry: PluginRegistry) -> None:
             continue
 
         options = generator.get_default_options()
-        first = generator.generate(options, provider, rng=numpy.random.default_rng(3), probe=None)
-        again = generator.generate(options, provider, rng=numpy.random.default_rng(3), probe=None)
+        first = generator.generate(options, provider, rng=numpy.random.default_rng(3), probes=None)
+        again = generator.generate(options, provider, rng=numpy.random.default_rng(3), probes=None)
 
         numpy.testing.assert_array_equal(first.get_array(), again.get_array())
 

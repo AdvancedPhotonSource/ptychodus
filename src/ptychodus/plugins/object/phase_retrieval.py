@@ -5,7 +5,9 @@ the product's probe, when it is on the object's pixels, to bound the region the 
 is supported on. The spectral refinement starts from the STXM-DPC estimate and reads every
 pixel of the assembled patterns, so it waits for the moments as the others do and then
 corrects the patterns as the moments were corrected; the probe is its sensing operator,
-so it needs one. All three correct for beam decay by the I0 the probe positions record.
+so it needs one. A change in the incident intensity between positions belongs to the
+probe: all three take it from the probe ensemble's OPR weights, and none reads the I0 the
+probe positions record.
 """
 
 from __future__ import annotations
@@ -17,8 +19,7 @@ from pydantic import BaseModel, Field
 
 from ptychodus.api.geometry import GeometryNotDefinedError, ImageExtent
 from ptychodus.api.object import Object, ObjectGeometryProvider
-from ptychodus.api.probe import Probe
-from ptychodus.api.probe_positions import ProbePositionSequence
+from ptychodus.api.probe import ProbeEnsemble, normalize_by_probe_power
 from ptychodus.api.spectral import SpectralPreprocessing
 from ptychodus.api.simulate.object import (
     ObjectGenerator,
@@ -34,21 +35,14 @@ from ptychodus.api.options import expect_options
 logger = logging.getLogger(__name__)
 
 
-def _get_i0_by_index(geometry_provider: ObjectGeometryProvider) -> dict[int, float]:
-    """The I0 readings the probe positions carry, keyed by scan index; empty without any."""
-    positions = geometry_provider.get_probe_positions()
-    return (
-        positions
-        if isinstance(positions, ProbePositionSequence)
-        else ProbePositionSequence(positions)
-    ).get_i0_by_index()
+def compute_probe_corrected_signals(
+    geometry_provider: ObjectGeometryProvider, probes: ProbeEnsemble | None
+) -> STXMDPCSignals:
+    """STXM-DPC signals from the bound data's moments, each total divided by the probe's power.
 
-
-def compute_decay_corrected_signals(geometry_provider: ObjectGeometryProvider) -> STXMDPCSignals:
-    """STXM-DPC signals from the bound data's moments, corrected for beam decay by I0.
-
-    The I0 the probe positions carry scales each total by ``mean(I0) / I0_j``; without
-    any the detector sums are used as they are.
+    With OPR weights, *probes* carries a different incident intensity at each position,
+    and each total is scaled by ``mean(p) / p_j``; without them, or without a probe, the
+    detector sums are used as they are.
 
     Raises:
         GeometryNotDefinedError: while the moments are not yet available, so the build
@@ -59,12 +53,9 @@ def compute_decay_corrected_signals(geometry_provider: ObjectGeometryProvider) -
     if moments is None:
         raise GeometryNotDefinedError('No diffraction moments to estimate the object from yet.')
 
-    i0_by_index = _get_i0_by_index(geometry_provider)
-
-    if i0_by_index:
-        moments = moments.normalize_by_i0(
-            numpy.fromiter(i0_by_index.keys(), dtype=numpy.intp),
-            numpy.fromiter(i0_by_index.values(), dtype=numpy.float64),
+    if probes is not None:
+        moments = normalize_by_probe_power(
+            moments, probes, list(geometry_provider.get_probe_positions())
         )
 
     return STXMDPCSignals.from_moments(moments)
@@ -117,7 +108,7 @@ class STXMDPCObjectGenerator(ObjectGenerator):
         geometry_provider: ObjectGeometryProvider,
         *,
         rng: numpy.random.Generator,
-        probe: Probe | None,
+        probes: ProbeEnsemble | None,
     ) -> Object:
         dpc = expect_options(options, STXMDPCOptions)
 
@@ -135,23 +126,23 @@ class STXMDPCObjectGenerator(ObjectGenerator):
             # Not yet bound, or the moments are still being computed; the build is retried.
             raise GeometryNotDefinedError('No diffraction moments to estimate the object from.')
 
-        if probe is not None and not numpy.any(probe.get_array()):
+        if probes is not None and not numpy.any(probes.get_array()):
             # An average-pattern probe from a crop that misses the beam, for one.
             logger.warning(
                 'The probe is zero, so STXM-DPC bounds the estimate by the probe positions.'
             )
-            probe = None
+            probes = None
 
-        if dpc.shadow_correction and probe is None:
+        if dpc.shadow_correction and probes is None:
             logger.warning('No probe to correct the STXM-DPC shadow term with; skipping it.')
 
         height_px, width_px = moments.mean_pattern.shape
         return generate_stxm_dpc_object(
             geometry_provider.get_object_geometry(),
-            compute_decay_corrected_signals(geometry_provider),
+            compute_probe_corrected_signals(geometry_provider, probes),
             geometry_provider.get_probe_positions(),
             detector_extent=ImageExtent(width_px=width_px, height_px=height_px),
-            probe=probe,
+            probe=None if probes is None else probes.get_mean_probe(),
             correct_shadow=dpc.shadow_correction,
             regularization_fov_fraction=dpc.regularization_fov_fraction,
         )
@@ -190,7 +181,7 @@ class PaganinObjectGenerator(ObjectGenerator):
         geometry_provider: ObjectGeometryProvider,
         *,
         rng: numpy.random.Generator,
-        probe: Probe | None,
+        probes: ProbeEnsemble | None,
     ) -> Object:
         paganin = expect_options(options, PaganinOptions)
 
@@ -200,9 +191,9 @@ class PaganinObjectGenerator(ObjectGenerator):
 
         return generate_paganin_object(
             geometry_provider.get_object_geometry(),
-            compute_decay_corrected_signals(geometry_provider),
+            compute_probe_corrected_signals(geometry_provider, probes),
             geometry_provider.get_probe_positions(),
-            probe=probe,
+            probe=None if probes is None else probes.get_mean_probe(),
             photon_wavelength_m=geometry_provider.photon_wavelength_m,
             propagation_distance_m=geometry_provider.exit_wave_propagation_distance_m,
             delta_over_beta=paganin.delta_over_beta,
@@ -299,8 +290,8 @@ class SpectralObjectGenerator(ObjectGenerator):
     """Spectral refinement of the STXM-DPC estimate with every pixel of the patterns.
 
     Reads every pixel of the assembled patterns, corrected for the detector maps they
-    still carry and for beam decay by I0, and needs the product's probe on the object's
-    pixels. The object is not rebuilt when the probe changes, so rebuild it after
+    still carry, and needs the product's probe on the object's pixels; a probe with OPR
+    weights places each position's own probe. The object is not rebuilt when the probe changes, so rebuild it after
     changing the probe.
     """
 
@@ -321,7 +312,7 @@ class SpectralObjectGenerator(ObjectGenerator):
         geometry_provider: ObjectGeometryProvider,
         *,
         rng: numpy.random.Generator,
-        probe: Probe | None,
+        probes: ProbeEnsemble | None,
     ) -> Object:
         spectral = expect_options(options, SpectralOptions)
         moments = geometry_provider.get_diffraction_moments()
@@ -335,7 +326,7 @@ class SpectralObjectGenerator(ObjectGenerator):
         if assembled_data is None:
             raise GeometryNotDefinedError('No diffraction data to estimate the object from.')
 
-        if probe is None:
+        if probes is None:
             raise ValueError(
                 "The spectral estimate needs the product's probe on the object's pixels."
             )
@@ -348,10 +339,10 @@ class SpectralObjectGenerator(ObjectGenerator):
                 height_px, width_px = moments.mean_pattern.shape
                 start = generate_stxm_dpc_object(
                     geometry,
-                    compute_decay_corrected_signals(geometry_provider),
+                    compute_probe_corrected_signals(geometry_provider, probes),
                     geometry_provider.get_probe_positions(),
                     detector_extent=ImageExtent(width_px=width_px, height_px=height_px),
-                    probe=probe,
+                    probe=probes.get_mean_probe(),
                     correct_shadow=spectral.shadow_correction,
                 )
             else:
@@ -364,7 +355,7 @@ class SpectralObjectGenerator(ObjectGenerator):
             geometry,
             assembled_data,
             geometry_provider.get_probe_positions(),
-            probe=probe,
+            probes=probes,
             photon_wavelength_m=geometry_provider.photon_wavelength_m,
             propagation_distance_m=geometry_provider.exit_wave_propagation_distance_m,
             exit_wave_propagation=geometry_provider.exit_wave_propagation,
@@ -375,5 +366,4 @@ class SpectralObjectGenerator(ObjectGenerator):
             lower_bound=spectral.preprocessing_lower_bound,
             threshold_fraction=spectral.threshold_fraction,
             modulus=spectral.modulus,
-            i0_by_index=_get_i0_by_index(geometry_provider),
         )

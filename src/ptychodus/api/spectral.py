@@ -2,12 +2,10 @@
 
 The weighted covariance ``Z = sum_j sum_k S_jk^H diag(T(y_j)) S_jk`` of L. Valzania, J.
 Dong and S. Gigan, Opt. Lett. 46, 1357 (2021), where ``S_jk`` places incoherent probe mode
-``k`` at position ``j``, multiplies it into the object and propagates it to the detector.
-:class:`SpectralCovariance` applies it as a :class:`scipy.sparse.linalg.LinearOperator`,
-one forward pass, a weight and one adjoint pass per pattern, and measures how well an
-object predicts the measured amplitudes; :class:`ShiftedProbeStack` supplies the placed
-probe modes, and :class:`FourierSandwich` or :class:`PropagatorSandwich` the detector
-propagator and its adjoint.
+``k`` at position ``j``, multiplies it into the object and propagates it to the detector,
+as :mod:`ptychodus.api.forward_model` does. :class:`SpectralCovariance` applies it as a
+:class:`scipy.sparse.linalg.LinearOperator`, one forward pass, a weight and one adjoint
+pass per pattern, through the forward model's probe stack and propagation.
 """
 
 from __future__ import annotations
@@ -15,27 +13,25 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-import math
 
 import numpy
-from scipy.fft import fft2, fftshift, ifft2, ifftshift
 from scipy.sparse.linalg import LinearOperator
 
-from .assemble import DetectorCorrections
-from .diffraction import DiffractionPatterns
+from .forward_model import (
+    AmplitudeFit,
+    FoldedFresnelTransform,
+    PropagatorPair,
+    ShiftedProbeStack,
+    measure_amplitude_fit,
+)
 from .object import ObjectGeometry
-from .patch import accumulate_patches_on, compute_patch_pixel_indexes, shift_probe_onto_patches
+from .patch import accumulate_patches_on, compute_patch_pixel_indexes
 from .probe import PatchBounds
-from .propagate import FresnelTransformPropagator, Propagator
-from .typing import BooleanArrayType, ComplexArrayType, IntegerArrayType, RealArrayType
+from .typing import BooleanArrayType, ComplexArrayType, RealArrayType
 
 __all__ = [
-    'FourierSandwich',
-    'PropagatorSandwich',
-    'ShiftedProbeStack',
     'SpectralCovariance',
     'SpectralPreprocessing',
-    'measure_corrected_intensities',
 ]
 
 
@@ -136,105 +132,6 @@ def _measure_intensity_scale(
     return _IntensityScale(mean, threshold, pattern_sum / num_patterns)
 
 
-def measure_corrected_intensities(
-    chunk: slice,
-    *,
-    patterns: DiffractionPatterns,
-    pattern_rows: IntegerArrayType,
-    corrections: DetectorCorrections,
-    i0_scale: RealArrayType,
-) -> RealArrayType:
-    """The paired patterns of *chunk*, corrected for the detector maps and scaled by I0."""
-    corrected = corrections.apply(patterns[pattern_rows[chunk]])
-    return corrected * i0_scale[chunk, numpy.newaxis, numpy.newaxis]
-
-
-class PropagatorSandwich:
-    """``D^H diag(w) D`` through the detector propagator and its adjoint, any regime."""
-
-    def __init__(self, forward: Propagator, backward: Propagator) -> None:
-        self._forward = forward
-        self._backward = backward
-
-    def prepare_probes(self, shifted: ComplexArrayType) -> ComplexArrayType:
-        return shifted
-
-    def prepare_weights(self, weights: RealArrayType) -> RealArrayType:
-        return weights
-
-    def apply(self, exit_waves: ComplexArrayType, weights: RealArrayType) -> ComplexArrayType:
-        return self._backward.propagate(weights * self._forward.propagate(exit_waves))
-
-    def predict_intensities(self, exit_waves: ComplexArrayType) -> RealArrayType:
-        """``sum_k |D w_k|^2`` of prepared exit waves ``(n, modes, height, width)``."""
-        return numpy.sum(numpy.square(numpy.abs(self._forward.propagate(exit_waves))), axis=1)
-
-
-class FourierSandwich:
-    """``D^H diag(w) D`` for a Fresnel-transform ``D``, as one FFT pair per wave.
-
-    The output-plane phase cancels against the real weights and the shifts commute with
-    the convolution left between them, so only the input-plane phase ``B`` remains: it
-    is folded into the probes once, as the weights are into FFT order.
-    """
-
-    def __init__(self, propagator: FresnelTransformPropagator) -> None:
-        self._input_plane_phase = propagator.get_input_plane_phase()
-
-    def prepare_probes(self, shifted: ComplexArrayType) -> ComplexArrayType:
-        return shifted * self._input_plane_phase
-
-    def prepare_weights(self, weights: RealArrayType) -> RealArrayType:
-        return ifftshift(weights, axes=(-2, -1))
-
-    def apply(self, exit_waves: ComplexArrayType, weights: RealArrayType) -> ComplexArrayType:
-        return ifft2(weights * fft2(exit_waves))
-
-    def predict_intensities(self, exit_waves: ComplexArrayType) -> RealArrayType:
-        """``sum_k |D w_k|^2`` of prepared exit waves ``(n, modes, height, width)``, up to
-        a constant factor: the output-plane phase and the transform's centering are unit
-        modulus, so only the input-plane phase the probes carry and the order remain."""
-        intensities = numpy.sum(numpy.square(numpy.abs(fft2(exit_waves))), axis=1)
-        return fftshift(intensities, axes=(-2, -1))
-
-
-class ShiftedProbeStack:
-    """The probe shifted onto every placement, computed once and kept or per request.
-
-    Chunks bound the working memory of the shift either way. *prepare* maps every
-    shifted stack before it is kept or returned, in single precision, which costs eight
-    bytes a pixel and mode for every placement kept and halves the cost of every wave
-    computed from it.
-    """
-
-    def __init__(
-        self,
-        probe_modes: ComplexArrayType,
-        bounds: Sequence[PatchBounds],
-        chunks: Sequence[slice],
-        *,
-        prepare: Callable[[ComplexArrayType], ComplexArrayType],
-        cached: bool,
-    ) -> None:
-        self._probe_modes = probe_modes
-        self._bounds = bounds
-        self._prepare = prepare
-        self._cached = (
-            numpy.concatenate([self._shift(chunk) for chunk in chunks]) if cached else None
-        )
-
-    def _shift(self, chunk: slice) -> ComplexArrayType:
-        shifted = shift_probe_onto_patches(self._probe_modes, self._bounds[chunk])
-        return self._prepare(shifted).astype(numpy.complex64)
-
-    def get(self, chunk: slice) -> ComplexArrayType:
-        """The shifted modes of the placements in *chunk*, ``(n, modes, height, width)``."""
-        if self._cached is None:
-            return self._shift(chunk)
-        else:
-            return self._cached[chunk]
-
-
 class SpectralCovariance(LinearOperator):
     """The weighted covariance ``sum_j sum_k S_jk^H diag(T(y_j)) S_jk``, matrix-free.
 
@@ -254,7 +151,7 @@ class SpectralCovariance(LinearOperator):
         bounds: Sequence[PatchBounds],
         geometry: ObjectGeometry,
         probes: ShiftedProbeStack,
-        sandwich: PropagatorSandwich | FourierSandwich,
+        propagation: PropagatorPair | FoldedFresnelTransform,
         good_pixels: BooleanArrayType,
         preprocessing: SpectralPreprocessing,
         lower_bound: float,
@@ -268,7 +165,7 @@ class SpectralCovariance(LinearOperator):
         self._bounds = bounds
         self._geometry = geometry
         self._probes = probes
-        self._sandwich = sandwich
+        self._propagation = propagation
         self._bad_pixels = numpy.logical_not(good_pixels)
         self._preprocessing = preprocessing
         self._lower_bound = lower_bound
@@ -297,7 +194,7 @@ class SpectralCovariance(LinearOperator):
             threshold=self._threshold,
         )
         weights[:, self._bad_pixels] = 0.0
-        return self._sandwich.prepare_weights(weights)
+        return self._propagation.prepare_weights(weights)
 
     def _weights(self, chunk_index: int) -> RealArrayType:
         if self._cached_weights is None:
@@ -318,7 +215,7 @@ class SpectralCovariance(LinearOperator):
             weights = self._weights(chunk_index)[:, numpy.newaxis]
             values = canvas[pixel_indexes].astype(numpy.complex64)
             exit_waves = shifted * values[:, numpy.newaxis]
-            back = self._sandwich.apply(exit_waves, weights)
+            back = self._propagation.apply(exit_waves, weights)
             update = numpy.sum(numpy.conj(shifted) * back, axis=1)
             result += accumulate_patches_on(update, pixel_indexes, self._geometry)
 
@@ -327,36 +224,16 @@ class SpectralCovariance(LinearOperator):
     def _rmatvec(self, x: ComplexArrayType) -> ComplexArrayType:
         return self._matvec(x)
 
-    def measure_amplitude_residual(self, estimate: ComplexArrayType) -> float:
-        """``sum_j ||sqrt(y_j) - s |S_j O||||^2 / sum_j y_j`` over the good pixels.
-
-        ``|S_j O|`` is the amplitude the canvas *estimate* predicts at placement ``j``,
-        summed over the modes in quadrature, and ``s`` the scale that fits it best, which
-        also absorbs any constant factor of the propagator. The intensities are the
-        corrected ones the operator was built from, before normalization. Infinite when
-        either the prediction or the data holds no signal.
-        """
-        canvas = numpy.ravel(estimate)
-        cross = model_power = data_power = 0.0
-
-        for chunk in self._chunks:
-            pixel_indexes = compute_patch_pixel_indexes(self._bounds[chunk], self._geometry)
-            values = canvas[pixel_indexes].astype(numpy.complex64)
-            exit_waves = self._probes.get(chunk) * values[:, numpy.newaxis]
-            predicted = numpy.sqrt(
-                self._sandwich.predict_intensities(exit_waves)[:, ~self._bad_pixels],
-                dtype=numpy.float64,
-            )
-            measured = numpy.sqrt(
-                numpy.maximum(self._intensities(chunk)[:, ~self._bad_pixels], 0.0),
-                dtype=numpy.float64,
-            )
-            cross += float(numpy.sum(predicted * measured))
-            model_power += float(numpy.sum(numpy.square(predicted)))
-            data_power += float(numpy.sum(numpy.square(measured)))
-
-        if not (model_power > 0.0 and data_power > 0.0):
-            return math.inf
-
-        # With s = cross / model_power fitted, the misfit is data_power - cross^2 / model_power.
-        return max(1.0 - cross * cross / (model_power * data_power), 0.0)
+    def measure_amplitude_fit(self, estimate: ComplexArrayType) -> AmplitudeFit:
+        """:func:`measure_amplitude_fit` of the canvas *estimate* against the corrected
+        intensities the operator was built from, before normalization."""
+        return measure_amplitude_fit(
+            estimate,
+            intensities=self._intensities,
+            chunks=self._chunks,
+            bounds=self._bounds,
+            geometry=self._geometry,
+            probes=self._probes,
+            propagation=self._propagation,
+            good_pixels=numpy.logical_not(self._bad_pixels),
+        )

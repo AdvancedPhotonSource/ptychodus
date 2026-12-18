@@ -352,3 +352,29 @@ def calculate_probe_positions_geometry(
         maximum_y_m=maximum_y_m,
         length_m=length_m,
     )
+
+
+def pair_positions_with_indexes(
+    indexes: IntegerArrayType, probe_positions: Iterable[ProbePosition], *, what: str
+) -> tuple[BooleanArrayType, ProbePositionSequence]:
+    """The *indexes* a position pairs with, and those positions, in index order.
+
+    Rows pair with positions by index: duplicate positions average, a row between
+    positions takes an interpolated one, and a row outside the range of position
+    indexes is left out. *what* names the rows in messages.
+
+    Raises:
+        ValueError: when no position pairs with any index.
+    """
+    paired, paired_positions = ProbePositionSequence(list(probe_positions)).interpolate_at_indexes(
+        indexes
+    )
+    num_skipped = int(numpy.count_nonzero(~paired))
+
+    if num_skipped > 0:
+        logger.debug(f'Skipping {num_skipped} {what}s outside the position indexes.')
+
+    if not paired.any():
+        raise ValueError(f'No probe position pairs with any {what} index!')
+
+    return paired, paired_positions

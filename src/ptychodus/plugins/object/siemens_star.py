@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from ptychodus.api.constants import PI
 from ptychodus.api.object import Object, ObjectGeometryProvider
-from ptychodus.api.probe import Probe
+from ptychodus.api.probe import ProbeEnsemble
 from ptychodus.api.simulate.object import ObjectGenerator, generate_siemens_star_object
 from ptychodus.api.options import expect_options
 
@@ -50,7 +50,7 @@ class SiemensStarObjectGenerator(ObjectGenerator):
         geometry_provider: ObjectGeometryProvider,
         *,
         rng: numpy.random.Generator,
-        probe: Probe | None,
+        probes: ProbeEnsemble | None,
     ) -> Object:
         star = expect_options(options, SiemensStarOptions)
         return generate_siemens_star_object(
